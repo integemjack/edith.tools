@@ -12,6 +12,21 @@ fn run(command: &mut Command, what: &str) {
     }
 }
 
+/// CMakeCache 里记的路径（正斜杠，Windows 的盘符可能小写）和这个是不是同一个目录：先照字面比（Windows 不分大小写），再比真实路径
+fn same_path(recorded: &str, path: &Path) -> bool {
+    let normalize = |text: &str| {
+        let text = text.replace('\\', "/").trim_end_matches('/').to_string();
+        if cfg!(windows) { text.to_lowercase() } else { text }
+    };
+    if normalize(recorded) == normalize(&path.to_string_lossy()) {
+        return true;
+    }
+    match (std::fs::canonicalize(recorded), std::fs::canonicalize(path)) {
+        (Ok(recorded), Ok(path)) => recorded == path,
+        _ => false,
+    }
+}
+
 fn found(program: &str) -> bool {
     Command::new(program).arg("--version").output().is_ok_and(|output| output.status.success())
 }
@@ -40,6 +55,24 @@ fn main() {
     let build = out.ancestors().nth(4).unwrap_or(&out).join("call-engine");
 
     let multi = msvc;
+    // 构建目录是在别的位置配置的（CI 缓存了构建目录，Windows 机器的工作目录从 C: 换到了 D:）：整个删掉重来——CMakeCache 和拉依赖的
+    // 子构建里都写死了原来的路径，只删 CMakeCache 不够（2026-12-05 windows-arm64：「CMakeCache.txt directory … is different」）
+    let location = format!("{}\n{}", source.display(), build.display());
+    let located = build.join("friday-location.txt");
+    if build.join("CMakeCache.txt").exists() {
+        let moved = match std::fs::read_to_string(&located) {
+            Ok(recorded) => recorded != location,
+            // 以前的构建目录没记位置：看 CMakeCache 里记的构建目录
+            Err(_) => std::fs::read_to_string(build.join("CMakeCache.txt"))
+                .ok()
+                .and_then(|cache| cache.lines().find_map(|line| line.strip_prefix("CMAKE_CACHEFILE_DIR:INTERNAL=").map(str::to_string)))
+                .is_some_and(|recorded| !same_path(&recorded, &build)),
+        };
+        if moved {
+            println!("cargo:warning=通话内核的构建目录是在别的位置配置的，删掉重新配置：{}", build.display());
+            let _ = std::fs::remove_dir_all(&build);
+        }
+    }
     // 配置时用的工具链 / 编译器 / 依赖目录：跟构建目录里记下的不一样就重新配置（CI 缓存了构建目录，cargo-zigbuild 的包装脚本
     // 在带哈希的目录里，换了一次版本 / 哈希，旧 CMakeCache 里写死的编译器路径就没了，CMake 重新生成时报找不到编译器）
     let inputs = ["CMAKE_TOOLCHAIN_FILE", "CC", "CXX", "AR"]
@@ -92,6 +125,9 @@ fn main() {
         }
         run(&mut configure, "配置通话内核");
         std::fs::write(&stamp, &inputs).unwrap_or_else(|error| panic!("写不了 {}：{error}", stamp.display()));
+    }
+    if std::fs::read_to_string(&located).ok().as_deref() != Some(location.as_str()) {
+        std::fs::write(&located, &location).unwrap_or_else(|error| panic!("写不了 {}：{error}", located.display()));
     }
     let jobs = std::thread::available_parallelism().map(|count| count.get()).unwrap_or(4).to_string();
     let mut compile = Command::new("cmake");
