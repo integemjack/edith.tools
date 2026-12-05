@@ -3078,3 +3078,178 @@ fn interrupted_words_are_answered_with_the_next_ones() {
     assert_eq!(stop["urgency"], "interrupt");
     assert!(stop["text"].as_str().unwrap().starts_with("停停停\n\n[现在] ") && dequeued.is_empty(), "{stop}");
 }
+
+/// 扮聊天工具的脚本渠道：stdin 来的（要发出去的）记进 sent.jsonl，inbox.jsonl 里新写的一行一条当收到的；stdin 关了（常驻那份退了）就退
+#[cfg(unix)]
+const CHAT_SCRIPT: &str = r#"#!/usr/bin/env python3
+import os, sys, threading, time
+here = os.path.dirname(os.path.abspath(__file__))
+closed = threading.Event()
+def outgoing():
+    for line in sys.stdin:
+        with open(os.path.join(here, "sent.jsonl"), "a") as sent:
+            sent.write(line)
+    closed.set()
+threading.Thread(target=outgoing, daemon=True).start()
+open(os.path.join(here, "started"), "w").close()
+inbox, seen = os.path.join(here, "inbox.jsonl"), 0
+while not closed.is_set():
+    if os.path.exists(inbox):
+        lines = open(inbox).read().splitlines()
+        for line in lines[seen:]:
+            print(line, flush=True)
+        seen = len(lines)
+    time.sleep(0.1)
+"#;
+
+/// 发到聊天工具的话助手页上都看得到（同 Friday 2026-12-05 186b12c4 / 5be34149，Friday 仓库 qt/docs/ASSISTANT.md §1.1、§7.2）：
+/// 聊天工具里打的、渠道层直接答的命令（/status、/bind…）这句记成用户的一条、回复记成助手的一条（data.command）；
+/// 发没发成记回那条（data.delivery[渠道 id]，没发到的 Friday 助手页上标「没发到 X」）；出错、被打断的回复聊天里那条也写上
+#[cfg(unix)]
+#[test]
+fn channel_replies_show_on_the_assistant_page() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = scratch("friday-channel-page");
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    write_session(&home, &work);
+    let brain = FakeBrain::new();
+    register(&home, &brain, &work);
+    let mut client = Client::start_with(&home, &work, &[("EDITH_FRIDAY_HUB_IDLE", "60")]);
+    let hello = client.send("hello", json!({ "protocol": 1 }));
+    let (mut gateway, mut resident) = (None, None);
+    for _ in 0..2 {
+        let mut link = brain.accept(15).expect("少了一条连接");
+        let reply = link.handshake(json!({ "name": "EDITH", "version": "test" }));
+        match reply["name"].as_str() {
+            Some("friday-client") => gateway = Some(link),
+            Some("friday") => resident = Some(link),
+            other => panic!("不认识的连接 {other:?}：{reply}"),
+        }
+    }
+    let (mut gateway, mut resident) = (gateway.unwrap(), resident.unwrap());
+    let list = gateway.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    reply(&mut gateway, &list, json!([]));
+    let agents = gateway.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    reply(&mut gateway, &agents, json!([]));
+    assert!(client.reply(hello).get("error").is_none());
+    client.request("assistant.settings.update", json!({ "enabled": true }));
+    client.request("assistant.subscribe", json!({ "count": 1 }));
+
+    let chat = home.join("chat");
+    std::fs::create_dir_all(&chat).unwrap();
+    let script = chat.join("chat.py");
+    std::fs::write(&script, CHAT_SCRIPT).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let owners = json!([{ "senderID": "u1", "chatKey": "c1", "name": "我" }]);
+    let added = client.request(
+        "assistant.channels.add",
+        json!({ "kind": "script", "name": "测试", "options": { "script": script.to_string_lossy() }, "owners": owners }),
+    );
+    let id = added["id"].as_str().unwrap().to_string();
+    assert!(edith_tools_support::wait_until(10, || chat.join("started").exists()), "脚本渠道没起来");
+    let inbound = |words: &str| {
+        let line = json!({ "type": "message", "chatKey": "c1", "senderID": "u1", "senderName": "我", "text": words });
+        let mut inbox = std::fs::OpenOptions::new().create(true).append(true).open(chat.join("inbox.jsonl")).unwrap();
+        writeln!(inbox, "{line}").unwrap();
+    };
+    let sent = || -> Vec<String> {
+        std::fs::read_to_string(chat.join("sent.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .map(|line| line["text"].as_str().unwrap_or("").to_string())
+            .collect()
+    };
+    let wait_sent = |count: usize| -> Vec<String> {
+        assert!(edith_tools_support::wait_until(10, || sent().len() >= count), "聊天里没收到第 {count} 条：{:?}", sent());
+        sent()
+    };
+    let entry = |client: &mut Client, what: &str, wanted: &dyn Fn(&Value) -> bool| -> Value {
+        let found = client.event("assistant.entry", |params| wanted(&params["entry"]));
+        let entry = found["params"]["entry"].clone();
+        assert!(!entry.is_null(), "{what}");
+        entry
+    };
+    let command = |entry: &Value, kind: &str| entry["kind"] == kind && entry["data"]["command"] == true;
+    let delivered = |entry: &Value, of: &str| entry["id"] == of && !entry["data"]["delivery"].is_null();
+
+    // 1. 渠道里打的命令：这句（用户的一条）和回复（助手的一条）都记下，回复发出去了记 ok
+    inbound("/status");
+    let asked = entry(&mut client, "命令这句", &|entry| command(entry, "user"));
+    assert_eq!((asked["text"].as_str(), asked["source"].as_str()), (Some("/status"), Some(id.as_str())));
+    let answered = entry(&mut client, "命令的回复", &|entry| command(entry, "assistant"));
+    assert_eq!(answered["source"].as_str(), Some(id.as_str()));
+    let answer = answered["id"].as_str().unwrap().to_string();
+    let marked = entry(&mut client, "发送结果", &|entry| delivered(entry, &answer));
+    assert_eq!(marked["data"]["delivery"][&id], json!({ "ok": true }), "{marked}");
+    assert_eq!(marked["data"]["command"], true, "记发送结果不丢原来的 data");
+    assert_eq!(wait_sent(1).len(), 1);
+
+    // 2. 绑定（码不对）：这句和回的话也记
+    inbound("/bind 123456");
+    let asked = entry(&mut client, "绑定这句", &|entry| command(entry, "user") && entry["text"] == "/bind 123456");
+    assert_eq!(asked["source"].as_str(), Some(id.as_str()));
+    let answered = entry(&mut client, "绑定的回复", &|entry| command(entry, "assistant") && entry["text"] != marked["text"]);
+    assert!(answered["text"].as_str().unwrap().starts_with("绑定码不对或过期了"), "{answered}");
+    assert!(wait_sent(2)[1].starts_with("绑定码不对或过期了"));
+
+    // 交给助手的这一轮：回它的 sense，再替大脑报这一轮开始了
+    let assistant = std::cell::RefCell::new(String::new());
+    let take_turn = |resident: &mut Link, turn: &str| loop {
+        let message =
+            resident.wait_for(15, |message| message["method"] == "sessions.create" || message["method"] == "sense").expect("没交给助手");
+        if message["method"] == "sessions.create" {
+            let session = message["params"]["id"].as_str().unwrap().to_string();
+            let meta = json!({ "type": "meta", "id": session, "cwd": work.to_string_lossy(), "owner": "#assistant", "created": "2026-12-05T10:00:00+08:00" });
+            std::fs::write(sessions_dir(&home).join(format!("{session}.jsonl")), format!("{meta}\n")).unwrap();
+            *assistant.borrow_mut() = session;
+            reply(resident, &message, json!({}));
+            continue;
+        }
+        let session = assistant.borrow().clone();
+        reply(resident, &message, json!({ "session": session, "disposition": "started", "turn": turn }));
+        push(resident, &session, turn, "turn.started", json!({ "text": "", "origin": { "kind": "user" } }));
+        std::thread::sleep(Duration::from_millis(300));
+        return;
+    };
+    let finish = |resident: &mut Link, turn: &str, done: Value| {
+        let session = assistant.borrow().clone();
+        push(resident, &session, turn, "done", done);
+    };
+
+    // 3. 回到一半出错了：聊天里那条也写上出了什么错
+    inbound("帮我看看");
+    take_turn(&mut resident, "a1");
+    finish(&mut resident, "a1", json!({ "answer": "说到一半", "stopped": false, "error": "模型服务出错了" }));
+    let replied = entry(&mut client, "出错的回复", &|entry| entry["kind"] == "assistant" && entry["text"] == "说到一半");
+    assert_eq!(replied["data"]["error"], "模型服务出错了");
+    assert_eq!(wait_sent(3)[2], "说到一半\n\n（出错了：模型服务出错了）");
+    let reply_id = replied["id"].as_str().unwrap().to_string();
+    let marked = entry(&mut client, "回复的发送结果", &|entry| delivered(entry, &reply_id));
+    assert_eq!(marked["data"]["delivery"][&id], json!({ "ok": true }));
+
+    // 4. 被打断的：聊天里补「（被打断）」
+    inbound("再说一遍");
+    take_turn(&mut resident, "a2");
+    finish(&mut resident, "a2", json!({ "answer": "前半句", "stopped": true, "error": null }));
+    let replied = entry(&mut client, "被打断的回复", &|entry| entry["kind"] == "assistant" && entry["text"] == "前半句");
+    assert_eq!(replied["interrupted"], true);
+    assert_eq!(wait_sent(4)[3], "前半句\n\n（被打断）");
+
+    // 5. 发不出去（渠道停了）：记成没发到、带原因；后来发成的不盖掉（同一条只发一次，这里看记下的）
+    client.request("assistant.channels.update", json!({ "id": id, "enabled": false }));
+    let said = client.send("assistant.say", json!({ "text": "还在吗", "source": id }));
+    take_turn(&mut resident, "a3");
+    assert!(client.reply(said).get("error").is_none());
+    finish(&mut resident, "a3", json!({ "answer": "发不过去", "stopped": false, "error": null }));
+    let replied = entry(&mut client, "发不过去的回复", &|entry| entry["kind"] == "assistant" && entry["text"] == "发不过去");
+    let reply_id = replied["id"].as_str().unwrap().to_string();
+    let marked = entry(&mut client, "没发到", &|entry| delivered(entry, &reply_id));
+    assert_eq!(marked["data"]["delivery"][&id], json!({ "ok": false, "error": "渠道没连上" }), "{marked}");
+    assert_eq!(sent().len(), 4);
+    // 重新订阅拿到的（内存里那份）也带着
+    let entries = client.request("assistant.subscribe", json!({ "count": 20 }))["entries"].as_array().unwrap().clone();
+    let kept = entries.iter().find(|entry| entry["id"] == reply_id.as_str()).expect("日志里没有这条");
+    assert_eq!(kept["data"]["delivery"][&id]["ok"], false, "{kept}");
+}

@@ -28468,25 +28468,29 @@ mod assistant {
         {
             let mut journal = JOURNAL.lock().unwrap();
             ensure_loaded(&mut journal);
-            match journal.recent.iter_mut().rev().find(|item| item["id"] == entry["id"]) {
-                Some(item) => *item = entry.clone(),
-                None => journal.recent.push_back(entry.clone()),
-            }
-            while journal.recent.len() > 300 {
-                journal.recent.pop_front();
-            }
-            // 在锁里写、一行一次写完：几条线程（大脑的事件、通话、渠道）同时记时不会写串
-            if entry["streaming"] != json!(true) {
-                let day = chrono::Local::now().format("%Y-%m-%d").to_string();
-                let _ = std::fs::create_dir_all(journal_dir());
-                if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(journal_dir().join(format!("{day}.jsonl")))
-                {
-                    use std::io::Write;
-                    let _ = file.write_all(format!("{entry}\n").as_bytes());
-                }
-            }
+            store(&mut journal, entry);
         }
         crate::notify_all_clients("assistant.entry", json!({ "entry": entry }));
+    }
+
+    /// 记进内存里最近的那些、写进当天的文件（调用方拿着锁）
+    fn store(journal: &mut Journal, entry: &Value) {
+        match journal.recent.iter_mut().rev().find(|item| item["id"] == entry["id"]) {
+            Some(item) => *item = entry.clone(),
+            None => journal.recent.push_back(entry.clone()),
+        }
+        while journal.recent.len() > 300 {
+            journal.recent.pop_front();
+        }
+        // 在锁里写、一行一次写完：几条线程（大脑的事件、通话、渠道）同时记时不会写串
+        if entry["streaming"] != json!(true) {
+            let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+            let _ = std::fs::create_dir_all(journal_dir());
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(journal_dir().join(format!("{day}.jsonl"))) {
+                use std::io::Write;
+                let _ = file.write_all(format!("{entry}\n").as_bytes());
+            }
+        }
     }
 
     fn entry(kind: &str, source: &str, words: &str, data: Value) -> Value {
@@ -28507,6 +28511,60 @@ mod assistant {
     /// 记一条说明（通话、P2P 文字的开始结束这些；source 是 call:<渠道> / p2ptext:<渠道>）
     pub fn note(words: &str, source: &str) {
         record(&entry("notice", source, words, json!({})));
+    }
+
+    /// 渠道层自己在聊天工具里回的话（bot 命令、绑定、收不了的消息、按钮取回的内容、P2P 文字里自己回的）：记成助手的一条（data.command），回条目 id。
+    /// 同 Friday 的 AssistantRuntime.commandReply（2026-12-05 用户：「发给 schat 的内容助手页也应该能看到才对，不然我明明在电脑前，你非要我看手机」）
+    pub fn command_reply(words: &str, source: &str) -> Option<String> {
+        let words = words.trim();
+        if words.is_empty() {
+            return None;
+        }
+        let item = entry("assistant", source, words, json!({ "command": true }));
+        record(&item);
+        Some(text(&item, "id").to_string())
+    }
+
+    /// 聊天工具里打的、渠道层直接答的命令（/status、/sessions、/bind…）：记成用户的一条（data.command），助手页上看得到问了什么。
+    /// 只记日志，不叫醒大脑（同 Friday 的 AssistantRuntime.commandInput）
+    pub fn command_input(words: &str, source: &str) {
+        let words = words.trim();
+        if !words.is_empty() {
+            record(&entry("user", source, words, json!({ "command": true })));
+        }
+    }
+
+    /// 发到聊天工具的结果记回这条（data.delivery[渠道 id] = {ok, error}；Friday 的助手页上「没发到 X」）。
+    /// 一条分几次发（超长切条、主人和群各一份）：有一次没发出去就算没发到，后来发成的不盖掉（同 Friday 的 AssistantRuntime.markDelivered）
+    pub fn mark_delivered(entry_id: &str, channel: &str, error: &str) {
+        if entry_id.is_empty() || channel.is_empty() {
+            return;
+        }
+        let changed = {
+            let mut journal = JOURNAL.lock().unwrap();
+            ensure_loaded(&mut journal);
+            let Some(item) = journal.recent.iter().rev().find(|item| text(item, "id") == entry_id) else { return };
+            let old = &item["data"]["delivery"][channel];
+            if old["ok"] == json!(false) && error.is_empty() {
+                return;
+            }
+            let mark = if error.is_empty() { json!({ "ok": true }) } else { json!({ "ok": false, "error": error }) };
+            if *old == mark {
+                return;
+            }
+            let mut item = item.clone();
+            if !item["data"].is_object() {
+                item["data"] = json!({});
+            }
+            if !item["data"]["delivery"].is_object() {
+                item["data"]["delivery"] = json!({});
+            }
+            item["data"]["delivery"][channel] = mark;
+            // 改和记在同一把锁里：两个渠道同时报结果时不互相盖掉
+            store(&mut journal, &item);
+            item
+        };
+        crate::notify_all_clients("assistant.entry", json!({ "entry": changed }));
     }
 
     // MARK: - 旁边的人说的（同 Friday 2026-11-24，Friday 仓库 qt/docs/ASSISTANT.md §16.3.1）
@@ -29141,7 +29199,7 @@ mod assistant {
     /// 按模板推一条回执：客户端通知、开了通知的聊天工具（tag：#短号，引用回复它就直接发给那段会话）、P2P 文字
     fn push_receipt(words: &str, tag: Option<&str>) {
         crate::notify_all_clients("assistant.push", json!({ "text": words, "kind": "receipt", "targets": [] }));
-        crate::channels::push(words, "receipt", tag);
+        crate::channels::push(words, "receipt", tag, "");
         crate::calls::text_push(words);
     }
 
@@ -30402,7 +30460,7 @@ mod assistant {
                     // 主动说的（会话动静叫醒的）按推送规则推给用户（LOUD）；用户自己问的回答就在助手页上
                     if source == "receipt" && !silent && loud {
                         crate::notify_all_clients("assistant.push", json!({ "text": item["text"], "kind": "reply", "targets": [] }));
-                        crate::channels::push(text(&item, "text"), "reply", None);
+                        crate::channels::push(text(&item, "text"), "reply", None, text(&item, "id"));
                         crate::calls::text_push(text(&item, "text"));
                     }
                     deliver(&source, &item, silent);
@@ -30438,29 +30496,37 @@ mod assistant {
         }
     }
 
-    /// 助手的回复送回说话的地方（桌面端、语音的就在助手页上 / 念出来了，不用送）
+    /// 助手的回复送回说话的地方（桌面端、语音的就在助手页上 / 念出来了，不用送）；发到聊天工具的发没发成记回这条（mark_delivered）
     fn deliver(source: &str, item: &Value, silent: bool) {
+        let id = text(item, "id");
+        let details = text(&item["data"], "details").trim();
         // 电话里说的：回复念出来了，长内容发到那个聊天里
-        if let Some(channel) = source.strip_prefix("call:") {
-            let details = text(&item["data"], "details");
-            if !details.trim().is_empty() {
-                crate::channels::deliver_reply(channel, "", details);
-            }
+        if let Some(channel) = source.strip_prefix("call:")
+            && !details.is_empty()
+        {
+            crate::channels::deliver_reply(channel, "", details, id);
         }
+        let words = if silent { "" } else { text(item, "text").trim() };
+        // 出错、被打断的：聊天里那条也写上（助手页上有标记；同 Friday 2026-12-05 的流式对账）——被打断的说了话才补，出错的没说话也说一声
+        let error = text(&item["data"], "error");
+        let ending = if item["interrupted"] == json!(true) {
+            if words.is_empty() && details.is_empty() { String::new() } else { "（被打断）".to_string() }
+        } else if !error.is_empty() {
+            format!("（出错了：{error}）")
+        } else {
+            String::new()
+        };
+        let details = [details, ending.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
         // P2P 文字里打的：回复发回通道
         if source.starts_with("p2ptext:") {
-            let mut reply = if silent { String::new() } else { text(item, "text").to_string() };
-            let details = text(&item["data"], "details");
-            if !details.trim().is_empty() {
-                reply = if reply.is_empty() { details.to_string() } else { format!("{reply}\n\n{details}") };
-            }
-            if !reply.trim().is_empty() {
+            let reply = [words, details.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
+            if !reply.is_empty() {
                 crate::calls::text_reply(source, &reply);
             }
         }
         // 聊天工具里说的：回到那个渠道
         if crate::channels::is_channel(source) {
-            crate::channels::deliver_reply(source, if silent { "" } else { text(item, "text") }, text(&item["data"], "details"));
+            crate::channels::deliver_reply(source, words, &details, id);
         }
     }
 
@@ -32996,23 +33062,41 @@ mod channels {
         ]
     }
 
+    /// 渠道层自己回的话（命令、绑定、收不了的消息、按钮取回的内容…）：发过去，也记成助手的一条、发没发成记回去
+    /// （同 Friday 的 ChannelHub.reply，2026-12-05：发到聊天工具的话助手页上都看得到）
     fn reply(id: &str, chat: &str, words: &str) {
-        send_split(id, chat, words, "", &Vec::new());
+        let entry = crate::assistant::command_reply(words, id);
+        let sent = send_split(id, chat, words, "", &Vec::new());
+        if let Some(entry) = entry {
+            crate::assistant::mark_delivered(&entry, id, sent.err().as_deref().unwrap_or(""));
+        }
     }
 
-    /// 发一段（纯文本、超长切条）：回最后一条的消息 id
-    fn send_split(id: &str, chat: &str, words: &str, reply_to: &str, buttons: &Buttons) -> Option<String> {
-        let platform = platform(id)?;
+    /// 发到聊天工具的提示（语音没发出去、合成不了…）：发过去，助手页上也记一条说明（同 Friday 的 ChannelHub.hint）
+    fn hint(id: &str, chat: &str, words: &str) {
+        let _ = send_split(id, chat, words, "", &Vec::new());
+        crate::assistant::note(&note_text(words), id);
+    }
+
+    /// 提示外面的全角括号（聊天里是旁白的样子）：记成说明时去掉（同 Friday 的 ChannelHub.noteText）
+    pub fn note_text(words: &str) -> String {
+        let trimmed = words.trim();
+        trimmed.strip_prefix('（').and_then(|rest| rest.strip_suffix('）')).filter(|inner| !inner.is_empty()).unwrap_or(trimmed).to_string()
+    }
+
+    /// 发一段（纯文本、超长切条）：回最后一条的消息 id；发不出去回原因（切的几条有一条没发出去就停）
+    fn send_split(id: &str, chat: &str, words: &str, reply_to: &str, buttons: &Buttons) -> Result<String, String> {
+        let platform = platform(id).ok_or_else(|| "渠道没连上".to_string())?;
         let plain = plain_text(words);
         let parts = split(&plain, platform.max_length());
-        let mut last = None;
+        let mut last = Err("没有要发的".to_string());
         for (index, part) in parts.iter().enumerate() {
             let buttons = if index + 1 == parts.len() && platform.buttons() { buttons.clone() } else { Vec::new() };
             match platform.send(chat, part, if index == 0 { reply_to } else { "" }, &buttons) {
-                Ok(message) => last = Some(message),
+                Ok(message) => last = Ok(message),
                 Err(error) => {
                     crate::serve_log("channels", &format!("{id} 发不出去：{error}"));
-                    return None;
+                    return Err(error);
                 }
             }
         }
@@ -33087,7 +33171,7 @@ mod channels {
             return;
         }
         std::thread::spawn(move || {
-            send_split(&id, &chat, &words, "", &Vec::new());
+            let _ = send_split(&id, &chat, &words, "", &Vec::new());
         });
     }
 
@@ -33105,6 +33189,8 @@ mod channels {
             .map(|rest| rest.split_whitespace().last().unwrap_or("").to_string())
             .filter(|code| code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()))
         {
+            // 2026-12-05 绑定这句和回的话都记在助手页上（同 Friday）
+            crate::assistant::command_input(&words, id);
             let valid = BIND
                 .lock()
                 .unwrap()
@@ -33420,6 +33506,10 @@ mod channels {
         let body = words.trim_start_matches('/');
         let (name, argument) = body.split_once(char::is_whitespace).map(|(name, rest)| (name, rest.trim())).unwrap_or((body, ""));
         let name = name.split('@').next().unwrap_or(name);
+        // 2026-12-05 这里直接答的命令：这句记在助手页上（回复由 reply 记）；/new 要做的事交给助手，say_from 会记（同 Friday 的 ChannelHub.answeredCommands）
+        if matches!(name, "help" | "start" | "status" | "sessions" | "stop" | "voiceprint") || (name == "new" && argument.is_empty()) {
+            crate::assistant::command_input(words, id);
+        }
         match name {
             "help" | "start" => {
                 let mut lines = vec!["直接说话就是跟 Friday 的助手说：派活、问进度都行。".to_string()];
@@ -33581,11 +33671,14 @@ mod channels {
             let Some(pcm) = pcm.filter(|_| ok) else {
                 crate::serve_log("channels", &format!("{id}：语音回复没合成：{said}"));
                 if SPEECH_HINTED.lock().unwrap().insert(id.clone()) {
-                    let hint = format!(
+                    let words = format!(
                         "（要我用语音回，得能「说话」：在 Friday 的 设置 › 能力 装本地语音，或在 设置 › 服务与密钥 接一个能说话的服务（{}）；不想要语音回复可以在 设置 › 助手 里关掉「语音消息用语音回」）",
                         said.trim()
                     );
-                    send_split(&id, &chat, &hint, "", &Vec::new());
+                    hint(&id, &chat, &words);
+                } else {
+                    // 2026-12-05 提示过的：助手页上也记一条（以前只打日志，助手页上以为发了语音；同 Friday）
+                    crate::assistant::note(&format!("语音没合成，没发到聊天里：{}", said.trim()), &id);
                 }
                 return;
             };
@@ -33595,11 +33688,12 @@ mod channels {
                 Ok(path) => path,
                 Err(error) => {
                     crate::serve_log("channels", &format!("{id}：语音回复存不下：{error}"));
+                    crate::assistant::note(&format!("语音存不下，没发到聊天里：{error}"), &id);
                     return;
                 }
             };
             if let Err(error) = platform.send_audio(&chat, &path, duration, &wave) {
-                send_split(&id, &chat, &format!("（语音没发出去：{error}）"), "", &Vec::new());
+                hint(&id, &chat, &format!("（语音没发出去：{error}）"));
             }
         });
     }
@@ -33626,8 +33720,8 @@ mod channels {
         crate::assistant::mentioned_approval(&plain_text(words)).map(|event| approve_buttons(&event)).unwrap_or_default()
     }
 
-    /// 助手回这个渠道的话：回到最近跟它说话的那个会话
-    pub fn deliver_reply(id: &str, words: &str, details: &str) {
+    /// 助手回这个渠道的话：回到最近跟它说话的那个会话；entry：助手页上那条，发没发成记回去（2026-12-05，同 Friday）
+    pub fn deliver_reply(id: &str, words: &str, details: &str, entry: &str) {
         TYPING.lock().unwrap().remove(id);
         let Some(chat) = LAST_CHAT.lock().unwrap().get(id).cloned().or_else(|| first_owner_chat(id)) else { return };
         let mut message = words.trim().to_string();
@@ -33635,11 +33729,12 @@ mod channels {
             message = if message.is_empty() { details.trim().to_string() } else { format!("{message}\n\n{}", details.trim()) };
         }
         if !message.is_empty() {
-            let id = id.to_string();
+            let (id, entry) = (id.to_string(), entry.to_string());
             std::thread::spawn(move || {
                 let buttons =
                     if platform(&id).is_some_and(|platform| platform.buttons()) { mentioned_buttons(&message) } else { Vec::new() };
-                send_split(&id, &chat, &message, "", &buttons);
+                let sent = send_split(&id, &chat, &message, "", &buttons);
+                crate::assistant::mark_delivered(&entry, &id, sent.err().as_deref().unwrap_or(""));
             });
         }
     }
@@ -33697,7 +33792,7 @@ mod channels {
                     .collect();
                 let buttons: Buttons = if platform.buttons() && !row.is_empty() { vec![row] } else { Vec::new() };
                 let words = crate::assistant::question_card(&question, platform.buttons());
-                if let Some(message) = send_split(&id, &chat, &words, "", &buttons) {
+                if let Ok(message) = send_split(&id, &chat, &words, "", &buttons) {
                     let mut cards = CARDS.lock().unwrap();
                     if cards.len() > 500 {
                         cards.clear();
@@ -33708,8 +33803,9 @@ mod channels {
         });
     }
 
-    /// 回执、助手主动说的：推到开了「通知」的渠道的全部主人和绑定的群；回执带 #短号（引用回复它 = 直接发给那段会话），能加按钮的带「接着做」
-    pub fn push(words: &str, kind: &str, tag: Option<&str>) {
+    /// 回执、助手主动说的：推到开了「通知」的渠道的全部主人和绑定的群；回执带 #短号（引用回复它 = 直接发给那段会话），能加按钮的带「接着做」。
+    /// entry：助手主动说的那条（空 = 回执），发没发成记回去（2026-12-05，同 Friday 的 onPush）
+    pub fn push(words: &str, kind: &str, tag: Option<&str>, entry: &str) {
         let targets = notify_targets();
         if targets.is_empty() {
             return;
@@ -33717,6 +33813,7 @@ mod channels {
         let words = words.to_string();
         let tag = tag.map(str::to_string);
         let kind = kind.to_string();
+        let entry = entry.to_string();
         std::thread::spawn(move || {
             for (id, chat) in targets {
                 let Some(platform) = platform(&id) else { continue };
@@ -33731,7 +33828,9 @@ mod channels {
                     (None, _) if platform.buttons() => mentioned_buttons(&words),
                     _ => Vec::new(),
                 };
-                if let Some(message) = send_split(&id, &chat, &words, "", &buttons)
+                let sent = send_split(&id, &chat, &words, "", &buttons);
+                crate::assistant::mark_delivered(&entry, &id, sent.as_ref().err().map(String::as_str).unwrap_or(""));
+                if let Ok(message) = sent
                     && let Some(tag) = &tag
                 {
                     let mut sent = SENT.lock().unwrap();
@@ -36506,7 +36605,7 @@ mod calls {
                     let me = link(&self.text.channel).map(|link| link.bot_id.load(Ordering::Relaxed)).unwrap_or(0);
                     let reply = json!({ "requestId": self.text.request, "targetType": Some(text(&request, "targetType")).filter(|kind| !kind.is_empty()).unwrap_or("audio"), "fromUserId": me, "toUserId": self.text.peer, "timestamp": now_ms() });
                     self.text_signal_out("upgrade_reject", &reply.to_string(), json!({}));
-                    self.text_deliver("这里只能打字。要语音或视频，直接给我打电话就行。");
+                    self.text_say("这里只能打字。要语音或视频，直接给我打电话就行。");
                 }
                 "offer" => {
                     let Some(connection) = &self.text.connection else {
@@ -36594,10 +36693,16 @@ mod calls {
                     }
                     let id = Some(text(&message, "id")).filter(|id| !id.is_empty()).unwrap_or(text(&message, "fileName")).to_string();
                     if self.text.noticed.insert(id) {
-                        self.text_deliver("这里我只看得懂文字。图片、视频、语音和文件请在我们的普通聊天里发给我。");
+                        self.text_say("这里我只看得懂文字。图片、视频、语音和文件请在我们的普通聊天里发给我。");
                     }
                 }
             }
+        }
+
+        /// 这里自己回的话（不是大脑说的）：发过去，助手页上也记一条（同 Friday 的 AssistantTextSession.say，2026-12-05）
+        fn text_say(&mut self, words: &str) {
+            self.text_deliver(words);
+            crate::assistant::command_reply(words, &self.text.source);
         }
 
         fn text_deliver(&mut self, words: &str) {
