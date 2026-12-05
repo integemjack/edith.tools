@@ -4429,19 +4429,6 @@ fn hub_signal(session: &str, signal: &str) {
     }
 }
 
-/// 助手页回执上的「批准 / 拒绝」（assistant.resolveApproval {machineID, eventID, approved}）：eventID 是常驻那份按（会话、调用）
-/// 算的，对上这个网关手上的那件待确认就答它
-fn assistant_resolve_approval(params: &Value) -> Reply {
-    let wanted = params["eventID"].as_str().unwrap_or("").to_uppercase();
-    let found = STATE.lock().unwrap().approvals.iter().find_map(|(id, pending)| {
-        (stable_uuid(&[&pending.session, "approval", &pending.call]).to_uppercase() == wanted).then(|| id.clone())
-    });
-    let Some(event_id) = found else {
-        return Err((NOT_FOUND, "这件待确认已经没了（答过了，或不在这个客户端上）".into()));
-    };
-    handle("runner.resolveApproval", &json!({ "eventID": event_id, "approved": params["approved"].as_bool().unwrap_or(false) }))
-}
-
 fn busy(session: &Stored) -> Result<(), (i64, String)> {
     if STATE.lock().unwrap().generating.contains(&session.id) {
         return Err((NOT_ALLOWED, "这段会话在干活：先停下".into()));
@@ -4931,8 +4918,8 @@ fn handle(method: &str, params: &Value) -> Reply {
             STATE.lock().unwrap().activity = false;
             Ok(json!({}))
         }
-        // 助手在常驻那份里（脑子是 EDITH 的「助手」会话）：回执上的「批准 / 拒绝」是这个网关手上的待确认，在这里答
-        "assistant.resolveApproval" => assistant_resolve_approval(params),
+        // 助手在常驻那份里（脑子是 EDITH 的「助手」会话）：回执上的「批准 / 拒绝」（assistant.resolveApproval）也交给它——
+        // 它经大脑的 approvals.resolve 答，转达中 / 结局 / 没转达到写回那条回执（2026-12-05，以前这里答了、回执不变）。
         // 不用常驻那份时没有助手：助手页说没开
         "assistant.status" if serve_mode() == "off" => Ok(json!({ "enabled": false, "reacting": false })),
         "assistant.subscribe" if serve_mode() == "off" => Ok(json!({
@@ -28484,7 +28471,10 @@ mod assistant {
         }
         // 在锁里写、一行一次写完：几条线程（大脑的事件、通话、渠道）同时记时不会写串
         if entry["streaming"] != json!(true) {
-            let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+            // 改了的追加在它那一天的文件末尾（同 Friday 的 Journal::update；以前写进当天的，前几天的回执改了在翻历史时出现两条）
+            let day = chrono::DateTime::parse_from_rfc3339(text(entry, "at"))
+                .map(|at| at.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|_| chrono::Local::now().format("%Y-%m-%d").to_string());
             let _ = std::fs::create_dir_all(journal_dir());
             if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(journal_dir().join(format!("{day}.jsonl"))) {
                 use std::io::Write;
@@ -28982,8 +28972,8 @@ mod assistant {
     }
 
     /// 替用户答一段会话里一件等确认的调用（交给那段会话的大脑：approvals.resolve，edith 2026-11-25 起认）。event：事件 id（开头几位也行），
-    /// 空 = 最新那件。who：谁批的（记进日志）。回「已批准：标题 摘要」/「已拒绝：…」，答不了的回原因
-    pub fn resolve_approval(session: &str, event: &str, approved: bool, who: &str) -> Result<String, String> {
+    /// 空 = 最新那件。who：谁批的（记进日志）；by：助手页那条回执上的结局写成「已批准（by）」。回「已批准：标题 摘要」/「已拒绝：…」，答不了的回原因
+    pub fn resolve_approval(session: &str, event: &str, approved: bool, who: &str, by: &str) -> Result<String, String> {
         let track = BOARD.lock().unwrap().tracks.get(session).cloned().ok_or("找不到这段会话了")?;
         let wanted = event.trim().to_uppercase();
         let approval = if wanted.is_empty() {
@@ -28998,31 +28988,48 @@ mod assistant {
                 "已经处理过了（没有这件等确认的调用）".into()
             });
         };
-        let directory = if track.cwd.is_empty() { crate::default_directory() } else { track.cwd.clone() };
-        let request = json!({
-            "session": session, "call": approval["call"], "agent": approval["agent"],
-            "decision": if approved { "allow" } else { "deny" },
-        });
-        let reply = crate::serve_brain_for(&directory)
-            .and_then(|brain| brain.request("approvals.resolve", request, Duration::from_secs(10)))
-            .map_err(|error| format!("没转达到：{error}（这台的 EDITH 太旧时不能替你批：升级后再试）"))?;
-        if reply["resolved"] != json!(true) {
-            return Err("已经处理过了".into());
-        }
-        with_track(session, |track| {
-            track.approvals.retain(|item| item["eventID"] != approval["eventID"]);
-            if track.status == "approval" && track.approvals.is_empty() {
-                track.status = "running".into();
+        // 大脑报这件不等了的事件可能比回话先到：先记下是谁批的，没答上再还原
+        let event = text(&approval, "eventID").to_uppercase();
+        let previous = note_resolver(&event, by);
+        match ask_brain(session, &track.cwd, &approval["call"], &approval["agent"], approved) {
+            Ok(true) => {}
+            Ok(false) => {
+                restore_resolver(&event, previous);
+                return Err("已经处理过了".into());
             }
-        });
+            Err(error) => {
+                restore_resolver(&event, previous);
+                return Err(format!("没转达到：{error}（这台的 EDITH 太旧时不能替你批：升级后再试）"));
+            }
+        }
+        drop_from_board(session, &event);
         let all: Vec<String> = rows().iter().map(|(id, _)| hex(id)).collect();
         let result = if approved { "批准" } else { "拒绝" };
         note(&format!("{who}{result}了 {} 的工具调用：{}", short_id(session, &all), text(&approval, "summary")), "");
         Ok(format!("已{result}：{} {}", text(&approval, "title"), text(&approval, "summary")))
     }
 
-    /// 聊天工具里点的「批准 / 拒绝」（ok: / no: + 事件 id）：找到是哪段会话的哪一件再答
-    pub fn resolve_approval_event(event: &str, approved: bool, who: &str) -> Result<String, String> {
+    /// 交给那段会话的大脑答一件等确认的调用（approvals.resolve）：答上了回 true，它已经不在等这件了（答过了、停了）回 false
+    fn ask_brain(session: &str, cwd: &str, call: &Value, agent: &Value, approved: bool) -> Result<bool, String> {
+        let directory = if cwd.is_empty() { crate::default_directory() } else { cwd.to_string() };
+        let request = json!({ "session": session, "call": call, "agent": agent, "decision": if approved { "allow" } else { "deny" } });
+        let reply =
+            crate::serve_brain_for(&directory).and_then(|brain| brain.request("approvals.resolve", request, Duration::from_secs(10)))?;
+        Ok(reply["resolved"] == json!(true))
+    }
+
+    /// 答上了：状态板上这件不用等了（大脑的事件随后也会到）
+    fn drop_from_board(session: &str, event: &str) {
+        with_track(session, |track| {
+            track.approvals.retain(|item| text(item, "eventID").to_uppercase() != event);
+            if track.status == "approval" && track.approvals.is_empty() {
+                track.status = "running".into();
+            }
+        });
+    }
+
+    /// 聊天工具里点的「批准 / 拒绝」（ok: / no: + 事件 id）：找到是哪段会话的哪一件再答。by：点的人（回执上写「已批准（by）」）
+    pub fn resolve_approval_event(event: &str, approved: bool, who: &str, by: &str) -> Result<String, String> {
         let wanted = event.trim().to_uppercase();
         let session = BOARD
             .lock()
@@ -29032,7 +29039,246 @@ mod assistant {
             .find(|(_, track)| track.approvals.iter().any(|item| text(item, "eventID").to_uppercase() == wanted))
             .map(|(id, _)| id.clone())
             .ok_or("已经处理过了")?;
-        resolve_approval(&session, &wanted, approved, who)
+        resolve_approval(&session, &wanted, approved, who, by)
+    }
+
+    // MARK: - 回执上的「批准 / 拒绝」（同 Friday 2026-12-05 b0eab754，Friday 仓库 qt/docs/ASSISTANT.md §1.1「点了之后回执跟着变」）
+    //
+    // 用户报「点击后没有更新状态」：以前网关认出手上那件待确认就答、结果丢掉，回执上按钮一直在。现在交给这里（assistant.resolveApproval），
+    // 「要确认」回执（data.event approval、带 approvalEventID、没有 data.question）怎样了写在它的 data.approval = {state, text, approved}：
+    // resolving 转达中（不进日志）→ approved / denied（「已批准」「已拒绝」，写进日志）；会话已经不等了按它在会话里怎么结束的写（settled_text，
+    // approved / denied / closed）；没转达到是 failed（原因在 text、按钮还在，不进日志）。不论在哪批的（会话里、聊天工具、大脑 resolve_approval、
+    // 助手页）都核对：大脑报这件不等了（approval 事件 waiting false）按它的结局写；这段会话的确认变了、一轮做完、又开了一轮时，状态板上
+    // 不在等的也写上结局。
+
+    /// 助手页上点的（谁去批的里记这个：结局写成「已批准」，不带括号里的人）
+    const PAGE_RESOLVER: &str = "@page";
+
+    #[derive(Default)]
+    struct Approvals {
+        /// 还没结局的「要确认」回执：事件 id（大写）→ 那条（第一次用到时读回最近 7 天的，不在最近几百条里的也照样写回去）
+        receipts: HashMap<String, Value>,
+        loaded: bool,
+        /// 不再等的调用在会话里是怎么结束的：事件 id → approved / denied / stopped（最多记 500 个）
+        outcomes: HashMap<String, &'static str>,
+        order: VecDeque<String>,
+        /// 谁去批的：事件 id → 聊天工具里点的人、「助手」、PAGE_RESOLVER
+        resolvers: HashMap<String, String>,
+    }
+
+    static APPROVALS: LazyLock<Mutex<Approvals>> = LazyLock::new(|| Mutex::new(Approvals::default()));
+
+    /// 拿着锁的记账（第一次用时读回最近 7 天的回执）。锁的先后：APPROVALS → JOURNAL，别反过来
+    fn approvals() -> std::sync::MutexGuard<'static, Approvals> {
+        let mut approvals = APPROVALS.lock().unwrap();
+        if !approvals.loaded {
+            approvals.loaded = true;
+            let since = chrono::Local::now() - chrono::Duration::days(7);
+            let (oldest, at) = (since.format("%Y-%m-%d").to_string(), crate::iso(since.into()));
+            // 旧的先读：同一个 id 后写的算
+            let mut latest: HashMap<String, Value> = HashMap::new();
+            let files = journal_files();
+            for file in files.iter().rev() {
+                if file.file_stem().is_some_and(|stem| stem.to_string_lossy().as_ref() >= oldest.as_str()) {
+                    for entry in read_file(file) {
+                        latest.insert(text(&entry, "id").to_string(), entry);
+                    }
+                }
+            }
+            for entry in latest.values().filter(|entry| text(entry, "at") >= at.as_str()) {
+                track_receipt(&mut approvals, entry);
+            }
+        }
+        approvals
+    }
+
+    fn approval_settled(state: &str) -> bool {
+        matches!(state, "approved" | "denied" | "closed")
+    }
+
+    /// 记着这条（只管带按钮的「要确认」回执、还没结局的）
+    fn track_receipt(approvals: &mut Approvals, entry: &Value) {
+        let data = &entry["data"];
+        if text(entry, "kind") != "receipt" || data.get("question").is_some() || text(data, "event") != "approval" {
+            return;
+        }
+        let event = text(data, "approvalEventID").to_uppercase();
+        if event.is_empty() || approval_settled(text(&data["approval"], "state")) {
+            return;
+        }
+        approvals.receipts.insert(event, entry.clone());
+    }
+
+    /// 改记着的那条回执的 data.approval、推给看着的客户端；persist：写进日志、不再记着（结局才写；转达中 / 没转达到只在界面上）。
+    /// 拿着 APPROVALS 推：转达中和结局一先一后，不会后推的旧样子盖掉新的
+    fn mark_receipt(approvals: &mut Approvals, event: &str, approval: Value, persist: bool) {
+        let tracked = if persist { approvals.receipts.remove(event) } else { approvals.receipts.get(event).cloned() };
+        let Some(tracked) = tracked else { return };
+        let item = {
+            let mut journal = JOURNAL.lock().unwrap();
+            ensure_loaded(&mut journal);
+            let mut item = journal.recent.iter().rev().find(|item| item["id"] == tracked["id"]).cloned().unwrap_or(tracked);
+            if !item["data"].is_object() {
+                item["data"] = json!({});
+            }
+            item["data"]["approval"] = approval;
+            if persist {
+                store(&mut journal, &item);
+            }
+            item
+        };
+        crate::notify_all_clients("assistant.entry", json!({ "entry": item }));
+    }
+
+    /// 会话那边已经不等这件了：结局按它在会话里怎么结束的写（同 Friday 的 settledText）
+    fn settled_text(approvals: &Approvals, event: &str) -> (&'static str, String) {
+        let by = approvals.resolvers.get(event).map(String::as_str).unwrap_or("");
+        let (state, mine, session, someone) = match approvals.outcomes.get(event).copied() {
+            None => return ("closed", "会话已经不在等确认了".into()),
+            Some("approved") => ("approved", "已批准", "已在会话里批准", "已批准"),
+            Some("denied") => ("denied", "已拒绝", "已在会话里拒绝", "已拒绝"),
+            Some(_) => return ("closed", "会话停了，没有执行".into()),
+        };
+        let words = match by {
+            PAGE_RESOLVER => mine.to_string(),
+            "" => session.to_string(),
+            by => format!("{someone}（{by}）"),
+        };
+        (state, words)
+    }
+
+    fn settle_receipt(approvals: &mut Approvals, event: &str) {
+        if !approvals.receipts.contains_key(event) {
+            return;
+        }
+        let (state, words) = settled_text(approvals, event);
+        mark_receipt(approvals, event, json!({ "state": state, "text": words }), true);
+    }
+
+    /// 记下是谁去批的，回原来记的（没答上时还原：别人先在聊天工具里批的「已批准（Jack）」不被这次盖掉）
+    fn note_resolver(event: &str, by: &str) -> Option<String> {
+        let mut approvals = approvals();
+        if approvals.resolvers.len() > 500 {
+            approvals.resolvers.clear();
+        }
+        approvals.resolvers.insert(event.to_string(), by.to_string())
+    }
+
+    fn restore_resolver(event: &str, previous: Option<String>) {
+        let mut approvals = approvals();
+        match previous {
+            Some(by) => approvals.resolvers.insert(event.to_string(), by),
+            None => approvals.resolvers.remove(event),
+        };
+    }
+
+    /// 大脑报这件不再等了（approval 事件 waiting false：approved true / false，没有是没人答、停了）：记下怎么结束的，回执写上结局
+    fn approval_ended(event: &str, approved: Option<bool>) {
+        let outcome = match approved {
+            Some(true) => "approved",
+            Some(false) => "denied",
+            None => "stopped",
+        };
+        let mut approvals = approvals();
+        if approvals.outcomes.insert(event.to_string(), outcome).is_none() {
+            approvals.order.push_back(event.to_string());
+        }
+        while approvals.order.len() > 500 {
+            if let Some(old) = approvals.order.pop_front() {
+                approvals.outcomes.remove(&old);
+            }
+        }
+        settle_receipt(&mut approvals, event);
+    }
+
+    /// 按状态板核对这段会话记着的回执：状态板上它不再等的写上结局（同 Friday 的 reconcileApprovalReceipts；状态板上没有这段的不动）
+    fn reconcile_receipts(session: &str) {
+        let waiting: Option<HashSet<String>> = BOARD
+            .lock()
+            .unwrap()
+            .tracks
+            .get(session)
+            .map(|track| track.approvals.iter().map(|item| text(item, "eventID").to_uppercase()).collect());
+        let Some(waiting) = waiting else { return };
+        let conversation = json!(crate::upper(session));
+        let mut approvals = approvals();
+        let settling: Vec<String> = approvals
+            .receipts
+            .iter()
+            .filter(|(event, entry)| entry["data"]["conversationID"] == conversation && !waiting.contains(*event))
+            .map(|(event, _)| event.clone())
+            .collect();
+        for event in settling {
+            settle_receipt(&mut approvals, &event);
+        }
+    }
+
+    /// 日志里的一条（最近的几百条里没有就翻文件）
+    fn find_entry(id: &str) -> Option<Value> {
+        if let Some(found) = recent(300).into_iter().rev().find(|item| text(item, "id") == id) {
+            return Some(found);
+        }
+        journal_files().iter().find_map(|file| read_file(file).into_iter().find(|item| text(item, "id") == id))
+    }
+
+    /// 这件等确认的调用在哪：(会话, 工作目录, call, agent)。状态板上的；没有（常驻那份重启过）按回执里记的——答不答得上由大脑说了算
+    fn locate_approval(event: &str, receipt: Option<&Value>) -> Option<(String, String, Value, Value)> {
+        {
+            let board = BOARD.lock().unwrap();
+            for (session, track) in &board.tracks {
+                if let Some(item) = track.approvals.iter().find(|item| text(item, "eventID").to_uppercase() == event) {
+                    return Some((session.clone(), track.cwd.clone(), item["call"].clone(), item["agent"].clone()));
+                }
+            }
+        }
+        let data = &receipt?["data"];
+        let call = text(data, "approvalCall");
+        let session = crate::lower(text(data, "conversationID"));
+        if call.is_empty() || session.is_empty() {
+            return None;
+        }
+        let cwd = crate::stored_session(&session).map(|stored| stored.cwd).unwrap_or_default();
+        Some((session, cwd, json!(call), data["approvalAgent"].clone()))
+    }
+
+    /// 助手页回执上点的「批准 / 拒绝」（assistant.resolveApproval {eventID, approved, entryID?}，同 Friday 的 AssistantRuntime::resolveApproval）：
+    /// 那条先标转达中，交给那段会话的大脑（approvals.resolve），怎样了写回那条。entryID：点的那条（不在记着的里时按它找）
+    fn resolve_from_page(event: &str, approved: bool, entry_id: &str) {
+        let (previous, receipt) = {
+            let mut approvals = approvals();
+            if !approvals.receipts.contains_key(event)
+                && !entry_id.is_empty()
+                && let Some(entry) = find_entry(entry_id)
+            {
+                track_receipt(&mut approvals, &entry);
+            }
+            let previous = approvals.resolvers.insert(event.to_string(), PAGE_RESOLVER.to_string());
+            mark_receipt(&mut approvals, event, json!({ "state": "resolving", "approved": approved }), false);
+            (previous, approvals.receipts.get(event).cloned())
+        };
+        let target = locate_approval(event, receipt.as_ref());
+        let outcome = match &target {
+            Some((session, cwd, call, agent)) => ask_brain(session, cwd, call, agent, approved),
+            None => Ok(false),
+        };
+        match outcome {
+            Ok(true) => {
+                let (state, words) = if approved { ("approved", "已批准") } else { ("denied", "已拒绝") };
+                mark_receipt(&mut approvals(), event, json!({ "state": state, "text": words }), true);
+                if let Some((session, ..)) = &target {
+                    drop_from_board(session, event);
+                }
+            }
+            // 已经不等了（在会话里、聊天工具里先处理了，会话停了）：写上真正的结局
+            Ok(false) => {
+                restore_resolver(event, previous);
+                settle_receipt(&mut approvals(), event);
+            }
+            Err(error) => {
+                restore_resolver(event, previous);
+                mark_receipt(&mut approvals(), event, json!({ "state": "failed", "text": format!("没转达到：{error}") }), false);
+            }
+        }
     }
 
     /// 回执、助手的话里说到的 #短号（3–32 位十六进制）
@@ -29678,6 +29924,10 @@ mod assistant {
         }
         item["refs"] = json!([crate::upper(session)]);
         record(&item);
+        // 「要确认」的：记着，结局写回这条（2026-12-05）
+        if event == "approval" {
+            track_receipt(&mut approvals(), &item);
+        }
         let push = should_push(level, &track) && !BOARD.lock().unwrap().presence.values().any(|viewed| viewed == session);
         // 聊天工具：带 #短号（引用回复它就直接发给那段会话）
         let all: Vec<String> = rows().iter().map(|(id, _)| hex(id)).collect();
@@ -29756,6 +30006,11 @@ mod assistant {
             on_own_event(turn, kind, data);
             return;
         }
+        // 2026-12-05 大脑报一件确认不再等了（waiting false；approved 是怎么答的，没有是没人答、停了）：助手页那条回执写上结局。
+        // 在下面认不认这段会话之前（常驻那份重启后没在跟的会话的也算）
+        if kind == "approval" && data["waiting"] != json!(true) {
+            approval_ended(&crate::stable_uuid(&[session, "approval", text(data, "call")]), data["approved"].as_bool());
+        }
         // 这一轮开始时才认（客人的、分出去的另一支不上状态板）；没在跟的会话的别的事件不看（流式的字很多）
         if kind != "turn.started" && !BOARD.lock().unwrap().tracks.contains_key(session) {
             return;
@@ -29823,6 +30078,8 @@ mod assistant {
                 });
                 // 它又开了一轮（用户自己接着说了、别处让它做了）：还挂着的「要不要接着做」不用答了
                 close_offers(session, "它已经接着做别的了");
+                // 上一轮的确认都不等了：助手页上那几条回执写上结局
+                reconcile_receipts(session);
             }
             // 干活时补充的话：最后那条回答回的是它了（子智能体交回的不算）
             "input" => {
@@ -29913,8 +30170,14 @@ mod assistant {
                         short_id(session, &all),
                         text(data, "summary")
                     );
-                    receipt(session, "approval", "immediate", words, json!({ "approvalEventID": approval["eventID"] }));
+                    // call、agent 也记在回执上：常驻那份重启过、状态板上没了这件时，助手页上点的照样能交给大脑
+                    let mut extra = json!({ "approvalEventID": approval["eventID"], "approvalCall": call });
+                    if approval["agent"].is_string() {
+                        extra["approvalAgent"] = approval["agent"].clone();
+                    }
+                    receipt(session, "approval", "immediate", words, extra);
                 }
+                reconcile_receipts(session);
             }
             "done" => {
                 let mut finished = None;
@@ -29939,6 +30202,7 @@ mod assistant {
                     finished = Some((track.clone(), brief));
                 });
                 let Some((track, brief)) = finished else { return };
+                reconcile_receipts(session);
                 // 后台子智能体交回、定时任务的：照样出回执；分诊：出错、在问你立即，用户在等的及时，别的汇总
                 let level = match text(&brief, "status") {
                     "error" | "question" => "immediate",
@@ -30944,7 +31208,7 @@ mod assistant {
                 }
                 mention(&session);
                 let approve = arguments.get("approve").and_then(Value::as_bool).unwrap_or(false);
-                match resolve_approval(&session, &argument("event_id"), approve, "助手") {
+                match resolve_approval(&session, &argument("event_id"), approve, "助手", "助手") {
                     Ok(done) => (true, done),
                     Err(error) => (false, format!("没处理成：{error}")),
                 }
@@ -31285,6 +31549,8 @@ mod assistant {
                     let _ = std::fs::remove_file(file);
                 }
                 {
+                    let mut approvals = approvals();
+                    approvals.receipts.clear();
                     let mut journal = JOURNAL.lock().unwrap();
                     journal.recent.clear();
                     journal.loaded = true;
@@ -31315,6 +31581,17 @@ mod assistant {
                 let source = params["source"].as_str().filter(|source| !source.is_empty()).unwrap_or("voice");
                 Ok(json!({ "entry": overheard(said, source, params["detail"].as_str().unwrap_or(""), params["data"].clone()) }))
             }
+            // 助手页回执上的「批准 / 拒绝」：先回、转达在后台做，转达中 / 结局 / 没转达到写回那条回执的 data.approval（2026-12-05）
+            "assistant.resolveApproval" => {
+                let event = params["eventID"].as_str().unwrap_or("").trim().to_uppercase();
+                if event.is_empty() {
+                    return Err(invalid("缺少 eventID"));
+                }
+                let approved = params["approved"] == json!(true);
+                let entry = params["entryID"].as_str().unwrap_or("").to_string();
+                std::thread::spawn(move || resolve_from_page(&event, approved, &entry));
+                Ok(json!({}))
+            }
             // 助手页上的卡片（日志条目的 data.question）：这里只有等用户点头才让会话接着做的那两种（§19）
             "assistant.answerQuestion" => {
                 let answers: Vec<String> =
@@ -31337,6 +31614,8 @@ mod assistant {
     /// 常驻那份起来时：状态板变了 80 毫秒合并推一次，每 30 秒看有没有卡住的
     pub fn start() {
         load_session_id();
+        // 读回最近 7 天还没结局的「要确认」回执
+        drop(approvals());
         crate::channels::apply();
         std::thread::spawn(|| {
             let mut last_stall = Instant::now();
@@ -31611,6 +31890,40 @@ mod assistant {
                 question_card(&ask("还可以做的：\n顺手把注册页也改了", &["开始"], true), false),
                 "#3f2a 登录页 做完了：\n还可以做的：\n顺手把注册页也改了\n1. 开始\n回复这条：编号，或者直接写你的想法"
             );
+        }
+
+        /// 2026-12-05 只记带按钮的「要确认」回执；会话不等了的结局同 Friday 的 settledText
+        #[test]
+        fn approval_receipts_settle_like_fridays() {
+            let mut approvals = Approvals::default();
+            let receipt = |event: &str, data: Value| {
+                let mut data = data;
+                data["approvalEventID"] = json!(event);
+                json!({ "id": event, "kind": "receipt", "data": data })
+            };
+            track_receipt(&mut approvals, &receipt("e1", json!({ "event": "approval" })));
+            track_receipt(&mut approvals, &receipt("e2", json!({ "event": "approval", "approval": { "state": "denied" } })));
+            track_receipt(&mut approvals, &receipt("e3", json!({ "event": "approval", "approval": { "state": "failed" } })));
+            track_receipt(&mut approvals, &receipt("e4", json!({ "event": "approval", "question": {} })));
+            track_receipt(&mut approvals, &receipt("e5", json!({ "event": "finished" })));
+            let mut tracked: Vec<&String> = approvals.receipts.keys().collect();
+            tracked.sort();
+            assert_eq!(tracked, ["E1", "E3"], "有结局的、问题卡片、别的回执不记；没转达到的还记着");
+
+            let settled = |approvals: &Approvals| settled_text(approvals, "E1");
+            assert_eq!(settled(&approvals), ("closed", "会话已经不在等确认了".to_string()));
+            approvals.outcomes.insert("E1".into(), "approved");
+            assert_eq!(settled(&approvals), ("approved", "已在会话里批准".to_string()));
+            approvals.resolvers.insert("E1".into(), "Jack".into());
+            assert_eq!(settled(&approvals), ("approved", "已批准（Jack）".to_string()));
+            approvals.resolvers.insert("E1".into(), PAGE_RESOLVER.into());
+            assert_eq!(settled(&approvals), ("approved", "已批准".to_string()));
+            approvals.outcomes.insert("E1".into(), "denied");
+            assert_eq!(settled(&approvals), ("denied", "已拒绝".to_string()));
+            approvals.resolvers.remove("E1");
+            assert_eq!(settled(&approvals), ("denied", "已在会话里拒绝".to_string()));
+            approvals.outcomes.insert("E1".into(), "stopped");
+            assert_eq!(settled(&approvals), ("closed", "会话停了，没有执行".to_string()));
         }
     }
 }
@@ -33465,11 +33778,12 @@ mod channels {
                 return platform.answer_callback(&message.callback_id, "没开「在聊天工具里批准」：请到 Friday 里确认");
             }
             let kind = channel(id).map(|config| text(&config, "kind").to_string()).unwrap_or_default();
-            let who = format!("{}在 {} 里", owner_name(id, &message.sender_id), kind_title(&kind));
+            let name = owner_name(id, &message.sender_id);
+            let who = format!("{name}在 {} 里", kind_title(&kind));
             let (id, callback, event) = (id.to_string(), message.callback_id.clone(), event.to_string());
             // 要问大脑：别卡着收消息的线程
             std::thread::spawn(move || {
-                let answer = match crate::assistant::resolve_approval_event(&event, approved, &who) {
+                let answer = match crate::assistant::resolve_approval_event(&event, approved, &who, &name) {
                     Ok(_) => if approved { "已批准" } else { "已拒绝" }.to_string(),
                     Err(error) => error,
                 };

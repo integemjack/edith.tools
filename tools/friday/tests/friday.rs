@@ -2880,6 +2880,122 @@ fn assistant_permission_switches() {
     finish(&mut resident, "a4");
 }
 
+/// 助手页回执上点「批准 / 拒绝」之后回执跟着变（同 Friday 2026-12-05 b0eab754，Friday 仓库 qt/docs/ASSISTANT.md §1.1）：以前网关认出手上
+/// 那件待确认就答、结果丢掉，回执上的按钮一直在。现在交给常驻那份经大脑 approvals.resolve 答，转达中 / 结局 / 没转达到写回那条回执的
+/// data.approval；在会话里批掉的、停了的、一轮做完时还挂着的也写上结局
+#[test]
+fn approval_receipts_follow_the_buttons() {
+    let home = scratch("friday-approval-receipts");
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    write_session(&home, &work);
+    let brain = FakeBrain::new();
+    register(&home, &brain, &work);
+    let mut client = Client::start_with(&home, &work, &[("EDITH_FRIDAY_HUB_IDLE", "60")]);
+    let hello = client.send("hello", json!({ "protocol": 1 }));
+    let (mut gateway, mut resident) = (None, None);
+    for _ in 0..2 {
+        let mut link = brain.accept(15).expect("少了一条连接");
+        let reply = link.handshake(json!({ "name": "EDITH", "version": "test" }));
+        match reply["name"].as_str() {
+            Some("friday-client") => gateway = Some(link),
+            Some("friday") => resident = Some(link),
+            other => panic!("不认识的连接 {other:?}：{reply}"),
+        }
+    }
+    let (mut gateway, mut resident) = (gateway.unwrap(), resident.unwrap());
+    let list = gateway.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    reply(&mut gateway, &list, json!([]));
+    let agents = gateway.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    reply(&mut gateway, &agents, json!([]));
+    assert!(client.reply(hello).get("error").is_none());
+    // 开着助手（助手页看的就是它），这里只看回执：不叫醒它
+    let config = client.request("assistant.settings.update", json!({ "enabled": true, "autoWakesPerHour": 0 }))["config"].clone();
+    assert_eq!(config["autoWakesPerHour"], 0);
+    client.request("assistant.subscribe", json!({ "count": 1 }));
+
+    // 会话要确认一件：等那条「要确认」回执
+    let ask = |resident: &mut Link, client: &mut Client, call: &str, summary: &str| -> Value {
+        let approval = json!({ "call": call, "tool": "run_shell", "summary": summary, "agent": null, "waiting": true });
+        push(resident, SESSION, "t1", "approval", approval);
+        let wanted = |entry: &Value| entry["data"]["event"] == "approval" && entry["text"].as_str().unwrap_or("").contains(summary);
+        client.event("assistant.entry", |params| wanted(&params["entry"]))["params"]["entry"].clone()
+    };
+    // 会话里这件不等了（approved：怎么答的，None 是没人答、停了）
+    let ended = |resident: &mut Link, call: &str, approved: Option<bool>| {
+        let mut data = json!({ "call": call, "tool": "run_shell", "summary": "", "agent": null, "waiting": false });
+        if let Some(approved) = approved {
+            data["approved"] = json!(approved);
+        }
+        push(resident, SESSION, "t1", "approval", data);
+    };
+    // 那条回执改成了 state：推给助手页的 data.approval
+    let changed = |client: &mut Client, receipt: &Value, state: &str| -> Value {
+        let id = receipt["id"].clone();
+        let pushed =
+            client.event("assistant.entry", |params| params["entry"]["id"] == id && params["entry"]["data"]["approval"]["state"] == state);
+        pushed["params"]["entry"]["data"]["approval"].clone()
+    };
+    // 日志里记的（重新打开助手页看到的）
+    let saved = |client: &mut Client, receipt: &Value| -> Value {
+        let entries = client.request("assistant.subscribe", json!({ "count": 50 }))["entries"].as_array().unwrap().clone();
+        entries.into_iter().find(|entry| entry["id"] == receipt["id"]).expect("日志里没有这条")["data"]["approval"].clone()
+    };
+    let click = |client: &mut Client, receipt: &Value, approved: bool| {
+        let params =
+            json!({ "machineID": "local", "eventID": receipt["data"]["approvalEventID"], "approved": approved, "entryID": receipt["id"] });
+        assert_eq!(client.request("assistant.resolveApproval", params), json!({}));
+    };
+    let handed = |resident: &mut Link| resident.wait_for(10, |message| message["method"] == "approvals.resolve").expect("没交给大脑");
+    push(&mut resident, SESSION, "t1", "turn.started", json!({ "text": "清理一下构建目录", "origin": { "kind": "user" } }));
+
+    // 1. 助手页上点「批准」：先转圈，交给大脑答上了是「已批准」，写进日志；大脑随后报这件不等了，结局不变
+    let first = ask(&mut resident, &mut client, "call_1", "跑命令：rm -rf build");
+    assert!(first["data"]["approvalEventID"].is_string() && first["data"].get("approval").is_none(), "{first}");
+    click(&mut client, &first, true);
+    assert_eq!(changed(&mut client, &first, "resolving")["approved"], true);
+    let resolve = handed(&mut resident);
+    assert_eq!(
+        (resolve["params"]["session"].as_str(), resolve["params"]["call"].as_str(), resolve["params"]["decision"].as_str()),
+        (Some(SESSION), Some("call_1"), Some("allow"))
+    );
+    reply(&mut resident, &resolve, json!({ "resolved": true }));
+    assert_eq!(changed(&mut client, &first, "approved"), json!({ "state": "approved", "text": "已批准" }));
+    ended(&mut resident, "call_1", Some(true));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(saved(&mut client, &first), json!({ "state": "approved", "text": "已批准" }));
+
+    // 2. 在会话里批掉的（客户端的会话里点了允许）：回执写「已在会话里批准」，进日志
+    let second = ask(&mut resident, &mut client, "call_2", "跑命令：cargo clean");
+    ended(&mut resident, "call_2", Some(true));
+    assert_eq!(changed(&mut client, &second, "approved"), json!({ "state": "approved", "text": "已在会话里批准" }));
+    assert_eq!(saved(&mut client, &second)["text"], "已在会话里批准");
+
+    // 3. 没转达到：原因写在回执上、按钮还在（不进日志）；再点一次时会话那边已经不等了（大脑答没在等）：写上结局
+    let third = ask(&mut resident, &mut client, "call_3", "跑命令：rm -rf target");
+    click(&mut client, &third, false);
+    assert_eq!(changed(&mut client, &third, "resolving")["approved"], false);
+    let resolve = handed(&mut resident);
+    assert_eq!(resolve["params"]["decision"], "deny");
+    resident.send(json!({ "jsonrpc": "2.0", "id": resolve["id"], "error": { "code": -32603, "message": "大脑忙不过来" } }));
+    assert_eq!(changed(&mut client, &third, "failed"), json!({ "state": "failed", "text": "没转达到：大脑忙不过来" }));
+    assert!(saved(&mut client, &third).is_null(), "没转达到不进日志");
+    click(&mut client, &third, false);
+    changed(&mut client, &third, "resolving");
+    let resolve = handed(&mut resident);
+    reply(&mut resident, &resolve, json!({ "resolved": false }));
+    assert_eq!(changed(&mut client, &third, "closed"), json!({ "state": "closed", "text": "会话已经不在等确认了" }));
+
+    // 4. 会话停了（大脑报不等了、没人答）：「会话停了，没有执行」；一轮做完时还挂着的也写上结局
+    let fourth = ask(&mut resident, &mut client, "call_4", "跑命令：make dist");
+    ended(&mut resident, "call_4", None);
+    assert_eq!(changed(&mut client, &fourth, "closed")["text"], "会话停了，没有执行");
+    let fifth = ask(&mut resident, &mut client, "call_5", "跑命令：make install");
+    push(&mut resident, SESSION, "t1", "done", json!({ "answer": "停在安装那一步", "stopped": true, "error": null }));
+    assert_eq!(changed(&mut client, &fifth, "closed")["text"], "会话已经不在等确认了");
+    assert_eq!(saved(&mut client, &fifth)["state"], "closed");
+}
+
 /// 2026-11-26 会话额度用完 / 余额不足在等恢复（大脑的 notice 带 quota）：状态板标「等额度」，不算卡住；又有动静（恢复了、接着做）回到在跑。
 /// 以前一直当在跑，5 分钟后报「卡住了｜好一阵没动静」（239 上智谱套餐到期时实测）
 #[test]
