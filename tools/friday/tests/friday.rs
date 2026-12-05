@@ -3095,7 +3095,9 @@ open(os.path.join(here, "started"), "w").close()
 inbox, seen = os.path.join(here, "inbox.jsonl"), 0
 while not closed.is_set():
     if os.path.exists(inbox):
-        lines = open(inbox).read().splitlines()
+        # 只认写完的行（测试那头正写着的半行下次再读）
+        data = open(inbox).read()
+        lines = data[: data.rfind("\n") + 1].splitlines()
         for line in lines[seen:]:
             print(line, flush=True)
         seen = len(lines)
@@ -3151,7 +3153,8 @@ fn channel_replies_show_on_the_assistant_page() {
     let inbound = |words: &str| {
         let line = json!({ "type": "message", "chatKey": "c1", "senderID": "u1", "senderName": "我", "text": words });
         let mut inbox = std::fs::OpenOptions::new().create(true).append(true).open(chat.join("inbox.jsonl")).unwrap();
-        writeln!(inbox, "{line}").unwrap();
+        // 一次写完一整行：writeln! 照 Value 的 Display 一小段一小段地写，脚本正好读到半行会当成一条、后半截就丢了（CI 的 macos-x64 上碰到过）
+        inbox.write_all(format!("{line}\n").as_bytes()).unwrap();
     };
     let sent = || -> Vec<String> {
         std::fs::read_to_string(chat.join("sent.jsonl"))
