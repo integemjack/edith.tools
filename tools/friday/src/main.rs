@@ -5081,6 +5081,16 @@ static HTTP: LazyLock<ureq::Agent> = LazyLock::new(|| {
         .into()
 });
 
+/// RFC 3986：只留字母、数字和 -._~
+fn urlencoded(text: &str) -> String {
+    text.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (byte as char).to_string(),
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
 fn http_agent() -> &'static ureq::Agent {
     &HTTP
 }
@@ -5994,8 +6004,17 @@ fn serve_client(stream: TcpStream, token: &str) {
             });
         };
         // 慢的（连大脑、起浏览器开标签）另起线程；别的按收到的顺序（打的字、鼠标键盘不能乱）
-        let slow =
-            ["attach", "browser.open", "powers.importVoice", "powers.deleteVoice", "models.delete", "powers.uninstall", "voice.start"];
+        let slow = [
+            "attach",
+            "browser.open",
+            "powers.importVoice",
+            "powers.deleteVoice",
+            "models.delete",
+            "models.search",
+            "models.files",
+            "powers.uninstall",
+            "voice.start",
+        ];
         let tests = [
             "tools.saveScript",
             "tools.testScript",
@@ -6459,6 +6478,9 @@ fn hub() -> Result<Arc<Brain>, String> {
     Ok(hub)
 }
 
+/// 要等外面的网站、和前后的消息没有先后关系的：不排队，免得终端、听写跟着等
+const NOT_IN_LINE: [&str; 2] = ["models.search", "models.files"];
+
 /// 转给常驻的那份（本地能力、本地模型）；订阅记在这个网关
 fn hub_forward(method: &str, params: &Value) -> Reply {
     let hub = hub().map_err(|error| (NOT_ALLOWED, error))?;
@@ -6494,6 +6516,8 @@ fn hub_forward(method: &str, params: &Value) -> Reply {
     } else if method == "voice.start" {
         // 要等本地语音拉起来
         180
+    } else if NOT_IN_LINE.contains(&method) {
+        90
     } else {
         30
     };
@@ -8374,6 +8398,13 @@ mod models {
             }
         }
 
+        fn title(self) -> &'static str {
+            match self {
+                Source::ModelScope => "魔搭",
+                Source::HuggingFace => "Hugging Face",
+            }
+        }
+
         fn other(self) -> Source {
             match self {
                 Source::ModelScope => Source::HuggingFace,
@@ -8929,7 +8960,12 @@ mod models {
     }
 
     fn get_json(url: &str, bearer: &str) -> Result<(u16, Value, String), String> {
-        let mut request = crate::http_agent().get(url).header("User-Agent", format!("Friday/{}", crate::VERSION));
+        let mut request = crate::http_agent()
+            .get(url)
+            .config()
+            .timeout_global(Some(Duration::from_secs(25)))
+            .build()
+            .header("User-Agent", format!("Friday/{}", crate::VERSION));
         if !bearer.is_empty() {
             request = request.header("Authorization", format!("Bearer {bearer}"));
         }
@@ -9002,6 +9038,82 @@ mod models {
             }
         }
         Ok(result)
+    }
+
+    /// 按名字搜 GGUF 仓库（同 Friday 的 ModelCatalog：下载次数多的在前，空的就是最热门的），最多 30 个
+    fn search(source: Source, query: &str) -> Result<Vec<Value>, String> {
+        let query = crate::urlencoded(query.trim());
+        let (url, bearer) = match source {
+            Source::ModelScope => (
+                format!(
+                    "https://modelscope.cn/openapi/v1/models?filter.library=gguf&page_size=30&page_number=1&sort=downloads&search={query}"
+                ),
+                String::new(),
+            ),
+            Source::HuggingFace => (
+                format!(
+                    "{}/api/models?filter=gguf&limit=30&sort=downloads&direction=-1&expand%5B%5D=downloads&expand%5B%5D=pipeline_tag&search={query}",
+                    hf_endpoint()
+                ),
+                hf_token(),
+            ),
+        };
+        let (status, body, _) = get_json(&url, &bearer)?;
+        found(source, status, &body)
+    }
+
+    fn found(source: Source, status: u16, body: &Value) -> Result<Vec<Value>, String> {
+        let list = match source {
+            Source::ModelScope => &body["data"]["models"],
+            Source::HuggingFace => body,
+        };
+        let Some(list) = list.as_array().filter(|_| status == 200) else {
+            let reason = ["message", "error"].iter().find_map(|key| body[*key].as_str()).filter(|text| !text.is_empty());
+            return Err(reason.map_or_else(|| format!("HTTP {status}"), str::to_string));
+        };
+        Ok(list
+            .iter()
+            .filter_map(|item| {
+                let id = item["id"].as_str().filter(|id| valid_repo(id))?;
+                let task = item["pipeline_tag"].as_str().or_else(|| item["tasks"][0].as_str()).unwrap_or("");
+                Some(json!({ "id": id, "source": source.raw(), "downloads": item["downloads"].as_u64().unwrap_or(0), "kind": kind_of(id, task) }))
+            })
+            .collect())
+    }
+
+    /// 仓库里能下的几档，小的在前；suggested：不写量化档时下的那一档。认不出档的只有一项（quant 空着，下的时候也这么写）
+    fn tiers(repo: &str, files: &[RemoteFile], family: Option<&Family>) -> Vec<Value> {
+        let Some(suggested) = pick(repo, "", files, family) else { return Vec::new() };
+        let mut all: Vec<Selection> = Vec::new();
+        for file in files.iter().filter(|file| is_model_file(&file.path) && is_first_piece(&file.path)) {
+            let quant = quant_from_file(&file.path);
+            if quant.is_empty() || all.iter().any(|tier| tier.quant == quant) {
+                continue;
+            }
+            all.extend(pick(repo, &quant, files, family));
+        }
+        if !all.iter().any(|tier| tier.quant == suggested.quant) {
+            all.push(suggested.clone());
+        }
+        // 生图 / 生视频还没下的配套文件也要下
+        let parts: u64 = family.map_or(0, |family| {
+            family.components.iter().filter(|component| component_path(component).is_none()).map(|component| component.size).sum()
+        });
+        all.sort_by_key(|tier| tier.model_bytes);
+        all.iter()
+            .map(|tier| {
+                let bytes = tier.model_bytes + if family.is_none() { tier.mmproj_bytes } else { parts };
+                json!({ "quant": tier.quant, "sizeBytes": bytes, "suggested": tier.quant == suggested.quant })
+            })
+            .collect()
+    }
+
+    /// 要下的是哪一份：写了档的按档，没写的生图 / 生视频用它推荐的那份，其余按 select 的先后
+    fn pick(repo: &str, quant: &str, files: &[RemoteFile], family: Option<&Family>) -> Option<Selection> {
+        family
+            .filter(|family| quant.is_empty() && repo.eq_ignore_ascii_case(&family.recommended_repo) && !family.recommended_file.is_empty())
+            .and_then(|family| select_file(files, &family.recommended_file))
+            .or_else(|| select(files, quant))
     }
 
     /// 下仓库里的这几个文件（已经有、大小对的跳过；有 SHA-256 的先下到 .incomplete、校验过再改名）。progress：这几个文件已下的字节
@@ -9424,15 +9536,7 @@ mod models {
         let repo = repo_of(id);
         let quant = quant_of(id);
         let files = list_files(source, &repo)?;
-        let mut selection = None;
-        if let Some(family) = &family
-            && quant.is_empty()
-            && repo.eq_ignore_ascii_case(&family.recommended_repo)
-            && !family.recommended_file.is_empty()
-        {
-            selection = select_file(&files, &family.recommended_file);
-        }
-        let selection = selection.or_else(|| select(&files, &quant)).ok_or_else(|| {
+        let selection = pick(&repo, &quant, &files, family.as_ref()).ok_or_else(|| {
             if quant.is_empty() {
                 format!("仓库 {repo} 里没有 GGUF 模型文件")
             } else {
@@ -9763,6 +9867,27 @@ mod models {
                 }
                 Ok(json!({}))
             }
+            // 按名字搜、看一个仓库有哪几档（EDITH 桌面客户端的「下载模型」）
+            "models.search" => {
+                let source = source();
+                let models = search(source, params["query"].as_str().unwrap_or(""))
+                    .map_err(|error| (-32603, format!("没搜成（{}）：{error}", source.title())))?;
+                Ok(json!({ "source": source.raw(), "models": models }))
+            }
+            "models.files" => {
+                let repo = repo_of(text(params, "id")?);
+                // 没说从哪下的：默认的那个没有就看另一个
+                let first = source();
+                let (source, files) = match list_files(first, &repo) {
+                    Err(error) if params["source"].is_null() => {
+                        list_files(first.other(), &repo).map(|files| (first.other(), files)).map_err(|_| error)
+                    }
+                    other => other.map(|files| (first, files)),
+                }
+                .map_err(|error| (-32603, error))?;
+                let tiers = tiers(&repo, &files, family_for(&repo).as_ref());
+                Ok(json!({ "id": repo, "source": source.raw(), "kind": kind_of(&repo, ""), "files": tiers }))
+            }
             "models.download" => {
                 let id = text(params, "id")?;
                 let kind = params["kind"].as_str().filter(|kind| !kind.is_empty()).map(str::to_string).unwrap_or_else(|| kind_of(id, ""));
@@ -9886,6 +10011,56 @@ mod models {
     /// 有在下的（常驻的那份闲着不退）
     pub fn busy() -> bool {
         MODELS.lock().unwrap().tasks.values().any(|task| task.running)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn files(all: &[(&str, u64)]) -> Vec<RemoteFile> {
+            all.iter().map(|(path, size)| RemoteFile { path: path.to_string(), size: *size, sha256: String::new() }).collect()
+        }
+
+        fn told(tiers: &[Value]) -> Vec<(&str, u64, bool)> {
+            tiers.iter().map(|t| (t["quant"].as_str().unwrap(), t["sizeBytes"].as_u64().unwrap(), t["suggested"] == true)).collect()
+        }
+
+        #[test]
+        fn lists_what_a_repo_has() {
+            let all = files(&[
+                ("a-UD-Q4_K_XL.gguf", 50),
+                ("a-Q4_K_M.gguf", 45),
+                ("Q8_0/a-Q8_0-00002-of-00002.gguf", 40),
+                ("Q8_0/a-Q8_0-00001-of-00002.gguf", 41),
+                ("mmproj-F16.gguf", 3),
+                ("imatrix.gguf", 1),
+                ("README.md", 9),
+            ]);
+            assert_eq!(told(&tiers("o/a", &all, None)), [("Q4_K_M", 48, true), ("Q4_K_XL", 53, false), ("Q8_0", 84, false)]);
+            // 每一档下的就是那一份
+            for tier in tiers("o/a", &all, None) {
+                let quant = tier["quant"].as_str().unwrap();
+                assert_eq!(pick("o/a", quant, &all, None).unwrap().quant, quant);
+            }
+            // 认不出档的也能下；一个 GGUF 都没有是空的
+            assert_eq!(told(&tiers("o/a", &files(&[("model.gguf", 7)]), None)), [("", 7, true)]);
+            assert!(tiers("o/a", &files(&[("model.safetensors", 7)]), None).is_empty());
+        }
+
+        #[test]
+        fn reads_both_sites() {
+            let ms = json!({ "success": true, "data": { "models": [
+                { "id": "Qwen/Qwen3-VL-8B-GGUF", "downloads": 129030, "tasks": ["image-text-to-text"] },
+                { "id": "x/bge-embedding-GGUF", "downloads": 3, "tasks": [] }, { "id": "坏 的" } ] } });
+            let all = found(Source::ModelScope, 200, &ms).unwrap();
+            assert_eq!(all.len(), 2);
+            assert_eq!((all[0]["kind"].as_str(), all[0]["downloads"].as_u64()), (Some("multimodal"), Some(129030)));
+            assert_eq!(all[1]["kind"], "other");
+            let hf = json!([{ "id": "a/b-GGUF", "downloads": 5, "pipeline_tag": "text-generation" }]);
+            assert_eq!(found(Source::HuggingFace, 200, &hf).unwrap()[0]["kind"], "text");
+            assert_eq!(found(Source::HuggingFace, 429, &json!({ "error": "慢点" })).unwrap_err(), "慢点");
+            assert_eq!(found(Source::ModelScope, 502, &Value::Null).unwrap_err(), "HTTP 502");
+        }
     }
 }
 
@@ -17159,15 +17334,7 @@ mod usage {
             }
         }
 
-        /// RFC 3986：只留字母、数字和 -._~
-        pub fn encode(text: &str) -> String {
-            text.bytes()
-                .map(|byte| match byte {
-                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (byte as char).to_string(),
-                    _ => format!("%{byte:02X}"),
-                })
-                .collect()
-        }
+        pub(crate) use crate::urlencoded as encode;
 
         fn env_or(name: &str, fallback: String) -> String {
             std::env::var(name).ok().filter(|value| !value.is_empty()).unwrap_or(fallback)
@@ -42588,6 +42755,25 @@ mod browser_tools {
     }
 }
 
+/// 做一条请求、回它
+fn answer_request(message: &Value) {
+    let id = message.get("id").cloned().unwrap_or(Value::Null);
+    let method = message["method"].as_str().unwrap_or("");
+    let reply = handle(method, message.get("params").unwrap_or(&json!({})));
+    match &reply {
+        Err((code, message)) => log(&format!("{method} ✗ {code} {message}")),
+        Ok(_) if *TRACE => log(&format!("{method} ✓")),
+        Ok(_) => {}
+    }
+    if id.is_null() {
+        return;
+    }
+    match reply {
+        Ok(result) => send(&json!({ "jsonrpc": "2.0", "id": id, "result": result })),
+        Err((code, message)) => send(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })),
+    }
+}
+
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     if arguments.iter().any(|argument| argument == "--version" || argument == "-V") {
@@ -42629,21 +42815,10 @@ fn main() {
     let (sender, requests) = mpsc::channel::<Value>();
     let worker = std::thread::spawn(move || {
         for message in requests {
-            let id = message.get("id").cloned().unwrap_or(Value::Null);
-            let method = message["method"].as_str().unwrap_or("").to_string();
-            let params = message.get("params").cloned().unwrap_or(json!({}));
-            let reply = handle(&method, &params);
-            match &reply {
-                Err((code, message)) => log(&format!("{method} ✗ {code} {message}")),
-                Ok(_) if *TRACE => log(&format!("{method} ✓")),
-                Ok(_) => {}
-            }
-            if id.is_null() {
-                continue;
-            }
-            match reply {
-                Ok(result) => send(&json!({ "jsonrpc": "2.0", "id": id, "result": result })),
-                Err((code, message)) => send(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })),
+            if message["method"].as_str().is_some_and(|method| NOT_IN_LINE.contains(&method)) {
+                std::thread::spawn(move || answer_request(&message));
+            } else {
+                answer_request(&message);
             }
         }
     });

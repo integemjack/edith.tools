@@ -80,7 +80,10 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   进程 `serve …` 报 `listening` 才算起来，关标准输入就退，闲 15 分钟停掉。目录 `~/.edith/friday/powers`（`FRIDAY_POWERS_DIR`）。
   本地语音的用户音色导入、删（`powers.importVoice` / `deleteVoice`，先 `file.upload`）。
 - **本地模型**（`models.*`）：模型库是魔搭 / Hugging Face 的缓存布局（和这台的 Friday 桌面端共用），量化档、分片、视觉投影的规则同 llama.cpp；
-  从魔搭 / HF 下、强制删。`models.use` 在 EDITH 的 `config.json` 里建本地引擎（`power://llm`、「组织/仓库:量化档」）给会话换上，
+  从魔搭 / HF 下、强制删。
+  `models.search {query, source?}` 按名字搜 GGUF 仓库（回 `{source, models: [{id, source, downloads, kind}]}`，下载次数多的在前、最多 30 个，
+  `query` 空着是最热门的）；`models.files {id, source?}` 看一个仓库有哪几档（回 `{id, source, kind, files: [{quant, sizeBytes, suggested}]}`，
+  没给 `source` 时默认的那个没有就看另一个）——EDITH 桌面客户端的「下载模型」用，要等外面的网站，网关里不排队。`models.use` 在 EDITH 的 `config.json` 里建本地引擎（`power://llm`、「组织/仓库:量化档」）给会话换上，
   大脑每段请求前问常驻的那份 `model.endpoint`（能力协议 §6.6）：拉起 friday-llm，回地址、令牌、`x_friday`（模型文件、会话、优先级）。
   本地大模型关掉时本地引擎跟着标 `disabled`。生图 / 生视频的模型「使用」后记在 `~/.edith/friday/settings.json`。
 - **Claude Code**（Friday.Powers 的 claudecode Power，桥 friday-claudecode，协议见 Friday.Powers 的 `docs/claudecode-protocol.md`；
@@ -421,7 +424,7 @@ cp edith ~/.friday-server/bin/                            # 或者 edith 在 PAT
 | 终端 | `term.open` / `attach` / `detach` / `write` / `resize` / `close`、`terminals`、`term.output` 事件 |
 | 浏览器 | `browser.open` / `select` / `close` / `navigate` / `watch` / `container` / `fit` / `input` / `dialog` / `handOverDone`、`browser`、`browser.frame`、`browser.handOver` 事件 |
 | 本地能力（特性 `powers`、`userVoices`） | `powers.subscribe` / `unsubscribe` / `refresh` / `install` / `cancel` / `uninstall` / `setEnabled` / `setOption` / `start` / `stop` / `importVoice` / `deleteVoice`、`powers` 事件 |
-| 本地模型（特性 `models`） | `models.subscribe` / `unsubscribe` / `refresh` / `use` / `download` / `cancel` / `retry` / `dismiss` / `release` / `delete`、`models`、`modelsFailed` 事件 |
+| 本地模型（特性 `models`） | `models.subscribe` / `unsubscribe` / `refresh` / `search` / `files` / `use` / `download` / `cancel` / `retry` / `dismiss` / `release` / `delete`、`models`、`modelsFailed` 事件 |
 | 定时任务（特性 `loops`） | 会话里的 `/loop …`、`loops.list` / `setPaused` / `runNow` / `remove`、`loops` 事件 |
 | 脚本工具 | `tools.scriptVersions` / `saveScript` / `testScript` / `rollback` / `createScript` / `deleteScript`、`tools.setEnabled` |
 | 钩子（特性 `hooks`）、内置钩子（特性 `builtinHooks`） | `hooks.state` / `saveGlobal` / `trust` / `example` / `setBuiltin` |
