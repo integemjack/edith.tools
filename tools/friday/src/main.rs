@@ -13803,9 +13803,15 @@ mod prompt_files {
             .iter()
             .filter_map(|(name, _, _)| Some((name.clone(), std::fs::read_to_string(dir.join(".upstream").join(name)).ok()?)))
             .collect();
-        // 平台参数只用到这一个（命令、子智能体的工具说明里的「移到{{trash}}」）
+        // 平台参数只用到这几个（「移到{{trash}}」、speak 和 create_tool 的说明），取值同大脑
         let trash = if cfg!(target_os = "macos") { "废纸篓" } else { "回收站" };
-        prompts::setup(bundled, dir.is_dir().then_some(dir), vec![("trash".to_string(), prompts::Platform::Value(trash.to_string()))]);
+        let section = |name: &str, key: &str| (name.to_string(), prompts::Platform::Section(key.to_string()));
+        let platform = vec![
+            ("trash".to_string(), prompts::Platform::Value(trash.to_string())),
+            section("speakResult", "platform.speak-result.file"),
+            section("toolCodeCwd", "platform.tool-code-cwd"),
+        ];
+        prompts::setup(bundled, dir.is_dir().then_some(dir), platform);
         *last = Some(now);
         true
     }
@@ -19145,6 +19151,8 @@ mod caps {
 
     struct Registry {
         loaded: bool,
+        /// 上次读、写 capabilities.json 时它的样子：不一样就是别人改的（`edith --unpack` 从另一台带来的）
+        stamp: Stamp,
         entries: Vec<Value>,
         jobs: Vec<Value>,
         packages: Vec<Value>,
@@ -19159,9 +19167,16 @@ mod caps {
         busy: HashMap<String, std::time::Instant>,
     }
 
+    type Stamp = Option<(std::time::SystemTime, u64)>;
+
+    fn stamp() -> Stamp {
+        std::fs::metadata(settings_path()).ok().and_then(|about| Some((about.modified().ok()?, about.len())))
+    }
+
     static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| {
         Mutex::new(Registry {
             loaded: false,
+            stamp: None,
             entries: Vec::new(),
             jobs: Vec::new(),
             packages: Vec::new(),
@@ -19182,6 +19197,12 @@ mod caps {
         if !registry.loaded || !IS_HUB.load(std::sync::atomic::Ordering::Relaxed) {
             registry.loaded = true;
             load(&mut registry);
+        } else if registry.stamp != stamp() {
+            let jobs = std::mem::take(&mut registry.jobs);
+            load(&mut registry);
+            registry.jobs = jobs;
+            // 另起一个线程推：这里锁着
+            std::thread::spawn(changed);
         }
         change(&mut registry)
     }
@@ -19280,6 +19301,7 @@ mod caps {
                 }
             }
         }
+        registry.stamp = stamp();
         if migrated {
             save(registry);
         }
@@ -19294,9 +19316,10 @@ mod caps {
         let _ = crate::write_json_file(&choices_path(), &json!({ "models": registry.choices }));
     }
 
-    fn save(registry: &Registry) {
+    fn save(registry: &mut Registry) {
         let _ = std::fs::create_dir_all(crate::serve_dir());
         let _ = friday_core::capability_store::save_config(&settings_path(), &registry.entries);
+        registry.stamp = stamp();
     }
 
     fn save_jobs(registry: &mut Registry) {
