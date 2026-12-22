@@ -1709,7 +1709,7 @@ fn tool_models_pick_from_services() {
     write_session(&home, &work);
     let (base, log) = fake_service();
     let engine = json!({ "id": "fake-vl", "title": "假服务", "baseURL": base, "model": "gw-vl-flash", "apiKeySecret": "FAKE_KEY", "supportsVision": true });
-    std::fs::write(home.join("config.json"), json!({ "engines": [engine], "defaultEngine": "fake-vl" }).to_string()).unwrap();
+    std::fs::write(home.join("config.json"), json!({ "engines": [&engine], "defaultEngine": "fake-vl" }).to_string()).unwrap();
     std::fs::write(home.join("secrets.json"), json!({ "FAKE_KEY": "k" }).to_string()).unwrap();
     std::fs::create_dir_all(home.join("friday")).unwrap();
     let connection = json!({ "id": "openaicompatible", "type": "openAICompatible", "title": "假服务", "enabled": true,
@@ -1804,6 +1804,23 @@ fn tool_models_pick_from_services() {
     );
     let file: Value = serde_json::from_str(&std::fs::read_to_string(home.join("friday").join("tool-models.json")).unwrap()).unwrap();
     assert_eq!(file["models"]["imageGeneration"], "openaicompatible|gw-image-old", "{file}");
+
+    // 只加了模型、没接能力的那家（EDITH 自己的客户端加的）：看状态时补上连接，只补一次；密钥名带小写的取不到，不补
+    let other =
+        |id: &str, secret: &str| json!({ "id": id, "title": id, "baseURL": "http://127.0.0.1:9/v1", "model": "m", "apiKeySecret": secret });
+    let config = json!({ "engines": [engine, other("乙", "OTHER_KEY"), other("丙", "low_key")], "defaultEngine": "fake-vl" });
+    std::fs::write(home.join("config.json"), config.to_string()).unwrap();
+    std::fs::write(home.join("secrets.json"), json!({ "FAKE_KEY": "k", "OTHER_KEY": "k", "low_key": "k" }).to_string()).unwrap();
+    let path = home.join("friday").join("capabilities.json");
+    let mut entries = || client.request("capabilities.state", json!({}))["entries"].as_array().unwrap().clone();
+    let titles = |all: &[Value]| all.iter().map(|entry| entry["title"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let all = entries();
+    assert_eq!((titles(&all), &all[1]["options"]["apiKeySecret"]), (vec!["假服务".into(), "乙".into()], &json!("OTHER_KEY")));
+    assert_eq!(entries().len(), 2);
+    // 别的程序改了 capabilities.json（edith --unpack 带来的）：不用重启就认
+    let text = std::fs::read_to_string(&path).unwrap().replace("\"乙\"", "\"乙改过名\"");
+    std::fs::write(&path, text).unwrap();
+    assert_eq!(titles(&entries()), ["假服务", "乙改过名"]);
 }
 
 /// 2026-11-26 看图用到时才确认（同 Friday）：没定的在线模型先当能看、能当看图的模型挑；挑中的接口说不收图（智谱 coding 端点

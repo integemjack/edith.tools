@@ -121,7 +121,7 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   `generate_image` / `generate_video` / `check_job` 是常驻那份的动作（有开着的提供方才给；生视频是异步任务，check_job 取回）。设置页能开关、关掉一项、改名、看任务。
   结果存在 `~/.edith/friday/media/`。提供方包（`.fridayprovider`，脚本提供方）导入、导出、重测、删，脚本照 Friday 的格式跑。
   - **工具选模型**（0.14，同 Friday v2.96）：看图 / 看视频 / 生图 / 生视频 / 说话 / 听录音在 设置 › 工具 里直接选已添加服务里的模型
-    （`capabilities.state` 的 `toolModels`，`capabilities.setModel` / `refreshModels`，选的记在 `~/.edith/friday/tool-models.json`）。
+    （`capabilities.state` 的 `toolModels`，`capabilities.setModel` / `refreshModels`，选的记在 `~/.edith/friday/tool-models.json`）。只加了对话模型、还没有连接的服务（EDITH 桌面客户端加的、手改 config.json 的），看这个状态时自动补一条连接；关着的不动，密钥名带小写的不补。
     看图用能看图的对话模型直接发图；生图等按服务的模型列表（`/models`，带发布时间，存 `service-models.json`）按名字认。
     没选是自动：本地提供方优先，再挑确认过能看图的（看图 / 看视频）、默认对话模型那家的、名字带 flash 的、发布最新的。
   - **能不能看图用到时才确认**（2026-11-26，同 Friday）：引擎表里没定的在线模型（`visionChecked` 不是「接口地址|模型名」/「manual|…」，

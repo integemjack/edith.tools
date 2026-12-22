@@ -16454,6 +16454,30 @@ mod services {
         Ok(())
     }
 
+    /// 有对话模型、还没接上能力的那几家补上连接（只加了模型的：EDITH 自己的客户端、手改 config.json），画图、语音就能选它的
+    pub fn connect_known() {
+        let list = engine_list();
+        for service in installed_services() {
+            let Some(kind) = service.provider else { continue };
+            let engines = engines_of(&service, &list);
+            if engines.is_empty()
+                || engines.iter().any(crate::agent_powers::is_agent)
+                || !enabled(&service)
+                || provider_of(&service).is_some()
+            {
+                continue;
+            }
+            let mut options: Map<String, Value> = service.options.iter().map(|(key, value)| (key.clone(), json!(value))).collect();
+            if service.custom {
+                options.insert("apiKeySecret".into(), json!(service.secret.as_deref().unwrap_or("none")));
+            }
+            // 密钥名带小写的，能力那边取不到（也认不出已经接过，会一遍遍加）
+            if service.secret.as_ref().is_none_or(|name| *name == name.trim().to_uppercase().replace(['-', ' '], "_")) {
+                crate::caps::add_entry(kind, &service.title, options);
+            }
+        }
+    }
+
     /// 密钥库里新加了一个密钥：是已知服务（或它的实例）就自动接入（默认模型）；已经有模型的只补能力提供方
     pub fn install_if_known(secret: &str) {
         let Some(found) = for_secret(secret) else { return };
@@ -21524,6 +21548,7 @@ mod caps {
 
     /// 拉一遍已添加服务的模型列表（连接的、能看图的对话模型所在的接口）
     fn refresh_service_models(force: bool) {
+        crate::services::connect_known();
         for connection in connections() {
             if enabled(&connection)
                 && let Some((base, secret)) = listing_source(&connection)
