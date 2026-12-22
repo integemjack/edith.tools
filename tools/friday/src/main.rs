@@ -13499,10 +13499,48 @@ mod plugins {
         Ok(())
     }
 
+    /// 不是插件，是一个技能（有 SKILL.md 的文件夹），或者一层都是技能的文件夹：包成只带技能的插件，好照插件装、更新、卸。
+    /// name 是没写名字时用的（仓库名、子文件夹名）
+    fn wrap_skills(staging: &Path, base: &Path, name: &str) -> Option<PathBuf> {
+        let has = |path: &Path| path.join("SKILL.md").is_file();
+        if manifest_file(base).is_some() {
+            return None;
+        }
+        let one = has(base);
+        let found: Vec<PathBuf> = if one {
+            vec![base.to_path_buf()]
+        } else if looks_like_plugin(base) {
+            return None;
+        } else {
+            crate::sorted_names(base)
+                .into_iter()
+                .filter(|name| !name.starts_with('.'))
+                .map(|name| base.join(name))
+                .filter(|path| has(path))
+                .collect()
+        };
+        if found.is_empty() {
+            return None;
+        }
+        let name: String = name.chars().map(|c| if c.is_whitespace() || "/\\:*?\"<>|".contains(c) { '-' } else { c }).collect();
+        let name = name.trim_start_matches('.');
+        let wrapped = staging.join(".skills").join(name);
+        for skill in &found {
+            let folder = if one { name.to_string() } else { skill.file_name()?.to_string_lossy().into_owned() };
+            copy_tree(skill, &wrapped.join("skills").join(folder)).ok()?;
+        }
+        let about = match std::fs::read_to_string(base.join("SKILL.md")) {
+            Ok(text) if one => crate::commands::parse(&text).description,
+            _ => format!("{} 个技能", found.len()),
+        };
+        std::fs::write(wrapped.join("plugin.json"), json!({ "name": name, "description": about }).to_string()).ok()?;
+        Some(wrapped)
+    }
+
     fn stage(staging: &Path, base: &Path, token: &str, source: Value) -> Result<Value, String> {
         let Some(plugin_root) = find_root(base) else {
             let _ = std::fs::remove_dir_all(staging);
-            return Err("这不是插件：没找到 plugin.json（Friday 的放在最外层，Claude Code 的在 .claude-plugin/ 里），也没有 skills/、tools/、mcp.json、hooks.json".into());
+            return Err("这不是插件：没找到 plugin.json（Friday 的放在最外层，Claude Code 的在 .claude-plugin/ 里），也没有 skills/、tools/、mcp.json、hooks.json；也不是技能：没找到 SKILL.md".into());
         };
         let contents = read(&plugin_root, true);
         if let Some(problem) = name_problem(contents["name"].as_str().unwrap_or("")) {
@@ -13533,10 +13571,12 @@ mod plugins {
         let (owner, repo) = (&captures[1], &captures[2]);
         let reference = captures.get(3).map_or("HEAD", |reference| reference.as_str());
         let subdirectory = captures.get(4).map(|sub| sub.as_str().to_string()).unwrap_or_default();
+        // 测试里换成本机的假服务
+        let host = std::env::var("FRIDAY_CODELOAD").unwrap_or_else(|_| "https://codeload.github.com".into());
         let (token, staging) = new_staging();
         let archive = staging.with_extension("zip");
         let fetched = crate::powers::fetch(
-            &format!("https://codeload.github.com/{owner}/{repo}/zip/{reference}"),
+            &format!("{host}/{owner}/{repo}/zip/{reference}"),
             &archive,
             &std::sync::atomic::AtomicBool::new(false),
             &mut |_| {},
@@ -13551,6 +13591,8 @@ mod plugins {
         let top: Vec<PathBuf> =
             std::fs::read_dir(&staging).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| path.is_dir()).collect();
         let mut base = if top.len() == 1 { top[0].clone() } else { staging.clone() };
+        // 贴的是 SKILL.md 那个文件的地址：要的是它在的文件夹
+        let subdirectory = subdirectory.strip_suffix("SKILL.md").unwrap_or(&subdirectory).trim_end_matches('/').to_string();
         if !subdirectory.is_empty() {
             let wanted = base.join(&subdirectory);
             if subdirectory.split('/').any(|part| part == "..") || !wanted.is_dir() {
@@ -13559,6 +13601,8 @@ mod plugins {
             }
             base = wanted;
         }
+        let base =
+            wrap_skills(&staging, &base, subdirectory.rsplit('/').next().filter(|name| !name.is_empty()).unwrap_or(repo)).unwrap_or(base);
         stage(&staging, &base, &token, json!({ "type": "github", "url": url.trim() }))
     }
 
@@ -13574,7 +13618,8 @@ mod plugins {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(error);
         }
-        stage(&staging, &staging.clone(), &token, json!({ "type": "file", "path": name }))
+        let base = wrap_skills(&staging, &staging, name.rsplit_once('.').map_or(name, |(stem, _)| stem)).unwrap_or(staging.clone());
+        stage(&staging, &base, &token, json!({ "type": "file", "path": name }))
     }
 
     fn trash(path: &Path) -> Result<(), String> {
@@ -13815,6 +13860,43 @@ mod plugins {
                 Ok(list())
             }
             other => Err((-32601, format!("没有这个方法：{other}"))),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn lone_skills_become_a_plugin() {
+            let root = std::env::temp_dir().join(format!("friday-skills-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let skill = |path: &str, about: &str| {
+                std::fs::create_dir_all(root.join(path).join("scripts")).unwrap();
+                std::fs::write(root.join(path).join("SKILL.md"), format!("---\nname: x\ndescription: {about}\n---\n\n做\n")).unwrap();
+                std::fs::write(root.join(path).join("scripts/a.py"), "1").unwrap();
+            };
+            // 自己就是一个技能（哪怕里面有叫 tools 的文件夹）
+            skill("one/pdf", "填 PDF");
+            std::fs::create_dir_all(root.join("one/pdf/tools")).unwrap();
+            let one = wrap_skills(&root.join("stage-1"), &root.join("one/pdf"), "pdf").unwrap();
+            let got = read(&one, false);
+            assert_eq!((&got["name"], &got["description"], &got["skills"]), (&json!("pdf"), &json!("填 PDF"), &json!(["pdf"])));
+            assert!(one.join("skills/pdf/scripts/a.py").is_file());
+            // 一层都是技能
+            skill("many/a", "甲");
+            skill("many/b", "乙");
+            std::fs::write(root.join("many/README.md"), "x").unwrap();
+            let many = wrap_skills(&root.join("stage-2"), &root.join("many"), "我的 技能").unwrap();
+            let got = read(&many, false);
+            assert_eq!((&got["name"], &got["skills"]), (&json!("我的-技能"), &json!(["a", "b"])));
+            // 插件照旧，什么都没有的不包
+            std::fs::create_dir_all(root.join("plugin/skills")).unwrap();
+            std::fs::create_dir_all(root.join("none")).unwrap();
+            for name in ["plugin", "none"] {
+                assert!(wrap_skills(&root.join("stage-3"), &root.join(name), name).is_none());
+            }
+            let _ = std::fs::remove_dir_all(&root);
         }
     }
 }
@@ -24059,7 +24141,7 @@ mod voiceprint {
     }
 
     /// 文件里的那份 → 登记的（没登记过为 None；电话里那份的维度跟客户端上那份对不上的不要：换了声纹模型）
-    fn parse(object: &Value) -> Option<Enrolled> {
+    pub fn parse(object: &Value) -> Option<Enrolled> {
         let vector = vector_of(&object["vector"]);
         let mut call = vector_of(&object["call"]["vector"]);
         if !vector.is_empty() && call.len() != vector.len() {
