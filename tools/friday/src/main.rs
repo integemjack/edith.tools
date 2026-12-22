@@ -28122,6 +28122,7 @@ path CLAUDE.md
                 "proposals": proposals,
                 "pendingCount": pending_count(),
                 "repository": repository(),
+                "canCode": can_code(),
                 "metaText": meta.text(),
                 "metaUnhealthy": !meta.reason.is_empty(),
                 "canImproveSelf": enabled() && !RUNNING.load(Ordering::Relaxed) && meta.decided >= 3,
