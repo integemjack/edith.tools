@@ -1238,6 +1238,46 @@ fn settings_mcp_and_memory() {
     assert_eq!(client.reply(missing)["error"]["code"], 3);
 }
 
+/// 提示词的历史（prompts.*）：改了文件自己记一版，看得到那一版改了什么；退回去也是一版。没装 git 的机器上没有历史，不测
+#[test]
+fn prompt_versions_show_what_changed() {
+    if !Command::new("git").arg("--version").output().is_ok_and(|output| output.status.success()) {
+        return;
+    }
+    let home = scratch("friday-prompts");
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    let dir = home.join("Prompts");
+    std::fs::create_dir_all(dir.join(".upstream")).unwrap();
+    let bundled = "@@ edith.main\n甲\n乙\n\n@@ edith.memory\n记着\n";
+    std::fs::write(dir.join(".upstream").join("prompts-edith.md"), bundled).unwrap();
+    std::fs::write(dir.join("prompts-edith.md"), bundled).unwrap();
+    let mut client = Client::start_with(&home, &work, &[("EDITH_FRIDAY_HUB", "nobrains")]);
+    client.request("hello", json!({ "protocol": 1 }));
+    let versions = |state: &Value| state["history"].as_array().map_or(0, Vec::len);
+    let mut state = client.request("prompts.get", json!({}));
+    if versions(&state) == 0 {
+        state = client.event("prompts", |params| versions(params) == 1)["params"].clone();
+    }
+    let first = state["history"][0]["id"].clone();
+    // 头一版没有前一版
+    assert_eq!(client.request("prompts.changes", json!({ "id": first })), json!({ "changes": [] }));
+
+    std::fs::write(dir.join("prompts-edith.md"), bundled.replace("乙", "丙")).unwrap();
+    let state = client.event("prompts", |params| versions(params) == 2)["params"].clone();
+    let second = state["history"][0]["id"].clone();
+    let changes = client.request("prompts.changes", json!({ "id": second }));
+    assert_eq!(changes, json!({ "changes": [{ "key": "edith.main", "before": "甲\n乙", "after": "甲\n丙" }] }));
+    let unknown = client.send("prompts.changes", json!({ "id": "HEAD" }));
+    assert!(client.reply(unknown)["error"].is_object());
+
+    let state = client.request("prompts.rollback", json!({ "id": first }));
+    assert_eq!(versions(&state), 3, "{state}");
+    assert_eq!(std::fs::read_to_string(dir.join("prompts-edith.md")).unwrap(), bundled);
+    let back = client.request("prompts.changes", json!({ "id": state["history"][0]["id"] }));
+    assert_eq!(back["changes"][0]["after"], "甲\n乙", "{back}");
+}
+
 /// 终端在常驻的那份里（伪终端真跑 shell）：网关拉起它；开、输出、接上重放、写、关；没人用了它自己退
 #[test]
 fn terminals_live_in_the_resident_part() {

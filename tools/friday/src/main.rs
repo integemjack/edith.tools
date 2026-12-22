@@ -13911,7 +13911,7 @@ mod prompt_files {
     //! EDITH 升级换了自带的就跟着换）；大脑每段请求前看文件变没变，回滚、恢复以后在跑的大脑也用新的。
     //! 自动回滚的开关、说明记在常驻那份的 settings.json（prompts.autoRollback / autoRollbackNote）。
 
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
     use std::time::Duration;
@@ -14096,6 +14096,16 @@ mod prompt_files {
         }
     }
 
+    fn changes(before: &HashMap<String, String>, after: &HashMap<String, String>) -> Vec<Value> {
+        let keys: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+        let text = |sections: &HashMap<String, String>, key: &str| sections.get(key).map_or("", |text| text.trim()).to_string();
+        keys.into_iter()
+            .map(|key| (key, text(before, key), text(after, key)))
+            .filter(|(_, before, after)| before != after)
+            .map(|(key, before, after)| json!({ "key": key, "before": before, "after": after }))
+            .collect()
+    }
+
     pub fn request(method: &str, params: &Value) -> crate::Reply {
         ensure();
         match method {
@@ -14109,6 +14119,18 @@ mod prompt_files {
                     return Err((crate::NOT_FOUND, "没有这个提示词版本".into()));
                 }
                 prompt_store::rollback(id, None);
+            }
+            // 那一版比它前一版改了哪几段（头一版没有前一版，是空的）
+            "prompts.changes" => {
+                let id = params["id"].as_str().unwrap_or("");
+                let known =
+                    prompt_store::state()["history"].as_array().is_some_and(|list| list.iter().any(|entry| entry["id"] == json!(id)));
+                if id.is_empty() || !known {
+                    return Err((crate::NOT_FOUND, "没有这个提示词版本".into()));
+                }
+                let before = prompt_store::sections_at(&format!("{id}^"));
+                let after = if before.is_empty() { Default::default() } else { prompt_store::sections_at(id) };
+                return Ok(json!({ "changes": changes(&before, &after) }));
             }
             "prompts.restoreBundled" => {
                 if upstream_signature(&directory()).is_empty() {

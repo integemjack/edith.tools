@@ -140,7 +140,7 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
 - **命令**（`commands.*`，输入框里的「/名字」）：同 Claude Code 的 slash commands（会话目录的 `.friday/commands/`、`.claude/commands/`，`~/.claude/commands/`，
   `~/.edith/friday/commands/`，这台 Friday 的 Commands，插件的）；发给模型的是展开后的内容（$ARGUMENTS、!`命令`、model、allowed-tools 那一轮免确认），
   对话里照旧显示用户打的。模型能用 `use_command` 自己调（`disable-model-invocation` 的除外）；现成的子智能体是大脑的（`subagent_type`）。
-- **提示词文件**（`prompts.*`）：EDITH 的 `~/.edith/Prompts` 是 git 仓库，文件一变停 1.5 秒自动提交；看历史、回滚、恢复成自带的（`.upstream/`）、
+- **提示词文件**（`prompts.*`）：EDITH 的 `~/.edith/Prompts` 是 git 仓库，文件一变停 1.5 秒自动提交；看历史、那一版改了什么（`prompts.changes {id}` → `{changes: [{key, before, after}]}`）、回滚、恢复成自带的（`.upstream/`）、
   自动回滚的开关；评测现在的和上一版（见下面「复盘」）。
 - **文件存放位置**（`storage.*`）：整个数据根（默认 `~/.edith`）换位置，默认位置留 `storage.json` 指过去（EDITH、网关、edith-connect、edith-websocket 都按它找）；
   「重启服务」时才搬（停掉常驻那份和闲着的大脑，复制、核对、改指向、删旧的）。模型文件夹单独选，默认缓存里的能「搬过来」。
@@ -435,7 +435,7 @@ cp edith ~/.friday-server/bin/                            # 或者 edith 在 PAT
 | 能力提供方、提供方包 | `capabilities.setEnabled` / `setKindAllowed` / `setTitle` / `setOption` / `deleteJob` / `refreshAvailability` / `retest` / `import` / `export` / `deletePackage` |
 | 在线服务商（特性 `services`、`serviceOps`、`serviceUsage`） | `services.install` / `installCustom` / `apply` / `setEnabled` / `uninstall` / `fetchModels` / `usage`（百炼 Token Plan / Coding Plan 用 EDITH 密钥库里的控制台 token `DASHSCOPE_CONSOLE_TOKEN` 或阿里云 AccessKey 查，都没有 / 过期了回 `consoleLogin: missing / expired`，客户端在自己的浏览器里登录后经 `secrets.set` 存过来；同 Friday v2.85）。`usage` 的 `observed` 是 EDITH 顺手记下的（`~/.edith/service-usage.json`：每段请求成功的时间、响应头里的限流余量、额度用完 / 余额不足的时间和恢复时间，格式同 Friday）；大脑的 `usage` 事件转成 `serviceUsage {changes: [{observedKey, observed}]}` 推给订着 `config` 的客户端（特性 `usageEvents`，同 Friday 服务端 v2.34） |
 | 命令（特性 `commands`） | `commands.list`，输入框里的「/名字 参数」 |
-| 提示词文件（特性 `prompts`） | `prompts.get` / `recheck` / `rollback` / `restoreBundled` / `setAutoRollback` / `evaluate`、`prompts` 事件 |
+| 提示词文件（特性 `prompts`） | `prompts.get` / `recheck` / `changes` / `rollback` / `restoreBundled` / `setAutoRollback` / `evaluate`、`prompts` 事件 |
 | 文件存放位置（特性 `storage`） | `storage.get` / `measure` / `move` / `cancel` / `setModels` / `adoptModels` / `restart`、`storage` 事件 |
 | 实时语音（特性 `voice`） | `voice.start` / `stop` / `state` / `feed` / `held` / `interrupt` / `playing` / `played` / `read`、`voice.state` / `voice.audio` / `voice.clearAudio` / `voice.duck` 事件 |
 | 自我改进（特性 `improve`） | `improve.get` / `run` / `runSelf` / `setEnabled` / `setEngine` / `setRepository` / `accept` / `dismiss` / `push` / `discard`、`improve` 事件 |
