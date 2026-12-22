@@ -1238,6 +1238,97 @@ fn settings_mcp_and_memory() {
     assert_eq!(client.reply(missing)["error"]["code"], 3);
 }
 
+/// 换数据存放的位置（storage.*）：整个搬走，程序（bin/）留在原地，旧对话里的附件路径还打得开；那里又放进别的东西就不搬、不盖；还能搬回来
+#[test]
+fn storage_moves_there_and_back() {
+    let home = scratch("friday-storage");
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    let old = home.join(".edith");
+    let put = |path: PathBuf, text: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    put(old.join("config.json"), "{}");
+    put(old.join("bin/edith"), "程序");
+    put(old.join("uploads/u1/图.txt"), "图");
+    put(old.join("projects/p/sessions/a.jsonl"), "一段对话");
+    let there = home.join("disk");
+    put(there.join("别人的.txt"), "别动");
+    let folder = there.join("EDITH");
+    // 空的 EDITH_HOME 等于没指
+    let start = |root: &Path| {
+        let cache = home.join("cache").to_string_lossy().into_owned();
+        let home = home.to_str().unwrap();
+        let mut client = Client::start_with(
+            root,
+            &work,
+            &[
+                ("EDITH_HOME", ""),
+                ("HOME", home),
+                ("USERPROFILE", home),
+                ("FRIDAY_POWERS_DIR", ""),
+                ("EDITH_FRIDAY_HUB", "nobrains"),
+                ("MODELSCOPE_CACHE", &cache),
+            ],
+        );
+        client.request("hello", json!({ "protocol": 1 }));
+        client
+    };
+    let restart = |client: &mut Client| {
+        client.request("storage.restart", json!({}));
+        assert!(
+            edith_tools_support::wait_until(40, || client.child.try_wait().is_ok_and(|status| status.is_some())),
+            "该退出，让客户端重连"
+        );
+        assert!(edith_tools_support::wait_until(40, || !old.join("storage.moving").exists()), "搬完了删掉标记");
+    };
+    let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+
+    let mut client = start(&old);
+    let none = client.send("storage.restart", json!({}));
+    assert!(client.reply(none)["error"].is_object(), "没登记的不搬");
+    let inside = client.send("storage.move", json!({ "folder": old.join("里面") }));
+    assert!(client.reply(inside)["error"].is_object());
+    // 选的文件夹里有东西：在里面建一个 EDITH
+    let state = client.request("storage.move", json!({ "folder": there }));
+    assert_eq!(state["pending"].as_str().map(PathBuf::from), Some(folder.clone()), "{state}");
+    // 登记以后那里放进了别的：不搬、不盖，说为什么
+    put(folder.join("config.json"), "别人的配置");
+    restart(&mut client);
+    assert_eq!(read(folder.join("config.json")), "别人的配置");
+    assert_eq!(read(old.join("projects/p/sessions/a.jsonl")), "一段对话");
+
+    let mut client = start(&old);
+    let state = client.request("storage.get", json!({}));
+    assert!(state["error"].as_str().is_some_and(|error| error.contains("已经有文件")) && state.get("pending").is_none(), "{state}");
+    // 上次断电留下的半份：接着往那里搬
+    put(folder.join(".edith-half"), "");
+    assert!(client.request("storage.move", json!({ "folder": folder })).get("error").is_none());
+    restart(&mut client);
+    assert_eq!(read(folder.join("projects/p/sessions/a.jsonl")), "一段对话");
+    assert!(!old.join("projects").exists() && !old.join("config.json").exists());
+    assert_eq!(read(old.join("bin/edith")), "程序");
+    assert!(!folder.join("bin").exists());
+    assert_eq!(read(there.join("别人的.txt")), "别动");
+    if cfg!(unix) {
+        assert_eq!(read(old.join("uploads/u1/图.txt")), "图", "旧路径还打得开");
+    }
+
+    let mut client = start(&folder);
+    let state = client.request("storage.get", json!({}));
+    assert_eq!(state["root"].as_str().map(PathBuf::from), Some(folder.clone()), "{state}");
+    // 搬走以后下的模型跟着数据放；搬回来放回默认的缓存，不然没人认得它
+    put(folder.join("friday/models/modelscope/models/a/b/小.gguf"), "模型");
+    client.request("storage.move", json!({ "folder": "" }));
+    restart(&mut client);
+    assert_eq!(read(home.join("cache/models/a/b/小.gguf")), "模型");
+    assert!(!old.join("friday/models").exists());
+    assert_eq!(read(old.join("projects/p/sessions/a.jsonl")), "一段对话");
+    assert_eq!(read(old.join("uploads/u1/图.txt")), "图");
+    assert!(!old.join("uploads").is_symlink() && !folder.join("projects").exists());
+}
+
 /// 提示词的历史（prompts.*）：改了文件自己记一版，看得到那一版改了什么；退回去也是一版。没装 git 的机器上没有历史，不测
 #[test]
 fn prompt_versions_show_what_changed() {
@@ -1263,11 +1354,12 @@ fn prompt_versions_show_what_changed() {
     // 头一版没有前一版
     assert_eq!(client.request("prompts.changes", json!({ "id": first })), json!({ "changes": [] }));
 
-    std::fs::write(dir.join("prompts-edith.md"), bundled.replace("乙", "丙")).unwrap();
+    // 长短要变：同一秒里改成一样长的，按时间和大小看不出来
+    std::fs::write(dir.join("prompts-edith.md"), bundled.replace("乙", "丙丁")).unwrap();
     let state = client.event("prompts", |params| versions(params) == 2)["params"].clone();
     let second = state["history"][0]["id"].clone();
     let changes = client.request("prompts.changes", json!({ "id": second }));
-    assert_eq!(changes, json!({ "changes": [{ "key": "edith.main", "before": "甲\n乙", "after": "甲\n丙" }] }));
+    assert_eq!(changes, json!({ "changes": [{ "key": "edith.main", "before": "甲\n乙", "after": "甲\n丙丁" }] }));
     let unknown = client.send("prompts.changes", json!({ "id": "HEAD" }));
     assert!(client.reply(unknown)["error"].is_object());
 

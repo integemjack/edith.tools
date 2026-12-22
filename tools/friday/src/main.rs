@@ -6252,6 +6252,30 @@ fn own_build() -> (String, String) {
     (exe.to_string_lossy().into_owned(), build)
 }
 
+/// 单独连上常驻那份问一句（不经网关的那条连接）
+fn ask_hub(entry: &Value, method: &str) -> Result<Value, String> {
+    let address = entry["address"].as_str().unwrap_or("").parse().map_err(|_| "地址不对".to_string())?;
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(3)).map_err(|error| error.to_string())?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "method": "auth", "params": { "token": entry["token"] } }))
+        .map_err(|error| error.to_string())?;
+    writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": {} })).map_err(|error| error.to_string())?;
+    let mut reader = BufReader::new(stream);
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).map_err(|error| error.to_string())? == 0 {
+            return Err("断了".into());
+        }
+        let reply: Value = serde_json::from_str(&line).unwrap_or_default();
+        if reply["id"] == json!(1) {
+            return match reply["error"]["message"].as_str() {
+                Some(error) => Err(error.to_string()),
+                None => Ok(reply["result"].clone()),
+            };
+        }
+    }
+}
+
 /// 开着的常驻那份是旧的——同一个程序文件后来换过（升级了 edith-friday），或者它的版本比这个网关旧：请它退出（0.10 起认 serve.retire；
 /// 更旧的按 pid 结束），等它退了回 true。别的拷贝起的、不比这个旧的不动（免得两份来回踢）
 fn retire_old_hub(entry: &Value) -> bool {
@@ -6263,30 +6287,7 @@ fn retire_old_hub(entry: &Value) -> bool {
         return false;
     }
     log(&format!("常驻的那份是旧的（{theirs}{}，这个网关 {VERSION}）：请它退出，换新的", if replaced { "，程序换过" } else { "" }));
-    let asked = (|| -> Result<u64, String> {
-        let address = entry["address"].as_str().unwrap_or("").parse().map_err(|_| "地址不对".to_string())?;
-        let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(3)).map_err(|error| error.to_string())?;
-        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-        writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "method": "auth", "params": { "token": entry["token"] } }))
-            .map_err(|error| error.to_string())?;
-        writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "id": 1, "method": "serve.retire", "params": {} }))
-            .map_err(|error| error.to_string())?;
-        let mut reader = BufReader::new(stream);
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line).map_err(|error| error.to_string())? == 0 {
-                return Err("断了".into());
-            }
-            let reply: Value = serde_json::from_str(&line).unwrap_or_default();
-            if reply["id"] == json!(1) {
-                return if reply.get("error").is_some() {
-                    Err(reply["error"]["message"].as_str().unwrap_or("").to_string())
-                } else {
-                    Ok(reply["result"]["busy"].as_u64().unwrap_or(0))
-                };
-            }
-        }
-    })();
+    let asked = ask_hub(entry, "serve.retire").map(|reply| reply["busy"].as_u64().unwrap_or(0));
     // 它那里还有智能体开的后台命令在跑：先接着用它（跑完它自己退，下回再换新的）
     if let Ok(busy) = asked
         && busy > 0
@@ -6314,11 +6315,11 @@ fn retire_old_hub(entry: &Value) -> bool {
     true
 }
 
-/// 在后台起常驻的那份（脱离这次 SSH：网关退了它还在）
-fn spawn_serve() -> Result<(), String> {
+/// 在后台起常驻的那份（serve）、搬数据的（__move）：脱离这次 SSH，网关退了它还在。回进程号
+fn spawn_apart(what: &str) -> Result<u32, String> {
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     let mut process = std::process::Command::new(exe);
-    process.arg("serve").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    process.arg(what).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     #[cfg(unix)]
     unsafe {
         use std::os::unix::process::CommandExt;
@@ -6335,12 +6336,13 @@ fn spawn_serve() -> Result<(), String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         process.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
-    let mut child = process.spawn().map_err(|error| format!("起不了常驻的那份：{error}"))?;
+    let mut child = process.spawn().map_err(|error| format!("起不了 {what}：{error}"))?;
+    let pid = child.id();
     // 常驻那份在起它的网关还在时退了（被新版本请退、闲够了）：收掉，不留僵尸进程
     std::thread::spawn(move || {
         let _ = child.wait();
     });
-    Ok(())
+    Ok(pid)
 }
 
 /// 常驻那份推来的
@@ -6432,7 +6434,7 @@ fn hub() -> Result<Arc<Brain>, String> {
         return Ok(hub);
     }
     let start = || -> Result<Value, String> {
-        spawn_serve()?;
+        spawn_apart("serve")?;
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             if let Some(entry) = serve_entry() {
@@ -15274,6 +15276,17 @@ mod storage {
         if let Some(pending) = pending {
             value["pending"] = json!(pending);
         }
+        write_value(value, models)
+    }
+
+    /// 上次没搬成是为什么（再登记、取消就没了）
+    fn failed(reason: &str) {
+        let mut value = pointer();
+        value["error"] = json!(reason);
+        let _ = write_value(value, None);
+    }
+
+    fn write_value(mut value: Value, models: Option<&str>) -> Result<(), String> {
         let models = models.map(str::to_string).unwrap_or_else(models_dir);
         if !models.is_empty() {
             value["models"] = json!(models);
@@ -15323,10 +15336,12 @@ mod storage {
         a == b || a.starts_with(&format!("{}/", b.trim_end_matches('/')))
     }
 
-    /// 顶层不搬、不算的：storage.json（只在默认位置）、正在搬的标记、大脑的登记、常驻那份的登记和锁
+    /// 顶层不搬、不算的：storage.json（只在默认位置）、正在搬的标记、大脑的登记、常驻那份的登记和锁；`bin/` 是程序，客户端、ssh 上都按
+    /// `~/.edith/bin/edith` 找它，留在原地；`uploads` 本身（在 uploads/ 里面的才搬）是上次搬走时留下的链接
     fn skipped(relative: &str) -> bool {
-        matches!(relative, "storage.json" | "storage.moving" | "friday/serve.json" | "friday/serve.lock")
+        matches!(relative, "storage.json" | "storage.moving" | "friday/serve.json" | "friday/serve.lock" | "uploads" | HALF)
             || relative.starts_with("instances/")
+            || relative.starts_with("bin/")
     }
 
     /// 一个目录下的普通文件（相对路径、正斜杠；不跟符号链接，链接本身算一项）；excluding 里套在它里面的不算
@@ -15404,6 +15419,13 @@ mod storage {
         }
     }
 
+    /// 搬到一半的那边放着这个：断电、被结束了，下次还能往那里搬
+    const HALF: &str = ".edith-half";
+
+    fn half(dir: &Path) -> bool {
+        dir.join(HALF).is_file()
+    }
+
     fn marker() -> PathBuf {
         default_home().join("storage.moving")
     }
@@ -15420,43 +15442,74 @@ mod storage {
         }
     }
 
-    /// storage.restart（网关里）：停掉常驻那份和这台的大脑（有在干活的不搬），搬到登记的新位置，然后退出——客户端重连，新起的网关用新位置
+    /// 停掉这台的大脑：按登记的进程号（会话是只追加的存档，停在哪都不丢）；停的时候又冒出来的也停。还有停不掉的回 false
+    fn stop_brains() -> bool {
+        for _ in 0..3 {
+            let pids: Vec<u64> = crate::registry().iter().filter_map(|entry| entry["pid"].as_u64()).collect();
+            if pids.is_empty() {
+                return true;
+            }
+            pids.iter().for_each(|pid| terminate(*pid));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while pids.iter().any(|pid| alive(*pid)) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+        crate::registry().is_empty()
+    }
+
+    /// storage.restart（网关里）：有在干活的不搬；起一个单独的进程去搬（carry），自己退出——客户端重连，新起的网关等它搬完，用新位置
     pub fn restart(busy: bool) -> crate::Reply {
         if pending().is_none() {
             return Err((crate::NOT_ALLOWED, "没有要搬的：先选一个新位置".into()));
         }
-        if busy || crate::models::busy() || MOVE.lock().unwrap()["active"].as_bool() == Some(true) {
+        // 模型在常驻那份里下、搬；没有它时在这里
+        let hub = crate::serve_entry().and_then(|entry| crate::ask_hub(&entry, "storage.get").ok()).unwrap_or_default();
+        let models = crate::models::busy() || MOVE.lock().unwrap()["active"] == true;
+        if busy || models || hub["busy"] == true || hub["modelsMove"]["active"] == true {
             return Err((crate::NOT_ALLOWED, "有会话在干活、模型在下或在搬：等它做完再搬".into()));
         }
+        let pid = crate::spawn_apart("__move").map_err(|error| (crate::NOT_ALLOWED, error))?;
+        // 先放标记再回：客户端断了马上重连，新起的大脑、网关看见它就等着
+        if let Err((_, error)) = crate::write_json_file(&marker(), &json!({ "pid": pid })) {
+            terminate(pid as u64);
+            return Err((crate::NOT_ALLOWED, error));
+        }
         std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            let _ = crate::write_json_file(&marker(), &json!({ "pid": std::process::id() }));
-            let wait = |done: &dyn Fn() -> bool| {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-                while !done() && std::time::Instant::now() < deadline {
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                }
-            };
-            // 常驻的那份：请它收好退出
-            if let Some(hub) = crate::HUB.lock().unwrap().clone() {
-                let _ = hub.request("serve.exit", json!({}), std::time::Duration::from_secs(10));
-            }
-            let hub = crate::read_json_file(&crate::serve_dir().join("serve.json"))["pid"].as_u64();
-            wait(&|| hub.is_none_or(|pid| !alive(pid)));
-            // 这台的大脑：按登记的进程号停掉（会话是只追加的存档，停在哪都不丢）
-            let pids: Vec<u64> = crate::registry().iter().filter_map(|entry| entry["pid"].as_u64()).collect();
-            for pid in &pids {
-                terminate(*pid);
-            }
-            wait(&|| pids.iter().all(|pid| !alive(*pid)));
-            match perform_pending() {
-                Ok(()) => crate::log(&format!("搬好了：{}", native(&crate::edith_home()))),
-                Err(error) => crate::log(&format!("没搬成，还用原来的位置：{error}")),
-            }
-            let _ = std::fs::remove_file(marker());
+            std::thread::sleep(std::time::Duration::from_millis(500));
             std::process::exit(0);
         });
         Ok(json!({}))
+    }
+
+    /// 搬数据的那个进程：停掉常驻那份和这台的大脑，搬到登记的新位置
+    pub fn carry() {
+        let second = std::time::Duration::from_secs(1);
+        // 等标记写上（写不上网关会结束这个进程）
+        for _ in 0..10 {
+            if crate::read_json_file(&marker())["pid"].as_u64() == Some(std::process::id() as u64) {
+                break;
+            }
+            std::thread::sleep(second);
+        }
+        // 常驻的那份：请它收好退出；收好了它删掉登记（进程号还在的可能是没人收的僵尸）
+        let hub = || crate::serve_entry().filter(|entry| entry["pid"].as_u64().is_some_and(alive));
+        for _ in 0..20 {
+            let Some(entry) = hub() else { break };
+            let _ = crate::ask_hub(&entry, "serve.exit");
+            std::thread::sleep(second);
+        }
+        // 还有在写的就不搬：搬了，它后面写的会丢
+        let done = if hub().is_some() || !stop_brains() {
+            let _ = cancel();
+            Err("还有程序在用，停不下来：关掉别的窗口再搬".to_string())
+        } else {
+            perform_pending()
+        };
+        if let Err(error) = done {
+            failed(&error);
+        }
+        let _ = std::fs::remove_file(marker());
     }
 
     // MARK: 状态
@@ -15478,9 +15531,16 @@ mod storage {
             "modelScopeDir": native(&crate::models::modelscope_target()),
             "huggingFaceDir": native(&crate::models::huggingface_target()),
             "canRestart": true,
+            // `~/.edith/bin` 里的 edith 留在原地（0.14 以前会一起搬走，客户端就找不到它了）
+            "keepsPrograms": true,
+            "busy": crate::models::busy(),
         });
         if let Some(pending) = pending() {
             state["pending"] = json!(native(Path::new(&pending)));
+        }
+        let error = pointer()["error"].as_str().unwrap_or("").to_string();
+        if !error.is_empty() {
+            state["error"] = json!(error);
         }
         let movement = MOVE.lock().unwrap().clone();
         if movement.as_object().is_some_and(|object| !object.is_empty()) {
@@ -15514,7 +15574,7 @@ mod storage {
         if path.is_empty() {
             return path;
         }
-        let empty = std::fs::read_dir(&path).map(|mut entries| entries.next().is_none()).unwrap_or(true);
+        let empty = half(Path::new(&path)) || std::fs::read_dir(&path).map(|mut entries| entries.next().is_none()).unwrap_or(true);
         if empty { path } else { format!("{path}/EDITH") }
     }
 
@@ -15536,7 +15596,7 @@ mod storage {
         if same_or_inside(&to, &from) || same_or_inside(&from, &to) {
             return Err(format!("新位置不能在现在的文件夹里面（{}）", native(&from)));
         }
-        if !files_in(&to, &[]).is_empty() {
+        if !half(&to) && !files_in(&to, &[]).is_empty() {
             return Err(format!("{} 里已经有文件了：换一个空文件夹", native(&to)));
         }
         std::fs::create_dir_all(&to).map_err(|_| format!("建不了文件夹 {}", native(&to)))?;
@@ -15563,10 +15623,19 @@ mod storage {
         let from = if old.is_empty() { default_home() } else { PathBuf::from(&old) };
         let to = if target.is_empty() { default_home() } else { PathBuf::from(&target) };
         let files = files_in(&from, &[]);
+        // 登记以后那里又放进了别的东西：不盖它
+        if !half(&to) && !files_in(&to, &[]).is_empty() {
+            let _ = write_pointer(&old, None, None);
+            return Err(format!("{} 里已经有文件了：换一个空文件夹", native(&to)));
+        }
+        unlink_uploads(&to);
+        let _ = std::fs::create_dir_all(&to);
+        let _ = std::fs::write(to.join(HALF), b"");
         let fail = |reason: String| {
             for (relative, _) in &files {
                 let _ = std::fs::remove_file(to.join(relative));
             }
+            let _ = std::fs::remove_file(to.join(HALF));
             let _ = write_pointer(&old, None, None);
             Err(reason)
         };
@@ -15597,6 +15666,7 @@ mod storage {
         if let Err(error) = write_pointer(&target, None, None) {
             return fail(error);
         }
+        let _ = std::fs::remove_file(to.join(HALF));
         // 搬好了：旧的删掉（默认位置留着 storage.json）；停掉了的大脑、常驻那份的登记也删
         for (relative, _) in &files {
             let _ = std::fs::remove_file(from.join(relative));
@@ -15606,10 +15676,43 @@ mod storage {
             let _ = std::fs::remove_file(from.join(name));
         }
         remove_empty_dirs(&from);
+        // 搬回默认位置：模型又从默认缓存里认了，跟着数据过来的放回缓存去（同一个盘是改名）
+        if target.is_empty() && models_dir().is_empty() {
+            let models = to.join("friday").join("models");
+            match move_items(&plan(Some(&models), None), &mut |_, _| {}) {
+                Ok(()) => remove_empty(&models),
+                Err(error) => crate::log(&format!("本地模型留在 {}，没放回默认缓存：{error}", native(&models))),
+            }
+        }
+        link_uploads(&from, &to);
         if from != default_home() {
             let _ = std::fs::remove_dir(&from);
         }
         Ok(())
+    }
+
+    /// 以前的对话里记的是图和附件的完整路径：旧位置留一个 uploads 指过去，还打得开
+    fn link_uploads(from: &Path, to: &Path) {
+        let (link, target) = (from.join("uploads"), to.join("uploads"));
+        if !target.is_dir() || std::fs::symlink_metadata(&link).is_ok() {
+            return;
+        }
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(&target, &link);
+        // 目录联接不要管理员
+        #[cfg(windows)]
+        let _ = std::process::Command::new("cmd").arg("/C").arg("mklink").arg("/J").arg(native(&link)).arg(native(&target)).output();
+    }
+
+    /// 搬回来之前：上次留的那个链接去掉
+    fn unlink_uploads(dir: &Path) {
+        let link = dir.join("uploads");
+        if std::fs::read_link(&link).is_ok() {
+            #[cfg(unix)]
+            let _ = std::fs::remove_file(&link);
+            #[cfg(windows)]
+            let _ = std::fs::remove_dir(&link);
+        }
     }
 
     fn remove_empty_dirs(dir: &Path) {
@@ -15796,6 +15899,8 @@ mod storage {
 
     /// 自己的模型文件夹搬空了：删掉空的 modelscope / huggingface 目录和文件夹本身
     fn remove_empty(dir: &Path) {
+        remove_empty_dirs(&dir.join("modelscope/models"));
+        remove_empty_dirs(&dir.join("huggingface/hub"));
         for path in
             [dir.join("modelscope/models"), dir.join("modelscope"), dir.join("huggingface/hub"), dir.join("huggingface"), dir.to_path_buf()]
         {
@@ -43269,6 +43374,10 @@ fn main() {
             std::process::exit(1);
         }
         return;
+    }
+    // 搬数据的（设置里点「现在搬」，网关拉起它）：单独一个进程，客户端关了、ssh 断了也搬完
+    if arguments.first().map(String::as_str) == Some("__move") {
+        return storage::carry();
     }
     // 认 `--attach`、`server --attach`（装成 friday-server、friday 时客户端这样运行），别的参数不认
     if let Some(other) = arguments.iter().find(|argument| !matches!(argument.as_str(), "--attach" | "server")) {
