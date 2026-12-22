@@ -1069,7 +1069,8 @@ fn group_in(session: &str, owner: &str, history: &[Value], team: &Team) -> Vec<N
                     continue;
                 }
                 // 用户打的命令：显示原文，展开后的那段挂在 commandPrompt 上
-                let typed = META.typed_command(owner, &shown);
+                // （桌面端打的命令是大脑展开的：原文大脑自己记着）
+                let typed = message["x_edith_typed"].as_str().map(str::to_string).or_else(|| META.typed_command(owner, &shown));
                 let blocks = vec![text_block(session, &format!("{index}"), "text", typed.as_deref().unwrap_or(&shown))];
                 let (from_agent, interjected) = (report_from(&text), is_interjection(&text));
                 // 落款：定时任务到点发的、助手替用户转达的

@@ -259,7 +259,7 @@ fn folded_session_shows_original() {
     let long = "结果".repeat(1_500);
     let lines = [
         json!({ "type": "meta", "id": SESSION, "cwd": work.to_string_lossy(), "created": "2026-10-28T10:00:00+08:00" }),
-        json!({ "type": "message", "message": { "role": "user", "content": "第 1 轮：读 a", "x_edith_turn": 1 } }),
+        json!({ "type": "message", "message": { "role": "user", "content": "用户用了命令…展开的", "x_edith_typed": "第 1 轮：读 a", "x_edith_turn": 1 } }),
         json!({ "type": "message", "message": { "role": "assistant", "content": "", "tool_calls": [tool_call("c1", "read_file", json!({ "path": "a" }))] } }),
         json!({ "type": "message", "message": { "role": "tool", "tool_call_id": "c1", "content": long } }),
         json!({ "type": "message", "message": { "role": "assistant", "content": "读完了 a" } }),
@@ -283,7 +283,8 @@ fn folded_session_shows_original() {
     let shown = opened["conversation"]["nodes"].as_array().unwrap().clone();
     let roles: Vec<&str> = shown.iter().map(|node| node["role"].as_str().unwrap()).collect();
     assert_eq!(roles, ["user", "assistant", "user", "assistant"], "省略了的那一轮照样显示");
-    assert_eq!(shown[0]["blocks"][0]["kind"]["text"]["_0"], "第 1 轮：读 a");
+    assert_eq!(shown[0]["blocks"][0]["kind"]["text"]["_0"], "第 1 轮：读 a", "桌面端打的命令显示原文");
+    assert_eq!(shown[0]["commandPrompt"], "用户用了命令…展开的");
     assert_eq!(tools(&shown[1])[0]["result"], json!(long), "工具结果是原样的，不是摘要");
     assert_eq!(shown[2]["blocks"][0]["kind"]["text"]["_0"], "第 2 轮：读 b");
     let all = opened.to_string();
