@@ -3853,15 +3853,35 @@ fn launch_brain(workspace: &Path) -> Result<Value, String> {
     Err(format!("{wanted} 里的 EDITH 30 秒内没起来（日志在 {}）", edith_home().join("logs").display()))
 }
 
+/// 起这个目录的大脑时拿的锁：`instances/<目录的键>.lock`（同 EDITH 的 instance::start_lock；进程没了自己放开）
+fn start_lock(workspace: &str) -> Result<std::fs::File, String> {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(workspace.as_bytes());
+    let name: String = digest.iter().take(8).map(|byte| format!("{byte:02x}")).collect();
+    let dir = edith_home().join("instances");
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let file = std::fs::File::create(dir.join(format!("{name}.lock"))).map_err(|error| format!("拿不到起大脑的锁：{error}"))?;
+    file.lock().map_err(|error| format!("拿不到起大脑的锁：{error}"))?;
+    Ok(file)
+}
+
 /// 这个目录的大脑：连着的、登记着的，都没有就起一个
 fn brain_for(directory: &str) -> Result<Arc<Brain>, String> {
     let key = workspace_key(directory);
     if let Some(brain) = STATE.lock().unwrap().brains.get(&key).cloned() {
         return Ok(brain);
     }
-    let entry = match registry().into_iter().find(|entry| entry["workspace"].as_str() == Some(key.as_str())) {
+    let running = || registry().into_iter().find(|entry| entry["workspace"].as_str() == Some(key.as_str()));
+    let entry = match running() {
         Some(entry) => entry,
-        None => launch_brain(Path::new(&key))?,
+        None => {
+            // 和 edith attach --stdio（桌面客户端）用同一把锁：同时打开也只起一个，拿到了再看一眼
+            let _lock = start_lock(&key)?;
+            match running() {
+                Some(entry) => entry,
+                None => launch_brain(Path::new(&key))?,
+            }
+        }
     };
     attach_brain(&entry, Duration::from_secs(30))
 }
