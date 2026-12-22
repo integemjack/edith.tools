@@ -20345,6 +20345,7 @@ mod caps {
                     let first = speech_voices(entry, &model).into_iter().next().map_or("alloy".into(), |(value, _)| value);
                     option(entry, "speechVoice", &first)
                 });
+                let voice = sent_voice(entry, &voice, &model);
                 let wav = capnet::wants_wav(request.option("format"));
                 let url = capnet::endpoint(&base, "audio/speech")?;
                 let (mut mp3, mut pieces) = (Vec::new(), Vec::new());
@@ -21947,7 +21948,7 @@ mod caps {
                 ("david", "david 欢快男声"),
             ]
             .iter()
-            .map(|(name, title)| (format!("{model}:{name}"), title.to_string()))
+            .map(|(name, title)| (name.to_string(), title.to_string()))
             .collect(),
             "openAICompatible" if base.contains("bigmodel.cn") => own(&[
                 ("tongtong", "彤彤"),
@@ -21969,6 +21970,24 @@ mod caps {
         }
     }
 
+    /// 硅基流动自带的音色要写成「模型:名字」：存的、给人选的是短名字，发出去时按这次用的模型补上
+    /// （存着别的模型前缀的也换掉，同 Friday）；自己克隆的、别家的原样
+    fn short_voice<'a>(entry: &Value, voice: &'a str) -> &'a str {
+        let name = voice.rsplit(':').next().unwrap_or(voice);
+        let known = needs_prefix(entry) && speech_voices(entry, "").iter().any(|(value, _)| value == name);
+        if known { name } else { voice }
+    }
+
+    fn sent_voice(entry: &Value, voice: &str, model: &str) -> String {
+        let name = short_voice(entry, voice);
+        let known = needs_prefix(entry) && speech_voices(entry, "").iter().any(|(value, _)| value == name);
+        if known { format!("{model}:{name}") } else { voice.to_string() }
+    }
+
+    fn needs_prefix(entry: &Value) -> bool {
+        kind_of(entry) == "openAICompatible" && option(entry, "baseURL", "").to_lowercase().contains("siliconflow")
+    }
+
     /// 设置里选念话音色要的：存在哪个连接上、现在用的、能选的（EDITH 桌面客户端用；本机的在 设置 › 助手 里选，没有这个）
     fn voice_state(current: &Candidate) -> Option<Value> {
         let (id, model) = current.id.split_once('|').filter(|_| !current.local)?;
@@ -21977,7 +21996,7 @@ mod caps {
         let first = all.first().map(|(value, _)| value.clone()).unwrap_or_default();
         let choices: Vec<Value> =
             all.iter().map(|(value, title)| json!({ "value": value, "title": if title.is_empty() { value } else { title } })).collect();
-        Some(json!({ "entry": id, "value": option(&entry, "speechVoice", &first), "choices": choices }))
+        Some(json!({ "entry": id, "value": short_voice(&entry, &option(&entry, "speechVoice", &first)), "choices": choices }))
     }
 
     /// 「HTTP 400：{"error":{"message":"音色不存在"}}」只留那句话
@@ -22819,7 +22838,15 @@ mod caps {
         fn voices_belong_to_each_service() {
             let compatible = |base: &str| json!({ "type": "openAICompatible", "options": { "baseURL": base } });
             let first = |entry: &Value, model: &str| speech_voices(entry, model)[0].0.clone();
-            assert_eq!(first(&compatible("https://api.siliconflow.cn/v1"), "a/b"), "a/b:anna");
+            assert_eq!(first(&compatible("https://api.siliconflow.cn/v1"), "a/b"), "anna");
+            let silicon = compatible("https://api.siliconflow.cn/v1");
+            let sent = |voice: &str| sent_voice(&silicon, voice, "x/B");
+            assert_eq!(
+                (sent("anna"), sent("x/A:claire"), sent("speech:mine:abc")),
+                ("x/B:anna".into(), "x/B:claire".into(), "speech:mine:abc".into())
+            );
+            assert_eq!(short_voice(&silicon, "x/A:claire"), "claire");
+            assert_eq!(sent_voice(&compatible("https://open.bigmodel.cn/api/paas/v4"), "tongtong", "glm-tts"), "tongtong");
             assert_eq!(first(&compatible("https://open.bigmodel.cn/api/paas/v4"), "glm-tts"), "tongtong");
             assert_eq!(first(&compatible("https://api.openai.com/v1"), "tts-1"), "alloy");
             assert_eq!(first(&json!({ "type": "volcengineSpeech" }), ""), DOUBAO_VOICE);
