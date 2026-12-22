@@ -1679,10 +1679,21 @@ fn fake_service() -> (String, RequestLog) {
                 ] }),
                 "/v1/chat/completions" => json!({ "choices": [{ "message": { "role": "assistant", "content": "图里是一只猫" } }] }),
                 "/v1/images/generations" => json!({ "data": [{ "b64_json": base64::engine::general_purpose::STANDARD.encode(png) }] }),
+                "/voice/v1/models" => json!({ "data": [{ "id": "gw-tts" }] }),
+                "/voice/v1/audio/speech" if last["voice"] == "nobody" => json!({ "error": { "message": "没有这个音色" } }),
                 _ => json!({ "error": { "message": "no such path" } }),
-            }
-            .to_string();
-            let status = if refuses {
+            };
+            // 念话：回一小段 WAV
+            let spoken = path == "/voice/v1/audio/speech" && reply["error"]["message"] == "no such path";
+            let mute = path == "/voice/v1/audio/speech" && !spoken;
+            let reply = if spoken {
+                let mut wav = b"RIFF\x2c\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\xc0\x5d\0\0\x80\xbb\0\0\x02\0\x10\0data\x08\0\0\0".to_vec();
+                wav.extend([1u8, 0, 2, 0, 3, 0, 4, 0]);
+                wav
+            } else {
+                reply.to_string().into_bytes()
+            };
+            let status = if refuses || mute {
                 "400 Bad Request"
             } else if busy {
                 "429 Too Many Requests"
@@ -1691,9 +1702,11 @@ fn fake_service() -> (String, RequestLog) {
             };
             let _ = write!(
                 stream,
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                "HTTP/1.1 {status}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                if spoken { "audio/wav" } else { "application/json" },
                 reply.len()
             );
+            let _ = stream.write_all(&reply);
         }
     });
     (base, log)
@@ -1821,6 +1834,30 @@ fn tool_models_pick_from_services() {
     let text = std::fs::read_to_string(&path).unwrap().replace("\"乙\"", "\"乙改过名\"");
     std::fs::write(&path, text).unwrap();
     assert_eq!(titles(&entries()), ["假服务", "乙改过名"]);
+
+    // 念话的音色：能选的、现在的，选了存在那家的连接上；试听直接回声音，念不成说清楚、不记成用不了
+    let voice =
+        json!({ "id": "丁", "title": "丁", "baseURL": base.replace("/v1", "/voice/v1"), "model": "m", "apiKeySecret": "VOICE_KEY" });
+    std::fs::write(home.join("config.json"), json!({ "engines": [engine, voice], "defaultEngine": "fake-vl" }).to_string()).unwrap();
+    std::fs::write(home.join("secrets.json"), json!({ "FAKE_KEY": "k", "VOICE_KEY": "k" }).to_string()).unwrap();
+    let mut speech = Value::Null;
+    let mut look = |client: &mut Client| {
+        let all = client.request("capabilities.state", json!({}))["toolModels"].clone();
+        speech = all.as_array().unwrap().iter().find(|item| item["kind"] == "speech").cloned().unwrap();
+        speech.clone()
+    };
+    assert!(edith_tools_support::wait_until(20, || !look(&mut client)["voice"].is_null()), "没列出音色");
+    let state = look(&mut client)["voice"].clone();
+    assert_eq!((state["value"].as_str(), state["choices"].as_array().unwrap().len()), (Some("alloy"), 9), "{state}");
+    client.request("capabilities.setOption", json!({ "id": state["entry"], "key": "speechVoice", "value": "nova" }));
+    assert_eq!(look(&mut client)["voice"]["value"], "nova");
+    let sound = client.request("capabilities.tryVoice", json!({ "voice": "echo" }));
+    assert_eq!((sound["pcm"].as_str(), sound["sampleRate"].as_u64()), (Some("AQACAAMABAA="), Some(24000)), "{sound}");
+    let asked = log.lock().unwrap().iter().rev().find(|(path, _)| path == "/voice/v1/audio/speech").cloned().unwrap();
+    assert_eq!((&asked.1["voice"], &asked.1["model"]), (&json!("echo"), &json!("gw-tts")));
+    let failed = client.send("capabilities.tryVoice", json!({ "voice": "nobody" }));
+    assert_eq!(client.reply(failed)["error"]["message"], "没有这个音色");
+    assert_eq!(look(&mut client)["note"], "");
 }
 
 /// 2026-11-26 看图用到时才确认（同 Friday）：没定的在线模型先当能看、能当看图的模型挑；挑中的接口说不收图（智谱 coding 端点

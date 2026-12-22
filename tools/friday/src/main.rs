@@ -3377,7 +3377,9 @@ fn settings_request(method: &str, params: &Value) -> Reply {
             // 自测、导入要跑脚本（最长 10 分钟）
             let wait = if matches!(other, "capabilities.retest" | "capabilities.import") { 660 } else { 60 };
             let reply = hub.request(other, params.clone(), Duration::from_secs(wait)).map_err(|error| hub_error(&error))?;
-            config_changed(&["capabilities"]);
+            if other != "capabilities.tryVoice" {
+                config_changed(&["capabilities"]);
+            }
             Ok(reply)
         }
         other => Err(not_allowed(&format!("脚本工具（{other}）"))),
@@ -6014,6 +6016,7 @@ fn serve_client(stream: TcpStream, token: &str) {
             "powers.importVoice",
             "powers.deleteVoice",
             "powers.tryVoice",
+            "capabilities.tryVoice",
             "models.delete",
             "models.search",
             "models.files",
@@ -6484,7 +6487,7 @@ fn hub() -> Result<Arc<Brain>, String> {
 }
 
 /// 要等外面的网站、和前后的消息没有先后关系的：不排队，免得终端、听写跟着等
-const NOT_IN_LINE: [&str; 3] = ["models.search", "models.files", "powers.tryVoice"];
+const NOT_IN_LINE: [&str; 4] = ["models.search", "models.files", "powers.tryVoice", "capabilities.tryVoice"];
 
 /// 转给常驻的那份（本地能力、本地模型）；订阅记在这个网关
 fn hub_forward(method: &str, params: &Value) -> Reply {
@@ -8226,9 +8229,11 @@ mod powers {
         Ok((object["voice"].as_str().unwrap_or(name).to_string(), object["transcript"].as_str().unwrap_or("").to_string()))
     }
 
+    /// 试听念的那句
+    pub const WORDS: &str = "你好，以后我就用这个声音跟你说话，有事随时叫我。";
+
     /// 用这个音色（空 = 默认）按设置里的语速念一句，回 {pcm（base64，16 位单声道）, sampleRate}
     pub fn try_voice(name: &str) -> Result<Value, String> {
-        const WORDS: &str = "你好，以后我就用这个声音跟你说话，有事随时叫我。";
         let (url, token) = ensure_running("voice", START_TIMEOUT)?;
         let speed = crate::assistant::speech_speed(&crate::assistant::config(), WORDS.chars().count());
         let body = json!({ "model": "cosyvoice3", "input": WORDS, "voice": if name.is_empty() { "default" } else { name },
@@ -8249,9 +8254,9 @@ mod powers {
     }
 
     /// WAV → 单声道的声音
-    fn heard(wav: &[u8]) -> Result<Value, String> {
+    pub fn heard(wav: &[u8]) -> Result<Value, String> {
         use base64::Engine;
-        let sound = crate::capnet::parse_wav(wav).filter(|sound| sound.frames() > 0).ok_or("本地语音没给出声音")?;
+        let sound = crate::capnet::parse_wav(wav).filter(|sound| sound.frames() > 0).ok_or("没给出声音")?;
         let channels = sound.channels.max(1) as usize;
         let mono =
             sound.samples.chunks_exact(channels).map(|frame| (frame.iter().map(|v| *v as i32).sum::<i32>() / channels as i32) as i16);
@@ -20079,6 +20084,7 @@ mod caps {
 
     // MARK: 请求、结果
 
+    #[derive(Default)]
     pub struct Request {
         kind: String,
         prompt: String,
@@ -20335,7 +20341,10 @@ mod caps {
                     return Err("缺少参数 text".into());
                 }
                 let model = option(entry, "speechModel", "gpt-4o-mini-tts");
-                let voice = request.option("voice").map(str::to_string).unwrap_or_else(|| option(entry, "speechVoice", "alloy"));
+                let voice = request.option("voice").map(str::to_string).unwrap_or_else(|| {
+                    let first = speech_voices(entry, &model).into_iter().next().map_or("alloy".into(), |(value, _)| value);
+                    option(entry, "speechVoice", &first)
+                });
                 let wav = capnet::wants_wav(request.option("format"));
                 let url = capnet::endpoint(&base, "audio/speech")?;
                 let (mut mp3, mut pieces) = (Vec::new(), Vec::new());
@@ -21911,9 +21920,89 @@ mod caps {
         json!({
             "kind": kind, "title": kind_title(kind), "symbol": kind_symbol(kind), "toolName": kind_tool(kind), "detail": kind_detail(kind),
             "usesEngines": uses_engines(kind), "choice": choice.unwrap_or_default(),
+            "voice": current.as_ref().filter(|_| kind == "speech").and_then(voice_state),
             "current": current.map(|candidate| candidate.json()).unwrap_or(Value::Null),
             "candidates": all.iter().map(Candidate::json).collect::<Vec<_>>(), "note": note, "connections": manual,
         })
+    }
+
+    /// 这家用这个模型念话时能选的音色，头一个是没选时用的。各家的名字不通用（智谱不认 alloy，报 1214）
+    fn speech_voices(entry: &Value, model: &str) -> Vec<(String, String)> {
+        let own = |list: &[(&str, &str)]| list.iter().map(|(value, title)| (value.to_string(), title.to_string())).collect::<Vec<_>>();
+        let base = option(entry, "baseURL", "").to_lowercase();
+        match kind_of(entry) {
+            "dashscope" => QWEN_VOICES
+                .iter()
+                .filter(|(value, _)| value.starts_with("long") == native_audio(model))
+                .map(|(value, title)| (value.to_string(), title.to_string()))
+                .collect(),
+            "openAICompatible" if base.contains("siliconflow") => [
+                ("anna", "anna 沉稳女声"),
+                ("bella", "bella 激情女声"),
+                ("claire", "claire 温柔女声"),
+                ("diana", "diana 欢快女声"),
+                ("alex", "alex 沉稳男声"),
+                ("benjamin", "benjamin 低沉男声"),
+                ("charles", "charles 磁性男声"),
+                ("david", "david 欢快男声"),
+            ]
+            .iter()
+            .map(|(name, title)| (format!("{model}:{name}"), title.to_string()))
+            .collect(),
+            "openAICompatible" if base.contains("bigmodel.cn") => own(&[
+                ("tongtong", "彤彤"),
+                ("chuichui", "锤锤"),
+                ("xiaochen", "小陈"),
+                ("jam", ""),
+                ("kazi", ""),
+                ("douji", ""),
+                ("luodo", ""),
+            ]),
+            kind => type_specs(kind)
+                .iter()
+                .find(|spec| spec["key"] == "speechVoice")
+                .and_then(|spec| spec["choices"].as_array())
+                .into_iter()
+                .flatten()
+                .map(|choice| (text_of(choice, "value"), text_of(choice, "title")))
+                .collect(),
+        }
+    }
+
+    /// 设置里选念话音色要的：存在哪个连接上、现在用的、能选的（EDITH 桌面客户端用；本机的在 设置 › 助手 里选，没有这个）
+    fn voice_state(current: &Candidate) -> Option<Value> {
+        let (id, model) = current.id.split_once('|').filter(|_| !current.local)?;
+        let entry = entry(id)?;
+        let all = speech_voices(&entry, model);
+        let first = all.first().map(|(value, _)| value.clone()).unwrap_or_default();
+        let choices: Vec<Value> =
+            all.iter().map(|(value, title)| json!({ "value": value, "title": if title.is_empty() { value } else { title } })).collect();
+        Some(json!({ "entry": id, "value": option(&entry, "speechVoice", &first), "choices": choices }))
+    }
+
+    /// 「HTTP 400：{"error":{"message":"音色不存在"}}」只留那句话
+    fn said_by(error: &str) -> String {
+        let object: Value = error.find('{').and_then(|at| serde_json::from_str(&error[at..]).ok()).unwrap_or_default();
+        ["error.message", "message"].iter().find_map(|path| capnet::string_at(&object, path)).unwrap_or_else(|| error.to_string())
+    }
+
+    /// 试听：现在念话用的那家用这个音色念一句，回 {pcm, sampleRate}；没念成不记它的错、不换别家
+    fn try_voice(voice: &str) -> Result<Value, String> {
+        let (target, _) = resolved_model("speech", None).map_err(|error| error.message)?;
+        let Target::Entry(chosen, secrets) = target else { return Err("现在用的念不了话".into()) };
+        let speed = crate::assistant::speech_speed(&crate::assistant::config(), crate::powers::WORDS.chars().count());
+        let options = [("voice", voice.trim().to_string()), ("format", "wav".into()), ("speed", format!("{speed:.2}"))];
+        let request = Request {
+            kind: "speech".into(),
+            prompt: crate::powers::WORDS.into(),
+            options: options.into_iter().map(|(key, value)| (key.to_string(), value)).collect(),
+            ..Default::default()
+        };
+        let Outcome::Files(files, _) = perform(&request, &chosen, &secrets).map_err(|error| said_by(&error.message))? else {
+            return Err("那家没直接给出声音".into());
+        };
+        let data = files.first().and_then(|file| file.data.clone()).ok_or("那家没给出声音")?;
+        crate::powers::heard(&data)
     }
 
     /// 设置里选模型（空 = 自动）
@@ -22726,6 +22815,21 @@ mod caps {
     mod job_tests {
         use super::*;
 
+        #[test]
+        fn voices_belong_to_each_service() {
+            let compatible = |base: &str| json!({ "type": "openAICompatible", "options": { "baseURL": base } });
+            let first = |entry: &Value, model: &str| speech_voices(entry, model)[0].0.clone();
+            assert_eq!(first(&compatible("https://api.siliconflow.cn/v1"), "a/b"), "a/b:anna");
+            assert_eq!(first(&compatible("https://open.bigmodel.cn/api/paas/v4"), "glm-tts"), "tongtong");
+            assert_eq!(first(&compatible("https://api.openai.com/v1"), "tts-1"), "alloy");
+            assert_eq!(first(&json!({ "type": "volcengineSpeech" }), ""), DOUBAO_VOICE);
+            // 百炼：两种接口的音色不通用
+            let qwen = json!({ "type": "dashscope" });
+            assert_eq!((first(&qwen, "qwen3-tts-flash"), first(&qwen, "cosyvoice-v2")), ("Cherry".into(), "longanhuan_v3.6".into()));
+            assert_eq!(said_by("HTTP 400：{\"error\":{\"message\":\"音色id不存在\"}}"), "音色id不存在");
+            assert_eq!(said_by("连不上 x"), "连不上 x");
+        }
+
         /// 2026-11-26 看图：没定的在线模型先当能看、确认过的照记的；自动挑时本地之后先挑确认过能看图的（同 Friday）
         #[test]
         fn unsettled_vision_and_confirmed_first() {
@@ -23507,6 +23611,7 @@ mod caps {
         match method {
             "capabilities.state" => refresh_service_models(false),
             "capabilities.refreshAvailability" => refresh_availability(),
+            "capabilities.tryVoice" => return try_voice(params["voice"].as_str().unwrap_or("")).map_err(|error| (-32603, error)),
             "capabilities.setModel" => {
                 let kind = params["kind"].as_str().unwrap_or("");
                 if builtin(kind).is_none() {
