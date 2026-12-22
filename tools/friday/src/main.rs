@@ -40347,6 +40347,13 @@ mod browser {
         .map(|arg| arg.to_string())
         .collect();
         args.push(format!("--user-data-dir={}", profile.display()));
+        // Mac 上家目录里没有钥匙串（没登录过界面的服务用户、测试用的空家目录）：Chrome 会一直等它，哪个网页都打不开，换成它自带的假钥匙串
+        if cfg!(target_os = "macos") {
+            let chains = std::env::home_dir().map(|home| home.join("Library/Keychains")).and_then(|dir| std::fs::read_dir(dir).ok());
+            if !chains.into_iter().flatten().flatten().any(|file| file.file_name().to_string_lossy().contains(".keychain")) {
+                args.push("--use-mock-keychain".into());
+            }
+        }
         if cfg!(target_os = "linux") {
             // 容器里 /dev/shm 很小；root、AppArmor 限制了非特权用户命名空间时沙箱起不来
             args.push("--disable-dev-shm-usage".into());
