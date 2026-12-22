@@ -145,6 +145,9 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   记进助手的日志（来源 `voice`），助手的回复边到边念（「（不说）」不念）。按住说话（`voice.held`）松开前攒着；
   回话时开口压低音量（`voice.duck`），说完一句算插话：念的停下、客户端丢掉没放的（`voice.clearAudio`），这一步剩下的字不念，看到插话的下一步照常念；
   「停」（`voice.interrupt`）停下大脑这一轮；打断之后、合成回「已打断」之前到的音频丢掉。一台同时一路：后开的接过来，原来那一路 `active` 变假、说明被谁接过去。
+- **语音输入**（特性 `dictation`，EDITH 桌面客户端的输入框用；同 Friday 的 Dictation）：`voice.dictate {sampleRate}` 开始，`voice.dictateFeed {pcm}` 送录音
+  （base64，16 位单声道），`voice.dictateStop {cancel?}` 说完了 / 不要了；事件 `voice.dictation {active, text, error}`，`text` 是到现在听到的全部。只连本地语音的
+  实时听写，不念、不交给助手，助手关着也能用；每个客户端一路，本地语音还在启动时录的先攒着。
 - **复盘、内置钩子、自我改进**（同 Friday 的 MemoryLearner / BuiltinHooks / PromptEval / PromptImprover）：常驻那份收着全部会话的事件，每一轮记一条
   （用户说的、提示词版本、停止 / 改了重发 / 重试 / 出错这些信号、读过的技能、查到的记忆、调了哪些工具、回答），存在 `~/.edith/friday/learn.json`。
   - 内置钩子（`hooks.state` 的 `builtin` / `builtinModels`、`hooks.setBuiltin`，默认都开）：「会话第一条消息」附上记忆库和技能的目录，用户的规矩（同 Friday v2.97：用户说的偏好、纠正，带「不许」「不要」这类词，不超过 200 字）不看相关度都带、最新的 12 条排最前、标【必须遵守】，不算这一轮放进去的（UserPromptSubmit 补的上下文，

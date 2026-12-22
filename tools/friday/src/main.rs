@@ -4106,6 +4106,8 @@ fn features() -> Vec<&'static str> {
             "serviceOps",
             "serviceUsage",
             "voice",
+            // 输入框的语音输入：voice.dictate
+            "dictation",
             "improve",
             "builtinHooks",
             // 接得住客户端在 hello 里声明的 clientDevices（device.* 反向请求、工作通道上的 friday-serial / friday-tcp 专用通道）
@@ -23929,8 +23931,9 @@ mod voice {
     //! 登记声纹（助手的 voiceprint 工具；电话里还有渠道的 /voiceprint 命令，calls::enroll_voiceprint）：接下来说的三句不交给助手，
     //! 取平均存起来（voiceprint）——语音里登记的是客户端麦克风上的那份，电话里登记的另存一份（call）；几句不像同一个人重来一次。
 
+    use std::collections::HashMap;
     use std::sync::{LazyLock, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use base64::Engine;
     use serde_json::{Value, json};
@@ -24967,6 +24970,24 @@ mod voice {
                 Ok(json!({}))
             }
             "voice.played" => Ok(json!({})),
+            "voice.dictate" => {
+                dictate(client, params["sampleRate"].as_u64().unwrap_or(16000) as u32);
+                Ok(json!({}))
+            }
+            "voice.dictateFeed" => {
+                let pcm = base64::engine::general_purpose::STANDARD.decode(params["pcm"].as_str().unwrap_or("")).unwrap_or_default();
+                if let Some(dictation) = DICTATIONS.lock().unwrap().get_mut(client).filter(|dictation| dictation.finishing.is_none()) {
+                    match &dictation.writer {
+                        Some(writer) => drop(writer.binary(&pcm)),
+                        None => dictation.early.extend(pcm),
+                    }
+                }
+                Ok(json!({}))
+            }
+            "voice.dictateStop" => {
+                stop_dictation(client, params["cancel"] == json!(true));
+                Ok(json!({}))
+            }
             other => Err((-32601, format!("没有这个方法：{other}"))),
         }
     }
@@ -24980,16 +25001,223 @@ mod voice {
         if let Some(stopped) = stopped {
             close(&stopped);
         }
+        stop_dictation(client, true);
     }
 
     /// 有在用的语音（常驻那份闲着不退）
     pub fn active() -> bool {
-        VOICE.lock().unwrap().is_some()
+        VOICE.lock().unwrap().is_some() || !DICTATIONS.lock().unwrap().is_empty()
+    }
+
+    // MARK: 只听写（对话输入框的语音输入，同 Friday 的 Dictation）：不念、不交给助手，助手关着也能用；每个客户端一路
+
+    struct Dictation {
+        generation: u64,
+        /// 本地语音还没连上时录的先攒着，连上了一起送
+        writer: Option<wsclient::Writer>,
+        early: Vec<u8>,
+        /// 定稿的几句、正在说的这句
+        said: Vec<String>,
+        partial: String,
+        /// 开口了、这句还没定稿
+        hearing: bool,
+        /// 说完了，等最后一句定稿；最近一次有动静
+        finishing: Option<Instant>,
+        quiet: Instant,
+    }
+
+    static DICTATIONS: LazyLock<Mutex<HashMap<String, Dictation>>> = LazyLock::new(Default::default);
+    /// 说完了再等多久没动静就算定稿了、最多等多久（从连上起算）
+    const DICTATION_GRACE: Duration = Duration::from_millis(900);
+    const DICTATION_TIMEOUT: Duration = Duration::from_secs(6);
+
+    impl Dictation {
+        fn text(&self) -> String {
+            let parts: Vec<String> = self.said.iter().chain([&self.partial]).filter(|part| !part.trim().is_empty()).cloned().collect();
+            if parts.is_empty() { String::new() } else { crate::capnet::transcript(&parts) }
+        }
+
+        fn over(&self) -> bool {
+            self.writer.is_some()
+                && self.finishing.is_some_and(|at| {
+                    (!self.hearing && self.quiet.max(at).elapsed() >= DICTATION_GRACE) || at.elapsed() >= DICTATION_TIMEOUT
+                })
+        }
+    }
+
+    fn dictate(client: &str, rate: u32) {
+        stop_dictation(client, true);
+        let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let dictation = Dictation {
+            generation,
+            writer: None,
+            early: Vec::new(),
+            said: Vec::new(),
+            partial: String::new(),
+            hearing: false,
+            finishing: None,
+            quiet: Instant::now(),
+        };
+        DICTATIONS.lock().unwrap().insert(client.to_string(), dictation);
+        let client = client.to_string();
+        std::thread::spawn(move || {
+            let error = listen(&client, generation, rate).err().unwrap_or_default();
+            // 自己断的、起不来的；被停掉的已经不在了
+            end_dictation(&client, generation, &error);
+        });
+    }
+
+    fn listen(client: &str, generation: u64, rate: u32) -> Result<(), String> {
+        if !crate::powers::is_installed("voice") {
+            return Err("这台没装本地语音：设置 › 能力 里装好「本地语音」才能用语音".into());
+        }
+        if !crate::powers::can("voice", "realtimeTranscription") {
+            return Err("这台的本地语音不能实时听写".into());
+        }
+        let (url, token) = crate::powers::ensure_running("voice", Duration::from_secs(150))?;
+        let host = url.trim_start_matches("http://").trim_end_matches('/');
+        let (writer, mut reader) = wsclient::connect(&format!("ws://{host}/v1/realtime/transcribe?token={token}"))?;
+        writer.text(
+            &json!({ "type": "start", "sample_rate": rate, "language": "auto", "end_silence_ms": 600, "partials": true, "speaker": false })
+                .to_string(),
+        );
+        {
+            let mut all = DICTATIONS.lock().unwrap();
+            let Some(dictation) = all.get_mut(client).filter(|dictation| dictation.generation == generation) else {
+                writer.close();
+                return Ok(());
+            };
+            for chunk in std::mem::take(&mut dictation.early).chunks(32000) {
+                writer.binary(chunk);
+            }
+            dictation.quiet = Instant::now();
+            if let Some(at) = dictation.finishing.as_mut() {
+                *at = Instant::now();
+                writer.text(&json!({ "type": "flush" }).to_string());
+            }
+            dictation.writer = Some(writer);
+        }
+        report_dictation(client, generation);
+        while let Some(message) = reader.next() {
+            let Message::Text(text) = message else { continue };
+            let Ok(event) = serde_json::from_str::<Value>(&text) else { continue };
+            {
+                let mut all = DICTATIONS.lock().unwrap();
+                let Some(dictation) = all.get_mut(client).filter(|dictation| dictation.generation == generation) else { return Ok(()) };
+                let said = event["text"].as_str().unwrap_or("").trim().to_string();
+                dictation.quiet = Instant::now();
+                match event["type"].as_str() {
+                    Some("speech_start") => dictation.hearing = true,
+                    Some("partial") => (dictation.hearing, dictation.partial) = (true, said),
+                    // 定稿时只来 final，判成杂音时只来 speech_end
+                    Some("final") => {
+                        dictation.said.push(said);
+                        (dictation.hearing, dictation.partial) = (false, String::new());
+                    }
+                    Some("speech_end") => (dictation.hearing, dictation.partial) = (false, String::new()),
+                    Some("error") => return Err(event["message"].as_str().unwrap_or("听写出错").to_string()),
+                    _ => continue,
+                }
+            }
+            report_dictation(client, generation);
+            crate::powers::touch("voice");
+        }
+        Err("本地语音断了".into())
+    }
+
+    fn report_dictation(client: &str, generation: u64) {
+        let text = DICTATIONS.lock().unwrap().get(client).filter(|dictation| dictation.generation == generation).map(Dictation::text);
+        if let Some(text) = text {
+            crate::notify_clients(&[client.to_string()], "voice.dictation", json!({ "active": true, "text": text, "error": "" }));
+        }
+    }
+
+    fn end_dictation(client: &str, generation: u64, error: &str) {
+        let ended = {
+            let mut all = DICTATIONS.lock().unwrap();
+            if all.get(client).is_none_or(|dictation| dictation.generation != generation) {
+                return;
+            }
+            all.remove(client).unwrap()
+        };
+        if let Some(writer) = &ended.writer {
+            writer.text(&json!({ "type": "stop" }).to_string());
+            writer.close();
+        }
+        crate::notify_clients(&[client.to_string()], "voice.dictation", json!({ "active": false, "text": ended.text(), "error": error }));
+    }
+
+    /// 说完了：正在说的这句马上定稿，等它来了再关；cancel 是不要了，马上关、不再报
+    fn stop_dictation(client: &str, cancel: bool) {
+        let mut all = DICTATIONS.lock().unwrap();
+        if cancel {
+            let writer = all.remove(client).and_then(|dictation| dictation.writer);
+            drop(all);
+            if let Some(writer) = writer {
+                writer.close();
+            }
+            return;
+        }
+        let Some(dictation) = all.get_mut(client).filter(|dictation| dictation.finishing.is_none()) else { return };
+        dictation.finishing = Some(Instant::now());
+        if let Some(writer) = &dictation.writer {
+            writer.text(&json!({ "type": "flush" }).to_string());
+        }
+        let (client, generation) = (client.to_string(), dictation.generation);
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(50));
+                match DICTATIONS.lock().unwrap().get(&client).filter(|dictation| dictation.generation == generation) {
+                    None => return,
+                    Some(dictation) if dictation.over() => break,
+                    Some(_) => {}
+                }
+            }
+            end_dictation(&client, generation, "");
+        });
     }
 
     #[cfg(test)]
     mod ambient_tests {
         use super::is_stop;
+
+        /// 语音输入：定稿的几句接上正在说的；没连上不算完，说完后静下来才算
+        #[test]
+        fn dictation_waits_for_the_last_sentence() {
+            use super::{DICTATION_GRACE, DICTATION_TIMEOUT, Dictation};
+            use std::time::Instant;
+            let long_ago = Instant::now().checked_sub(DICTATION_GRACE).unwrap();
+            let mut dictation = Dictation {
+                generation: 1,
+                writer: None,
+                early: Vec::new(),
+                said: vec![],
+                partial: String::new(),
+                hearing: false,
+                finishing: Some(long_ago),
+                quiet: long_ago,
+            };
+            assert_eq!(dictation.text(), "");
+            assert!(!dictation.over());
+            dictation.said = vec!["Open the log.".into(), "".into(), "find errors".into()];
+            dictation.partial = "看看".into();
+            assert_eq!(dictation.text(), "Open the log.find errors看看");
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = server.local_addr().unwrap();
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let (mut stream, _) = server.accept().unwrap();
+                let _ = stream.read(&mut [0; 1024]);
+                stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n").unwrap();
+                let _ = stream.read(&mut [0; 16]);
+            });
+            dictation.writer = Some(crate::wsclient::connect(&format!("ws://{address}/")).unwrap().0);
+            assert!(dictation.over());
+            dictation.hearing = true;
+            assert!(!dictation.over());
+            dictation.finishing = Instant::now().checked_sub(DICTATION_TIMEOUT);
+            assert!(dictation.over());
+        }
 
         /// 随身模式下它在念时只有叫停的话当场打断（同 Friday 的 BargeIn 叫停词）
         #[test]
