@@ -5967,6 +5967,10 @@ fn powers_request(method: &str, params: &Value) -> Reply {
             let (voice, transcript) = outcome.map_err(|error| (-32603, error))?;
             return Ok(json!({ "voice": voice, "transcript": transcript }));
         }
+        // 试听：用这个音色念一句，声音直接给回去（不选它、不放出来）
+        "powers.tryVoice" => {
+            return powers::try_voice(params["name"].as_str().unwrap_or("")).map_err(|error| (-32603, error));
+        }
         "powers.deleteVoice" => {
             powers::delete_voice(params["name"].as_str().unwrap_or("")).map_err(|error| (-32603, error))?;
         }
@@ -6009,6 +6013,7 @@ fn serve_client(stream: TcpStream, token: &str) {
             "browser.open",
             "powers.importVoice",
             "powers.deleteVoice",
+            "powers.tryVoice",
             "models.delete",
             "models.search",
             "models.files",
@@ -6479,7 +6484,7 @@ fn hub() -> Result<Arc<Brain>, String> {
 }
 
 /// 要等外面的网站、和前后的消息没有先后关系的：不排队，免得终端、听写跟着等
-const NOT_IN_LINE: [&str; 2] = ["models.search", "models.files"];
+const NOT_IN_LINE: [&str; 3] = ["models.search", "models.files", "powers.tryVoice"];
 
 /// 转给常驻的那份（本地能力、本地模型）；订阅记在这个网关
 fn hub_forward(method: &str, params: &Value) -> Reply {
@@ -6506,6 +6511,7 @@ fn hub_forward(method: &str, params: &Value) -> Reply {
         "powers.importVoice",
         "models.delete",
         "powers.deleteVoice",
+        "powers.tryVoice",
         "plugins.inspectGithub",
         "plugins.inspectData",
         "plugins.update",
@@ -8220,6 +8226,39 @@ mod powers {
         Ok((object["voice"].as_str().unwrap_or(name).to_string(), object["transcript"].as_str().unwrap_or("").to_string()))
     }
 
+    /// 用这个音色（空 = 默认）按设置里的语速念一句，回 {pcm（base64，16 位单声道）, sampleRate}
+    pub fn try_voice(name: &str) -> Result<Value, String> {
+        const WORDS: &str = "你好，以后我就用这个声音跟你说话，有事随时叫我。";
+        let (url, token) = ensure_running("voice", START_TIMEOUT)?;
+        let speed = crate::assistant::speech_speed(&crate::assistant::config(), WORDS.chars().count());
+        let body = json!({ "model": "cosyvoice3", "input": WORDS, "voice": if name.is_empty() { "default" } else { name },
+            "response_format": "wav", "speed": speed });
+        let mut response = crate::http_agent()
+            .post(format!("{url}/v1/audio/speech"))
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {token}"))
+            .send(body.to_string())
+            .map_err(|error| format!("本地语音没念成：{error}"))?;
+        let status = response.status().as_u16();
+        let mut reply = Vec::new();
+        response.body_mut().as_reader().read_to_end(&mut reply).map_err(|error| format!("本地语音没念成：{error}"))?;
+        if !(200..300).contains(&status) {
+            return Err(voice_error(status, &reply));
+        }
+        heard(&reply)
+    }
+
+    /// WAV → 单声道的声音
+    fn heard(wav: &[u8]) -> Result<Value, String> {
+        use base64::Engine;
+        let sound = crate::capnet::parse_wav(wav).filter(|sound| sound.frames() > 0).ok_or("本地语音没给出声音")?;
+        let channels = sound.channels.max(1) as usize;
+        let mono =
+            sound.samples.chunks_exact(channels).map(|frame| (frame.iter().map(|v| *v as i32).sum::<i32>() / channels as i32) as i16);
+        let pcm: Vec<u8> = mono.flat_map(i16::to_le_bytes).collect();
+        Ok(json!({ "pcm": base64::engine::general_purpose::STANDARD.encode(pcm), "sampleRate": sound.rate }))
+    }
+
     /// 删掉一个用户音色（内置的删不掉）
     pub fn delete_voice(name: &str) -> Result<(), String> {
         if name.is_empty() || name.contains('/') || name.contains('\\') || name.starts_with('.') {
@@ -8291,6 +8330,21 @@ mod powers {
     /// 有在下的、在跑的（常驻的那份闲着不退）
     pub fn busy() -> bool {
         MANAGER.lock().unwrap().running.values().any(|running| running.status == Status::Downloading || running.process.is_some())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn tried_voice_comes_back_as_mono() {
+            let mut wav = b"RIFF\x2c\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0".to_vec();
+            wav.extend(24000u32.to_le_bytes());
+            wav.extend(96000u32.to_le_bytes());
+            wav.extend(b"\x04\0\x10\0data\x08\0\0\0");
+            wav.extend([100i16, 300, -5, -7].iter().flat_map(|v| v.to_le_bytes()));
+            let sound = super::heard(&wav).unwrap();
+            assert_eq!((sound["sampleRate"].as_u64(), sound["pcm"].as_str()), (Some(24000), Some("yAD6/w==")));
+            assert!(super::heard(b"{}").is_err());
+        }
     }
 }
 

@@ -78,7 +78,8 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
 - **本地能力**（Friday.Powers，`powers.*`）：常驻的那份取 Friday.Powers 的 index-v2.json（`FRIDAY_POWERS_INDEX` 可以换），这台能用的平台包
   （Metal / Vulkan / CUDA，共用运行库 cuda13）在这里装、更新、开关、选项、启停：断点续传、比大小和 SHA-256、系统的 tar 解开，
   进程 `serve …` 报 `listening` 才算起来，关标准输入就退，闲 15 分钟停掉。目录 `~/.edith/friday/powers`（`FRIDAY_POWERS_DIR`）。
-  本地语音的用户音色导入、删（`powers.importVoice` / `deleteVoice`，先 `file.upload`）。
+  本地语音的用户音色导入、删（`powers.importVoice` / `deleteVoice`，先 `file.upload`）；`powers.tryVoice {name}` 试听：用那个音色（空 = 默认）
+  按助手的语速念一句，声音直接回来（`{pcm, sampleRate}`，16 位单声道），不改设置，网关里不排队。
 - **本地模型**（`models.*`）：模型库是魔搭 / Hugging Face 的缓存布局（和这台的 Friday 桌面端共用），量化档、分片、视觉投影的规则同 llama.cpp；
   从魔搭 / HF 下、强制删。
   `models.search {query, source?}` 按名字搜 GGUF 仓库（回 `{source, models: [{id, source, downloads, kind}]}`，下载次数多的在前、最多 30 个，
@@ -423,7 +424,7 @@ cp edith ~/.friday-server/bin/                            # 或者 edith 在 PAT
 | 记住的事（特性 `memory`、`memorySearch`） | `memory.get` / `search` / `add` / `setText` / `setPinned` / `archive` / `restore` / `remove`、`memory` 事件 |
 | 终端 | `term.open` / `attach` / `detach` / `write` / `resize` / `close`、`terminals`、`term.output` 事件 |
 | 浏览器 | `browser.open` / `select` / `close` / `navigate` / `watch` / `container` / `fit` / `input` / `dialog` / `handOverDone`、`browser`、`browser.frame`、`browser.handOver` 事件 |
-| 本地能力（特性 `powers`、`userVoices`） | `powers.subscribe` / `unsubscribe` / `refresh` / `install` / `cancel` / `uninstall` / `setEnabled` / `setOption` / `start` / `stop` / `importVoice` / `deleteVoice`、`powers` 事件 |
+| 本地能力（特性 `powers`、`userVoices`） | `powers.subscribe` / `unsubscribe` / `refresh` / `install` / `cancel` / `uninstall` / `setEnabled` / `setOption` / `start` / `stop` / `importVoice` / `deleteVoice` / `tryVoice`、`powers` 事件 |
 | 本地模型（特性 `models`） | `models.subscribe` / `unsubscribe` / `refresh` / `search` / `files` / `use` / `download` / `cancel` / `retry` / `dismiss` / `release` / `delete`、`models`、`modelsFailed` 事件 |
 | 定时任务（特性 `loops`） | 会话里的 `/loop …`、`loops.list` / `setPaused` / `runNow` / `remove`、`loops` 事件 |
 | 脚本工具 | `tools.scriptVersions` / `saveScript` / `testScript` / `rollback` / `createScript` / `deleteScript`、`tools.setEnabled` |
