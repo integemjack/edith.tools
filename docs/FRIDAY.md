@@ -149,6 +149,8 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   记进助手的日志（来源 `voice`），助手的回复边到边念（「（不说）」不念）。按住说话（`voice.held`）松开前攒着；
   回话时开口压低音量（`voice.duck`），说完一句算插话：念的停下、客户端丢掉没放的（`voice.clearAudio`），这一步剩下的字不念，看到插话的下一步照常念；
   「停」（`voice.interrupt`）停下大脑这一轮；打断之后、合成回「已打断」之前到的音频丢掉。一台同时一路：后开的接过来，原来那一路 `active` 变假、说明被谁接过去。
+- **念一条回答**（EDITH 桌面客户端回答下面的「念」）：`voice.read {text, part}` 念 Markdown 的第 `part` 段（从 0 起），回 `{pcm, sampleRate, parts}`。
+  代码块、公式、网址不念；头一段 60 字以内（早点出声），后面每段 300 字以内。用「说话」现在选的那个和助手的音色、语速；不要助手开着。客户端快放完了再要下一段。
 - **语音输入**（特性 `dictation`，EDITH 桌面客户端的输入框用；同 Friday 的 Dictation）：`voice.dictate {sampleRate}` 开始，`voice.dictateFeed {pcm}` 送录音
   （base64，16 位单声道），`voice.dictateStop {cancel?}` 说完了 / 不要了；事件 `voice.dictation {active, text, error}`，`text` 是到现在听到的全部。只连本地语音的
   实时听写，不念、不交给助手，助手关着也能用；每个客户端一路，本地语音还在启动时录的先攒着。
@@ -435,7 +437,7 @@ cp edith ~/.friday-server/bin/                            # 或者 edith 在 PAT
 | 命令（特性 `commands`） | `commands.list`，输入框里的「/名字 参数」 |
 | 提示词文件（特性 `prompts`） | `prompts.get` / `recheck` / `rollback` / `restoreBundled` / `setAutoRollback` / `evaluate`、`prompts` 事件 |
 | 文件存放位置（特性 `storage`） | `storage.get` / `measure` / `move` / `cancel` / `setModels` / `adoptModels` / `restart`、`storage` 事件 |
-| 实时语音（特性 `voice`） | `voice.start` / `stop` / `state` / `feed` / `held` / `interrupt` / `playing` / `played`、`voice.state` / `voice.audio` / `voice.clearAudio` / `voice.duck` 事件 |
+| 实时语音（特性 `voice`） | `voice.start` / `stop` / `state` / `feed` / `held` / `interrupt` / `playing` / `played` / `read`、`voice.state` / `voice.audio` / `voice.clearAudio` / `voice.duck` 事件 |
 | 自我改进（特性 `improve`） | `improve.get` / `run` / `runSelf` / `setEnabled` / `setEngine` / `setRepository` / `accept` / `dismiss` / `push` / `discard`、`improve` 事件 |
 | 客户端的助手看这台的会话（特性 `activity`） | `activity.subscribe` / `unsubscribe`、`activity` / `activity.assistant` 事件 |
 | 助手（特性 `assistant`） | `assistant.status` / `subscribe` / `unsubscribe` / `history` / `say` / `stop` / `settings.update` / `presence` / `resolveApproval` / `answerQuestion`（等用户点头才让会话接着做的卡片）/ `clear` / `memory.list`、`assistant.entry` / `board` / `state` / `push` / `reset` 事件 |

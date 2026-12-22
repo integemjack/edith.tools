@@ -1855,6 +1855,17 @@ fn tool_models_pick_from_services() {
     assert_eq!((sound["pcm"].as_str(), sound["sampleRate"].as_u64()), (Some("AQACAAMABAA="), Some(24000)), "{sound}");
     let asked = log.lock().unwrap().iter().rev().find(|(path, _)| path == "/voice/v1/audio/speech").cloned().unwrap();
     assert_eq!((&asked.1["voice"], &asked.1["model"]), (&json!("echo"), &json!("gw-tts")));
+    // 念一条回答：代码不念，回第几段的声音和一共几段
+    let sound = client.request("voice.read", json!({ "text": "**好了**\n```\nlet x\n```", "part": 0 }));
+    assert_eq!(
+        (sound["pcm"].as_str(), sound["sampleRate"].as_u64(), sound["parts"].as_u64()),
+        (Some("AQACAAMABAA="), Some(24000), Some(1)),
+        "{sound}"
+    );
+    let asked = log.lock().unwrap().iter().rev().find(|(path, _)| path == "/voice/v1/audio/speech").cloned().unwrap();
+    assert_eq!(asked.1["input"], "好了\n代码略。");
+    let failed = client.send("voice.read", json!({ "text": "", "part": 0 }));
+    assert_eq!(client.reply(failed)["error"]["message"], "这条里没有能念的");
     let failed = client.send("capabilities.tryVoice", json!({ "voice": "nobody" }));
     assert_eq!(client.reply(failed)["error"]["message"], "没有这个音色");
     assert_eq!(look(&mut client)["note"], "");

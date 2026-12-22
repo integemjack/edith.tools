@@ -6022,6 +6022,7 @@ fn serve_client(stream: TcpStream, token: &str) {
             "models.files",
             "powers.uninstall",
             "voice.start",
+            "voice.read",
         ];
         let tests = [
             "tools.saveScript",
@@ -6487,7 +6488,7 @@ fn hub() -> Result<Arc<Brain>, String> {
 }
 
 /// 要等外面的网站、和前后的消息没有先后关系的：不排队，免得终端、听写跟着等
-const NOT_IN_LINE: [&str; 4] = ["models.search", "models.files", "powers.tryVoice", "capabilities.tryVoice"];
+const NOT_IN_LINE: [&str; 5] = ["models.search", "models.files", "powers.tryVoice", "capabilities.tryVoice", "voice.read"];
 
 /// 转给常驻的那份（本地能力、本地模型）；订阅记在这个网关
 fn hub_forward(method: &str, params: &Value) -> Reply {
@@ -6522,7 +6523,7 @@ fn hub_forward(method: &str, params: &Value) -> Reply {
     ];
     let wait = if slow.contains(&method) {
         660
-    } else if method == "voice.start" {
+    } else if matches!(method, "voice.start" | "voice.read") {
         // 要等本地语音拉起来
         180
     } else if NOT_IN_LINE.contains(&method) {
@@ -25518,6 +25519,11 @@ mod voice {
                 Ok(json!({}))
             }
             "voice.played" => Ok(json!({})),
+            // 念一条回答的第几段，声音直接给回去
+            "voice.read" => {
+                let part = params["part"].as_u64().unwrap_or(0) as usize;
+                crate::channels::read_part(params["text"].as_str().unwrap_or(""), part).map_err(|error| (-32603, error))
+            }
             "voice.dictate" => {
                 dictate(client, params["sampleRate"].as_u64().unwrap_or(16000) as u32);
                 Ok(json!({}))
@@ -34752,6 +34758,65 @@ mod channels {
         levels.iter().map(|level| if peak > 0.0 { ((level / peak).clamp(0.0, 1.0) * 100.0).round() as u8 } else { 0 }).collect()
     }
 
+    /// 用助手的音色、语速念一段（length：整条多长，自动语速按它）
+    fn spoken(speech: &str, length: usize) -> Result<crate::capnet::Pcm, String> {
+        let mut arguments = Map::new();
+        arguments.insert("text".into(), json!(speech));
+        arguments.insert("format".into(), json!("wav"));
+        let config = crate::assistant::config();
+        let voice = crate::assistant::speech_voice(&config);
+        if !voice.is_empty() {
+            arguments.insert("localVoice".into(), json!(voice));
+        }
+        let speed = crate::assistant::speech_speed(&config, length);
+        if (speed - 1.0).abs() > 0.001 {
+            arguments.insert("speed".into(), json!(format!("{speed:.2}")));
+        }
+        let (ok, said, files) = crate::caps::act("speak", &arguments, None, "");
+        let pcm = files.first().and_then(|path| std::fs::read(path).ok()).and_then(|data| crate::capnet::parse_wav(&data));
+        for path in &files {
+            let _ = std::fs::remove_file(path);
+        }
+        pcm.filter(|_| ok).ok_or(said)
+    }
+
+    /// 念一条回答：代码、公式、网址、表格的横线不念，切成段——第一段短（早点出声），后面的长（接得顺）
+    fn read_parts(markdown: &str) -> Vec<String> {
+        static LINK: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"!?\[([^\]]*)\]\([^)]*\)").unwrap());
+        static URL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"https?://[A-Za-z0-9\-._~:/?#@!$&*+,;=%]+").unwrap());
+        static BLOCK: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"(?ms)^[ \t]*(?:```.*?(?:^[ \t]*```[ \t]*$|\z)|~~~.*?(?:^[ \t]*~~~[ \t]*$|\z))").unwrap());
+        static MATH: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?s)\$\$.*?\$\$|\\\[.*?\\\]").unwrap());
+        let text = BLOCK.replace_all(markdown, "代码略。");
+        let text = MATH.replace_all(&text, "公式略。");
+        let text = LINK.replace_all(&text, "$1");
+        let text = URL.replace_all(&text, "链接");
+        let lines: Vec<String> = plain_text(&text)
+            .lines()
+            .map(|line| line.trim().trim_start_matches(['·', '｜', '☐', '☑', '—', ' ']).replace(" ｜ ", "，"))
+            .filter(|line| line.chars().any(char::is_alphanumeric))
+            .collect();
+        let mut parts = crate::capnet::speech_chunks(&lines.join("\n"), 300);
+        if let Some(first) = parts.first().cloned() {
+            let short = crate::capnet::speech_chunks(&first, 60);
+            if short.len() > 1 {
+                let rest = first[short[0].len()..].trim().to_string();
+                parts.splice(0..1, [short[0].clone(), rest]);
+            }
+        }
+        parts
+    }
+
+    /// voice.read：念第 part 段，回 {pcm（base64，16 位单声道）, sampleRate, parts}；客户端快放完了再要下一段
+    pub fn read_part(markdown: &str, part: usize) -> Result<Value, String> {
+        let parts = read_parts(markdown);
+        let text = parts.get(part).ok_or("这条里没有能念的")?;
+        let sound = spoken(text, parts.iter().map(|part| part.chars().count()).sum())?;
+        let mut said = crate::powers::heard(&crate::capnet::wav(&sound))?;
+        said["parts"] = json!(parts.len());
+        Ok(said)
+    }
+
     /// 回语音消息：助手这次说的（不含给看的细节）合成一条语音，发到那个聊天（设置「语音消息用语音回」；同 Friday 的 ChannelHub.onSpeakReply）。
     /// 本地语音用助手的音色；按设置的语速（自动语速按这段的长短）。发不了语音的渠道（只有 SChat 能发）不发；合成不了的每个渠道提示一次
     pub fn speak_reply(id: &str, words: &str) {
@@ -34763,35 +34828,22 @@ mod channels {
         }
         let id = id.to_string();
         std::thread::spawn(move || {
-            let mut arguments = Map::new();
-            arguments.insert("text".into(), json!(speech));
-            arguments.insert("format".into(), json!("wav"));
-            let config = crate::assistant::config();
-            if let Some(voice) = config["voice"].as_str().map(str::trim).filter(|voice| !voice.is_empty()) {
-                arguments.insert("localVoice".into(), json!(voice));
-            }
-            let speed = crate::assistant::speech_speed(&config, speech.chars().count());
-            if (speed - 1.0).abs() > 0.001 {
-                arguments.insert("speed".into(), json!(format!("{speed:.2}")));
-            }
-            let (ok, said, files) = crate::caps::act("speak", &arguments, None, "");
-            let pcm = files.first().and_then(|path| std::fs::read(path).ok()).and_then(|data| crate::capnet::parse_wav(&data));
-            for path in &files {
-                let _ = std::fs::remove_file(path);
-            }
-            let Some(pcm) = pcm.filter(|_| ok) else {
-                crate::serve_log("channels", &format!("{id}：语音回复没合成：{said}"));
-                if SPEECH_HINTED.lock().unwrap().insert(id.clone()) {
-                    let words = format!(
-                        "（要我用语音回，得能「说话」：在 Friday 的 设置 › 能力 装本地语音，或在 设置 › 服务与密钥 接一个能说话的服务（{}）；不想要语音回复可以在 设置 › 助手 里关掉「语音消息用语音回」）",
-                        said.trim()
-                    );
-                    hint(&id, &chat, &words);
-                } else {
-                    // 2026-12-05 提示过的：助手页上也记一条（以前只打日志，助手页上以为发了语音；同 Friday）
-                    crate::assistant::note(&format!("语音没合成，没发到聊天里：{}", said.trim()), &id);
+            let pcm = match spoken(&speech, speech.chars().count()) {
+                Ok(pcm) => pcm,
+                Err(said) => {
+                    crate::serve_log("channels", &format!("{id}：语音回复没合成：{said}"));
+                    if SPEECH_HINTED.lock().unwrap().insert(id.clone()) {
+                        let words = format!(
+                            "（要我用语音回，得能「说话」：在 Friday 的 设置 › 能力 装本地语音，或在 设置 › 服务与密钥 接一个能说话的服务（{}）；不想要语音回复可以在 设置 › 助手 里关掉「语音消息用语音回」）",
+                            said.trim()
+                        );
+                        hint(&id, &chat, &words);
+                    } else {
+                        // 2026-12-05 提示过的：助手页上也记一条（以前只打日志，助手页上以为发了语音；同 Friday）
+                        crate::assistant::note(&format!("语音没合成，没发到聊天里：{}", said.trim()), &id);
+                    }
+                    return;
                 }
-                return;
             };
             let (clip, duration, wave) = voice_clip(&pcm);
             let name = format!("回复 {}.wav", chrono::Local::now().format("%m-%d %H.%M.%S"));
@@ -35207,6 +35259,20 @@ mod channels {
             assert_eq!(speech_text(&long), format!("{}。……详细的看文字。", "甲".repeat(400)));
             let flat = "丙".repeat(700);
             assert_eq!(speech_text(&flat), format!("{}……详细的看文字。", "丙".repeat(600)));
+        }
+
+        #[test]
+        fn reading_skips_what_nobody_wants_to_hear() {
+            let answer = "## 好了\n\n改了 `a.rs`，见 [说明](https://a.example/x)。\n\n```rust\nfn a() {}\n```\n\n---\n- 第一\n\n| 名字 | 数 |\n|---|---|\n| 甲 | 3 |\n\n$$x^2$$\n在 https://b.example/y?z=1 看";
+            assert_eq!(read_parts(answer), ["好了\n改了 a.rs，见 说明。\n代码略。\n第一\n名字，数\n甲，3\n公式略。\n在 链接 看"]);
+            // 没写完的代码块也不念；只有代码的照样有话说
+            assert_eq!(read_parts("```\nlet x"), ["代码略。"]);
+            assert!(read_parts("---\n\n").is_empty());
+            // 长的：第一段短，合起来一个字不少
+            let long = "这是一句话，说得不长也不短。".repeat(60);
+            let parts = read_parts(&long);
+            assert!(parts.len() > 2 && parts[0].chars().count() <= 60 && parts.iter().all(|part| part.chars().count() <= 300), "{parts:?}");
+            assert_eq!(parts.concat(), long);
         }
 
         /// 本地的假 SChat：收 n 个请求，/upload/* 回 {url}、别的回 {messageId: 42}；回 (端口, 收到的 (请求行和头, 请求体))
