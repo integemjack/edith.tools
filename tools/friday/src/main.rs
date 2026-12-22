@@ -8711,9 +8711,38 @@ mod models {
         select_file(files, &chosen.path)
     }
 
-    /// GGUF 头里的 general.architecture（读到为止）
     fn architecture(path: &Path) -> Option<String> {
-        let mut file = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path).ok()?);
+        architecture_in(std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path).ok()?))
+    }
+
+    /// 还没下的：只要文件开头的 64 KB（架构写在最前面几项里），读不到就算了
+    fn remote_architecture(source: Source, repo: &str, file: &str) -> Option<String> {
+        let mut request = crate::http_agent()
+            .get(file_url(source, repo, file))
+            .config()
+            .timeout_global(Some(Duration::from_secs(8)))
+            .build()
+            .header("User-Agent", format!("Friday/{}", crate::VERSION))
+            .header("Range", format!("bytes=0-{}", (64 << 10) - 1));
+        if source == Source::HuggingFace && !hf_token().is_empty() {
+            request = request.header("Authorization", format!("Bearer {}", hf_token()));
+        }
+        let mut response = request.call().ok().filter(|response| response.status().is_success())?;
+        architecture_in(response.body_mut().as_reader().take(64 << 10))
+    }
+
+    /// 本地大模型（friday-llm 里的 llama.cpp）多半跑不了的说为什么，能跑的、说不准的是空的。
+    /// architectures.txt 同 Friday 的 GGUF::supportedArchitectures，friday-llm 换 llama.cpp 时一起换
+    fn cannot_run(architecture: &str, kind: &str) -> String {
+        let known = || include_str!("architectures.txt").lines().any(|name| name.eq_ignore_ascii_case(architecture));
+        if architecture.is_empty() || !matches!(kind, "text" | "multimodal") || known() {
+            return String::new();
+        }
+        format!("本地大模型还不认识这种结构（{architecture}），多半跑不了")
+    }
+
+    /// GGUF 头里的 general.architecture（读到为止）
+    fn architecture_in(mut file: impl Read) -> Option<String> {
         let mut read = |length: usize| -> Option<Vec<u8>> {
             let mut buffer = vec![0u8; length];
             file.read_exact(&mut buffer).ok()?;
@@ -8814,6 +8843,7 @@ mod models {
                 "quant": quant_of(&self.id),
                 "sizeBytes": self.size_bytes,
                 "modelType": self.model_type,
+                "cannotRun": cannot_run(&self.model_type, kind),
                 "hasVision": self.mmproj_file.is_some(),
                 "kind": kind,
                 "modelFile": self.model_file.to_string_lossy(),
@@ -9170,6 +9200,13 @@ mod models {
             .or_else(|| select(files, quant))
     }
 
+    fn file_url(source: Source, repo: &str, file: &str) -> String {
+        match source {
+            Source::ModelScope => format!("https://modelscope.cn/models/{repo}/resolve/master/{file}"),
+            Source::HuggingFace => format!("{}/{repo}/resolve/main/{file}", hf_endpoint()),
+        }
+    }
+
     /// 下仓库里的这几个文件（已经有、大小对的跳过；有 SHA-256 的先下到 .incomplete、校验过再改名）。progress：这几个文件已下的字节
     fn download(source: Source, repo: &str, wanted: &[String], cancel: &AtomicBool, progress: &mut dyn FnMut(u64)) -> Result<(), String> {
         let files = list_files(source, repo)?;
@@ -9201,10 +9238,7 @@ mod models {
                 progress(completed);
                 continue;
             }
-            let url = match source {
-                Source::ModelScope => format!("https://modelscope.cn/models/{repo}/resolve/master/{}", file.path),
-                Source::HuggingFace => format!("{}/{repo}/resolve/main/{}", hf_endpoint(), file.path),
-            };
+            let url = file_url(source, repo, &file.path);
             let base = completed;
             let staging =
                 if file.sha256.is_empty() { destination.clone() } else { PathBuf::from(format!("{}.incomplete", destination.display())) };
@@ -9939,8 +9973,16 @@ mod models {
                     other => other.map(|files| (first, files)),
                 }
                 .map_err(|error| (-32603, error))?;
-                let tiers = tiers(&repo, &files, family_for(&repo).as_ref());
-                Ok(json!({ "id": repo, "source": source.raw(), "kind": kind_of(&repo, ""), "files": tiers }))
+                let (family, kind) = (family_for(&repo), kind_of(&repo, ""));
+                let tiers = tiers(&repo, &files, family.as_ref());
+                // 下之前就说跑不跑得了：看一份的开头
+                let architecture = pick(&repo, "", &files, family.as_ref())
+                    .filter(|_| kind == "text")
+                    .and_then(|one| remote_architecture(source, &repo, &one.model_file))
+                    .unwrap_or_default();
+                Ok(
+                    json!({ "id": repo, "source": source.raw(), "kind": kind, "modelType": architecture, "files": tiers, "cannotRun": cannot_run(&architecture, &kind) }),
+                )
             }
             "models.download" => {
                 let id = text(params, "id")?;
@@ -10077,6 +10119,29 @@ mod models {
 
         fn told(tiers: &[Value]) -> Vec<(&str, u64, bool)> {
             tiers.iter().map(|t| (t["quant"].as_str().unwrap(), t["sizeBytes"].as_u64().unwrap(), t["suggested"] == true)).collect()
+        }
+
+        #[test]
+        fn says_what_cannot_run() {
+            // 头里先有别的项，架构在后面；截断的读不出来
+            let mut head = b"GGUF".to_vec();
+            head.extend(3u32.to_le_bytes());
+            head.extend(1u64.to_le_bytes());
+            head.extend(2u64.to_le_bytes());
+            for (key, value) in [("general.name", "x"), ("general.architecture", "Qwen3")] {
+                head.extend((key.len() as u64).to_le_bytes());
+                head.extend(key.as_bytes());
+                head.extend(8u32.to_le_bytes());
+                head.extend((value.len() as u64).to_le_bytes());
+                head.extend(value.as_bytes());
+            }
+            assert_eq!(architecture_in(&head[..]).as_deref(), Some("Qwen3"));
+            assert_eq!(architecture_in(&head[..head.len() - 1]), None);
+            assert_eq!(architecture_in(&b"<html>"[..]), None);
+            assert_eq!(cannot_run("Qwen3", "text"), "");
+            assert!(cannot_run("nobody", "multimodal").contains("nobody"));
+            // 没读到的、不是大模型的不说
+            assert_eq!((cannot_run("", "text"), cannot_run("wan", "video")), (String::new(), String::new()));
         }
 
         #[test]

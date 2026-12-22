@@ -83,7 +83,7 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
 - **本地模型**（`models.*`）：模型库是魔搭 / Hugging Face 的缓存布局（和这台的 Friday 桌面端共用），量化档、分片、视觉投影的规则同 llama.cpp；
   从魔搭 / HF 下、强制删。
   `models.search {query, source?}` 按名字搜 GGUF 仓库（回 `{source, models: [{id, source, downloads, kind}]}`，下载次数多的在前、最多 30 个，
-  `query` 空着是最热门的）；`models.files {id, source?}` 看一个仓库有哪几档（回 `{id, source, kind, files: [{quant, sizeBytes, suggested}]}`，
+  `query` 空着是最热门的）；`models.files {id, source?}` 看一个仓库有哪几档（回 `{id, source, kind, modelType, cannotRun, files: [{quant, sizeBytes, suggested}]}`，`cannotRun` 是本地大模型多半跑不了的原因、能跑和说不准的是空的，本机模型列表里也有；认得的结构在 `src/architectures.txt`，同 Friday 的 `GGUF::supportedArchitectures`，friday-llm 换 llama.cpp 时一起换，
   没给 `source` 时默认的那个没有就看另一个）——EDITH 桌面客户端的「下载模型」用，要等外面的网站，网关里不排队。`models.use` 在 EDITH 的 `config.json` 里建本地引擎（`power://llm`、「组织/仓库:量化档」）给会话换上，
   大脑每段请求前问常驻的那份 `model.endpoint`（能力协议 §6.6）：拉起 friday-llm，回地址、令牌、`x_friday`（模型文件、会话、优先级）。
   本地大模型关掉时本地引擎跟着标 `disabled`。生图 / 生视频的模型「使用」后记在 `~/.edith/friday/settings.json`。
