@@ -1244,7 +1244,8 @@ fn questions_and_secrets_in_the_conversation() {
     client.event("runner", |params| has(&params["pendingApproval"], SESSION));
     link.send(json!({ "jsonrpc": "2.0", "method": "secret.cancel", "params": json!({ "session": SESSION, "call": "call_s2" }) }));
     let gone = client.event("message", |params| {
-        tools(&params["message"]).iter().filter(|tool| tool["name"] == "request_secret").all(|tool| tool["status"] == "running")
+        let cards: Vec<Value> = tools(&params["message"]).into_iter().filter(|tool| tool["name"] == "request_secret").collect();
+        cards.len() == 2 && cards.iter().all(|tool| tool["status"] == "running")
     });
     let id = tools(&gone["params"]["message"]).into_iter().rfind(|tool| tool["name"] == "request_secret").unwrap()["id"].clone();
     client.request("runner.resolveApproval", json!({ "eventID": id, "approved": true }));
@@ -1574,7 +1575,8 @@ fn terminals_live_in_the_resident_part() {
             seen.extend(base64::engine::general_purpose::STANDARD.decode(output["params"]["data"].as_str().unwrap()).unwrap());
             messages += 1;
         }
-        let seen = String::from_utf8_lossy(&seen).into_owned();
+        // macOS 的伪终端缓冲满时，换行前的回车偶尔写两遍，看着一样
+        let seen = String::from_utf8_lossy(&seen).replace("\r\r\n", "\r\n");
         // 第一行前面带着 shell 的控制字符：从第二行起认
         let wanted: String = (2..=20000).map(|line| format!("L{line}\r\n")).collect();
         assert!(seen.contains(&wanted), "漏了或乱了：{}", seen.len());

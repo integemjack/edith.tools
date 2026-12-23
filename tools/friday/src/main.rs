@@ -2207,7 +2207,7 @@ fn on_agent_event(session: &str, kind: &str, data: &Value) {
 
 /// 子智能体变了的会话：推装着它们的那几条消息；Agent 树、运行状态也推一次（flush_loop 每 0.3 秒）
 fn flush_team() {
-    let sessions: Vec<String> = std::mem::take(&mut STATE.lock().unwrap().team_dirty).into_iter().collect();
+    let sessions: Vec<String> = std::mem::take(&mut STATE.lock().unwrap().team_dirty.0).into_iter().collect();
     if sessions.is_empty() {
         return;
     }
@@ -2265,13 +2265,13 @@ struct State {
     queued_turns: HashMap<String, String>,
     queue_revision: u64,
     /// 正在流式写、该推一次 message 的会话
-    dirty: HashSet<String>,
+    dirty: Marks,
     /// 子智能体
     agents: Team,
     /// 读过存下来的子智能体的会话
     agents_loaded: HashSet<String>,
     /// 子智能体变了、该推一次的会话
-    team_dirty: HashSet<String>,
+    team_dirty: Marks,
     /// 订了会话的动静（activity.subscribe）
     activity: bool,
     activity_seq: u64,
@@ -2776,19 +2776,70 @@ fn push_live_message(session_id: &str) {
     }
 }
 
-/// 正在流式写的消息：每 0.1 秒最多推一次
+/// 「有变化了」：等的那个线程睡着，有人叫才醒——放着不动时不用隔几十毫秒醒来看一眼（笔记本上白费电）
+struct Nudge(Mutex<bool>, Condvar);
+
+impl Nudge {
+    const fn new() -> Nudge {
+        Nudge(Mutex::new(false), Condvar::new())
+    }
+
+    fn set(&self) {
+        *self.0.lock().unwrap() = true;
+        self.1.notify_one();
+    }
+
+    /// 等到有人叫，或者到点了；攒 merge 这么久再回：这期间又叫的算同一次。返回有没有人叫过
+    fn wait(&self, merge: Duration, timeout: Duration) -> bool {
+        // 睡之前放开锁：叫的人往往正拿着别的锁
+        let called = *self.1.wait_timeout_while(self.0.lock().unwrap(), timeout, |called| !*called).unwrap().0;
+        if called {
+            std::thread::sleep(merge);
+            *self.0.lock().unwrap() = false;
+        }
+        called
+    }
+
+    /// 一直等着，每叫一次（merge 内的合成一次）做一遍
+    fn each(&self, merge: Duration, act: impl Fn()) -> ! {
+        loop {
+            if self.wait(merge, Duration::from_secs(3600)) {
+                act();
+            }
+        }
+    }
+}
+
+static FLUSH: Nudge = Nudge::new();
+
+/// 有东西要推的会话：加一个就叫醒 flush_loop
+#[derive(Default)]
+struct Marks(HashSet<String>);
+
+impl Marks {
+    fn insert(&mut self, session: String) {
+        self.0.insert(session);
+        FLUSH.set();
+    }
+}
+
+/// 正在流式写的消息：变了就推，每 0.1 秒最多一次
 fn flush_loop() {
-    let mut tick = 0u64;
+    let mut team = Instant::now();
     loop {
-        tick += 1;
-        std::thread::sleep(Duration::from_millis(100));
-        let dirty: Vec<String> = std::mem::take(&mut STATE.lock().unwrap().dirty).into_iter().collect();
+        FLUSH.wait(Duration::ZERO, Duration::from_secs(3600));
+        // 先取出来：写在 for 里，锁会一直拿到循环完
+        let dirty = std::mem::take(&mut STATE.lock().unwrap().dirty.0);
         for session in dirty {
             push_live_message(&session);
         }
-        if tick.is_multiple_of(3) {
+        if team.elapsed() >= Duration::from_millis(300) {
+            team = Instant::now();
             flush_team();
+        } else if !STATE.lock().unwrap().team_dirty.0.is_empty() {
+            FLUSH.set();
         }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -2880,7 +2931,7 @@ fn on_brain_event(params: &Value) {
                 ended = Some((data["error"].as_str().unwrap_or("").to_string(), data["stopped"] == true));
                 state.generating.remove(&session);
                 state.stopping.remove(&session);
-                state.dirty.remove(&session);
+                state.dirty.0.remove(&session);
                 let gone: Vec<String> =
                     state.approvals.iter().filter(|(_, pending)| pending.session == session).map(|(id, _)| id.clone()).collect();
                 if !gone.is_empty() {
@@ -7753,11 +7804,11 @@ mod powers {
     static MANAGER: LazyLock<Mutex<Manager>> = LazyLock::new(|| Mutex::new(Manager::default()));
     /// 状态变了（等进程起来的在等它）
     static SETTLED: Condvar = Condvar::new();
-    static DIRTY: AtomicBool = AtomicBool::new(false);
+    static DIRTY: crate::Nudge = crate::Nudge::new();
 
     /// 变了：80 毫秒内合成一次推给网关（订了的客户端收 powers）
     fn changed() {
-        DIRTY.store(true, Ordering::Relaxed);
+        DIRTY.set();
         SETTLED.notify_all();
     }
 
@@ -7851,15 +7902,12 @@ mod powers {
             }
         }
         std::thread::spawn(|| {
-            loop {
-                std::thread::sleep(Duration::from_millis(80));
-                if DIRTY.swap(false, Ordering::Relaxed) {
-                    crate::notify_all_clients("powers", state());
-                    crate::models::powers_changed();
-                    crate::agent_powers::powers_changed();
-                    crate::caps::powers_changed();
-                }
-            }
+            DIRTY.each(Duration::from_millis(80), || {
+                crate::notify_all_clients("powers", state());
+                crate::models::powers_changed();
+                crate::agent_powers::powers_changed();
+                crate::caps::powers_changed();
+            })
         });
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_secs(20));
@@ -10171,22 +10219,17 @@ mod models {
     }
 
     static MODELS: LazyLock<Mutex<Models>> = LazyLock::new(|| Mutex::new(Models::default()));
-    static DIRTY: AtomicBool = AtomicBool::new(false);
+    static DIRTY: crate::Nudge = crate::Nudge::new();
 
     fn changed() {
-        DIRTY.store(true, Ordering::Relaxed);
+        DIRTY.set();
     }
 
     /// 起来时：后台扫一遍模型库，80 毫秒合并一次推 models
     pub fn start() {
         std::thread::spawn(|| {
             rescan();
-            loop {
-                std::thread::sleep(Duration::from_millis(80));
-                if DIRTY.swap(false, Ordering::Relaxed) {
-                    crate::notify_all_clients("models", state());
-                }
-            }
+            DIRTY.each(Duration::from_millis(80), || crate::notify_all_clients("models", state()))
         });
     }
 
@@ -11315,7 +11358,6 @@ mod loops {
     //! 自己定节奏的按回复里单独一行的 `/loop next 20m` 定下次，智能体建的写 `/loop done` 就结束（用户建的只有用户能停）。
     //! 错过的 12 小时内补一次。存在 `~/.edith/friday/loops.json`；有没暂停的任务时常驻的那份不退。
 
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{LazyLock, Mutex};
     use std::time::Duration;
 
@@ -11861,7 +11903,7 @@ mod loops {
     }
 
     static LOOPS: LazyLock<Mutex<Loops>> = LazyLock::new(|| Mutex::new(Loops::default()));
-    static DIRTY: AtomicBool = AtomicBool::new(false);
+    static DIRTY: crate::Nudge = crate::Nudge::new();
 
     fn path() -> std::path::PathBuf {
         crate::serve_dir().join("loops.json")
@@ -11883,7 +11925,7 @@ mod loops {
     fn save(loops: &Loops) {
         let value = json!({ "nextNumber": loops.next_number, "tasks": loops.tasks.iter().map(Task::to_json).collect::<Vec<_>>() });
         let _ = crate::write_json_file(&path(), &value);
-        DIRTY.store(true, Ordering::Relaxed);
+        DIRTY.set();
     }
 
     /// 起来时：每 30 秒看一次到点的（马上看一次），80 毫秒合并一次推 loops
@@ -11895,14 +11937,7 @@ mod loops {
                 std::thread::sleep(Duration::from_secs(30));
             }
         });
-        std::thread::spawn(|| {
-            loop {
-                std::thread::sleep(Duration::from_millis(80));
-                if DIRTY.swap(false, Ordering::Relaxed) {
-                    crate::notify_all_clients("loops", state());
-                }
-            }
-        });
+        std::thread::spawn(|| DIRTY.each(Duration::from_millis(80), || crate::notify_all_clients("loops", state())));
     }
 
     /// 有没暂停的任务（常驻的那份不退）
@@ -30651,16 +30686,17 @@ mod assistant {
         tracks: HashMap<String, Track>,
         /// 客户端前台正在看的会话：它们的事件只上状态板
         presence: HashMap<String, String>,
-        dirty: bool,
         /// 不是用户叫醒的反应（每小时上限）
         wakes: VecDeque<Instant>,
         /// 用户上次说话
         last_user: Option<Instant>,
     }
 
-    static BOARD: LazyLock<Mutex<Board>> = LazyLock::new(|| {
-        Mutex::new(Board { tracks: HashMap::new(), presence: HashMap::new(), dirty: false, wakes: VecDeque::new(), last_user: None })
-    });
+    /// 状态板变了
+    static BOARD_MOVED: crate::Nudge = crate::Nudge::new();
+
+    static BOARD: LazyLock<Mutex<Board>> =
+        LazyLock::new(|| Mutex::new(Board { tracks: HashMap::new(), presence: HashMap::new(), wakes: VecDeque::new(), last_user: None }));
 
     fn hex(id: &str) -> String {
         id.replace('-', "").to_lowercase()
@@ -31262,7 +31298,7 @@ mod assistant {
         {
             let mut board = BOARD.lock().unwrap();
             board.tracks.remove(session);
-            board.dirty = true;
+            BOARD_MOVED.set();
         }
         crate::notify_all_clients("conversation.removed", json!({ "id": session }));
         Ok(())
@@ -31282,7 +31318,7 @@ mod assistant {
         });
         change(track);
         track.changed = Some(SystemTime::now());
-        board.dirty = true;
+        BOARD_MOVED.set();
     }
 
     // MARK: - 事件、回执、分诊
@@ -34387,12 +34423,10 @@ mod assistant {
         std::thread::spawn(|| {
             let mut last_stall = Instant::now();
             loop {
-                std::thread::sleep(Duration::from_millis(80));
-                let dirty = std::mem::take(&mut BOARD.lock().unwrap().dirty);
-                if dirty {
+                if BOARD_MOVED.wait(Duration::from_millis(80), Duration::from_secs(30)) {
                     crate::notify_all_clients("assistant.board", json!({ "board": board() }));
                 }
-                if last_stall.elapsed() > Duration::from_secs(30) {
+                if last_stall.elapsed() >= Duration::from_secs(30) {
                     last_stall = Instant::now();
                     check_stalled();
                 }
@@ -43379,7 +43413,7 @@ mod browser {
         starting: Mutex<()>,
         next: AtomicU64,
         pending: Mutex<HashMap<u64, Reply>>,
-        dirty: AtomicBool,
+        dirty: crate::Nudge,
         flusher: AtomicBool,
     }
 
@@ -43390,7 +43424,7 @@ mod browser {
         starting: Mutex::new(()),
         next: AtomicU64::new(1),
         pending: Mutex::new(HashMap::new()),
-        dirty: AtomicBool::new(false),
+        dirty: crate::Nudge::new(),
         flusher: AtomicBool::new(false),
     });
 
@@ -44280,16 +44314,9 @@ mod browser {
 
     /// 标签变了：80 毫秒内合成一次推给全权的连接
     fn changed() {
-        BROWSER.dirty.store(true, Ordering::Relaxed);
+        BROWSER.dirty.set();
         if !BROWSER.flusher.swap(true, Ordering::Relaxed) {
-            std::thread::spawn(|| {
-                loop {
-                    std::thread::sleep(Duration::from_millis(80));
-                    if BROWSER.dirty.swap(false, Ordering::Relaxed) {
-                        crate::notify_all_clients("browser", state());
-                    }
-                }
-            });
+            std::thread::spawn(|| BROWSER.dirty.each(Duration::from_millis(80), || crate::notify_all_clients("browser", state())));
         }
     }
 
@@ -46495,5 +46522,29 @@ mod shown_text_tests {
         // 用户自己说的不是
         assert_eq!(relayed_by("（这条是「草稿」）\n改一下"), None);
         assert_eq!(relayed_by("把「跑测试」做完"), None);
+    }
+}
+
+#[cfg(test)]
+mod nudge_tests {
+    use super::*;
+
+    /// 睡着的时候叫得醒、叫的人不会卡住；连着叫几次算一次；没人叫到点也回
+    #[test]
+    fn a_nudge_wakes_the_sleeper_and_merges_calls() {
+        static MOVED: Nudge = Nudge::new();
+        let (sender, woken) = mpsc::channel();
+        std::thread::spawn(move || MOVED.each(Duration::from_millis(80), || sender.send(()).unwrap()));
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(100)); // 睡着了再叫
+            (0..5).for_each(|_| MOVED.set());
+            woken.recv_timeout(Duration::from_secs(5)).expect("没叫醒");
+            assert!(woken.recv_timeout(Duration::from_millis(200)).is_err(), "叫一批醒了两次");
+        }
+        let quiet = Nudge::new();
+        assert!(!quiet.wait(Duration::ZERO, Duration::from_millis(10)));
+        quiet.set();
+        assert!(quiet.wait(Duration::ZERO, Duration::from_secs(5)));
+        assert!(!quiet.wait(Duration::ZERO, Duration::from_millis(10)));
     }
 }
