@@ -1195,6 +1195,61 @@ fn activity_for_the_assistant() {
     );
 }
 
+/// 大脑问用户、要密钥（question、secret 请求）：Friday 会话里就是 ask_user、request_secret 那两种等着的卡片
+#[test]
+fn questions_and_secrets_in_the_conversation() {
+    let home = scratch("friday-asks");
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    write_session(&home, &work);
+    let brain = FakeBrain::new();
+    register(&home, &brain, &work);
+    let mut client = Client::start(&home, &work);
+    let hello = client.send("hello", json!({ "protocol": 1 }));
+    let mut link = accept(&brain);
+    let list = link.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    reply(&mut link, &list, json!([]));
+    let agents = link.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    reply(&mut link, &agents, json!([]));
+    client.reply(hello);
+    client.request("conversation.subscribe", json!({ "id": SESSION }));
+    client.request("activity.subscribe", json!({}));
+    push(&mut link, SESSION, "t1", "turn.started", json!({ "text": "发布", "origin": { "kind": "user" } }));
+    // 问用户：同一张等着的卡片，选项点了把回答带回去；侧边栏标的是「在问你」
+    let questions = json!([{ "question": "发到哪边？", "multiple": false, "recommended": 1, "options": [{ "label": "测试", "detail": "" }, { "label": "正式", "detail": "" }] }]);
+    let waits = |client: &mut Client, name: &str| {
+        let shown = client.event("message", |params| {
+            tools(&params["message"]).iter().any(|tool| tool["name"] == name && tool["status"] == "awaitingApproval")
+        });
+        tools(&shown["params"]["message"]).into_iter().find(|tool| tool["name"] == name).unwrap()
+    };
+    let asked = link.start("question", json!({ "session": SESSION, "turn": "t1", "call": "call_q", "questions": questions }));
+    let card = waits(&mut client, "ask_user");
+    assert!(card["arguments"].as_str().unwrap().contains("\"recommended\" : 2"), "卡片上推荐的从 1 起");
+    client.event("runner", |params| has(&params["pendingQuestion"], SESSION));
+    client.request("runner.resolveApproval", json!({ "eventID": card["id"], "approved": true, "answer": { "answers": ["正式"] } }));
+    assert_eq!(link.reply_to(asked, 10)["result"]["answers"], json!(["正式"]));
+    client.event("runner", |params| !has(&params["pendingQuestion"], SESSION));
+    let answered = client.event("activity", |params| params["kind"] == "approval" && params["resolved"].is_array());
+    assert_eq!(answered["params"]["resolved"][0]["answer"], "正式");
+    // 要密钥：先存好再点允许；大脑看见存好了先收掉的，后到的那一下也不报错。不给的回空的
+    let wanted =
+        link.start("secret", json!({ "session": SESSION, "turn": "t1", "call": "call_s", "name": "A_TOKEN", "reason": "查问题用" }));
+    let card = waits(&mut client, "request_secret");
+    assert_eq!(card["preview"], "查问题用");
+    client.request("secrets.set", json!({ "name": "A_TOKEN", "value": "v-1" }));
+    client.request("runner.resolveApproval", json!({ "eventID": card["id"], "approved": true }));
+    assert_eq!(link.reply_to(wanted, 10)["result"]["value"], "v-1");
+    link.start("secret", json!({ "session": SESSION, "turn": "t1", "call": "call_s2", "name": "B_TOKEN", "reason": "" }));
+    client.event("runner", |params| has(&params["pendingApproval"], SESSION));
+    link.send(json!({ "jsonrpc": "2.0", "method": "secret.cancel", "params": json!({ "session": SESSION, "call": "call_s2" }) }));
+    let gone = client.event("message", |params| {
+        tools(&params["message"]).iter().filter(|tool| tool["name"] == "request_secret").all(|tool| tool["status"] == "running")
+    });
+    let id = tools(&gone["params"]["message"]).into_iter().rfind(|tool| tool["name"] == "request_secret").unwrap()["id"].clone();
+    client.request("runner.resolveApproval", json!({ "eventID": id, "approved": true }));
+}
+
 #[test]
 fn settings_mcp_and_memory() {
     let home = scratch("friday-settings");
@@ -1204,6 +1259,12 @@ fn settings_mcp_and_memory() {
     let hello = client.request("hello", json!({ "protocol": 1 }));
     let features = hello["server"]["features"].as_array().unwrap().clone();
     assert!(["config", "memory", "memorySearch"].iter().all(|feature| features.contains(&json!(feature))), "{features:?}");
+
+    // 「这些事停下来交给我」、付费前确认：记在 config.json（大脑照它写提示词、停不停）
+    client.request("settings.update", json!({ "userStops": { "account": false, "handsOn": false }, "confirmPaidCalls": true }));
+    client.request("settings.update", json!({ "userStops": { "handsOn": true } }));
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(home.join("config.json")).unwrap()).unwrap();
+    assert_eq!((saved["userStopsOff"].clone(), saved["confirmPaidCalls"].clone()), (json!(["account"]), json!(true)));
 
     // 设置 › 智能体：改 EDITH 的 config.json（别的键留着）
     std::fs::write(home.join("config.json"), json!({ "model": "m1", "apiKey": "k" }).to_string()).unwrap();
@@ -4448,9 +4509,7 @@ fn replies_go_back_where_they_were_asked() {
         let private = |body: &Value| body["form"].as_str().unwrap().contains("name=\"chat_id\"\r\n\r\n7\r\n");
         sent(&log, "sendDocument").iter().map(private).collect()
     };
-    let message = |at: i64, chat: Value, words: &str| {
-        json!({ "update_id": at, "message": { "message_id": at + 10, "chat": chat, "from": { "id": 7, "first_name": "小王" }, "text": words } })
-    };
+    let message = |at: i64, chat: Value, words: &str| json!({ "update_id": at, "message": { "message_id": at + 10, "chat": chat, "from": { "id": 7, "first_name": "小王" }, "text": words } });
 
     // 1. 私聊里问的还没回完，群里又说一句：各回各的
     rig.updates.lock().unwrap().push(message(1, json!({ "id": 7, "type": "private" }), "把说明发我"));

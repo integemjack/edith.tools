@@ -768,6 +768,10 @@ fn tool_block(place: Place, card: Card) -> Value {
         event["title"] = json!(title);
         event["symbol"] = json!(symbol);
     }
+    // 要密钥的输入框上面写着用来做什么
+    if card.name == "request_secret" {
+        event["preview"] = card.arguments["reason"].clone();
+    }
     // 主会话的卡片：存档里不记行数，正在干时记在 friday.json 里
     let lines =
         card.lines.or_else(|| place.agent.is_none().then(|| META.line(place.session, event["id"].as_str().unwrap_or(""))).flatten());
@@ -1892,6 +1896,8 @@ struct State {
     stopping: HashSet<String>,
     /// 事件 id（工具卡片的 UUID）→ 在等的批准
     approvals: HashMap<String, Pending>,
+    /// 收掉了的要密钥的：客户端先存密钥、再点「允许」，大脑看见存好了会先收掉，后到的那一下不算错
+    filled: HashSet<String>,
     /// 忙时排着的话（Friday 的 QueuedInput）：开始那一轮时拿掉
     queued: HashMap<String, Vec<Value>>,
     /// 排着的那句（QueuedInput 的 id）→ EDITH 排队时回的轮（拿掉时按它）
@@ -2301,6 +2307,8 @@ fn summaries(state: &State) -> Value {
 
 fn runner_state(state: &State) -> Value {
     let pending: HashSet<String> = state.approvals.values().map(|pending| upper(&pending.session)).collect();
+    let asked: HashSet<String> =
+        state.approvals.values().filter(|pending| pending.request["method"] == "question").map(|pending| upper(&pending.session)).collect();
     // 后台还有子智能体在跑的会话（主智能体派的都在后台跑）
     let background: HashSet<String> = state.agents.values().filter(|agent| agent.running()).map(|agent| upper(agent.session())).collect();
     let agents = state.agents.values().filter(|agent| agent.running()).count();
@@ -2308,7 +2316,7 @@ fn runner_state(state: &State) -> Value {
         "generating": state.generating.iter().map(|id| upper(id)).collect::<Vec<_>>(),
         "stopping": state.stopping.iter().map(|id| upper(id)).collect::<Vec<_>>(),
         "pendingApproval": pending.into_iter().collect::<Vec<_>>(),
-        "pendingQuestion": [],
+        "pendingQuestion": asked.into_iter().collect::<Vec<_>>(),
         "backgroundAgents": background.into_iter().collect::<Vec<_>>(),
         "liveAgents": state.generating.len() + agents,
         "liveSpeed": 0,
@@ -2644,6 +2652,43 @@ fn on_brain_approve(brain: &Arc<Brain>, request: &Value) {
     changed(&session, false);
 }
 
+/// 大脑问用户（ask_user）：Friday 里也是一张等着的工具卡片，点选项、自己写都从那儿答
+fn on_brain_question(brain: &Arc<Brain>, mut request: Value) {
+    let questions = request["params"]["questions"].clone();
+    // 卡片的参数里推荐的从 1 起（同 Friday 的 ask_user），这里收到的从 0 起
+    let mut asked = questions.clone();
+    for question in asked.as_array_mut().into_iter().flatten() {
+        question["recommended"] = json!(question["recommended"].as_u64().map(|at| at + 1));
+    }
+    request["params"]["tool"] = json!("ask_user");
+    request["params"]["arguments"] = json!({ "questions": asked });
+    request["params"]["summary"] = questions[0]["question"].clone();
+    on_brain_approve(brain, &request);
+}
+
+/// 大脑要一个密钥（request_secret）：卡片上是密钥输入框，值由客户端经 secrets.set 直接存好
+fn on_brain_secret(brain: &Arc<Brain>, mut request: Value) {
+    let (name, reason) = (request["params"]["name"].clone(), request["params"]["reason"].clone());
+    request["params"]["tool"] = json!("request_secret");
+    request["params"]["summary"] = name.clone();
+    request["params"]["arguments"] = json!({ "name": name, "reason": reason });
+    on_brain_approve(brain, &request);
+}
+
+/// 等着的这件怎么回大脑：批准的是 decision；提问的是回答（没带的当跳过）；要密钥的是刚存好的值（空的 = 不给）
+fn settle(pending: &Pending, approved: bool, answer: &Value) -> Value {
+    match pending.request["method"].as_str() {
+        Some("question") if approved && answer.is_object() => answer.clone(),
+        Some("question") => json!({ "answers": [] }),
+        Some("secret") => {
+            let name = pending.request["params"]["name"].as_str().filter(|_| approved).unwrap_or("");
+            json!({ "value": read_json_file(&edith_home().join("secrets.json"))[name].as_str().unwrap_or("") })
+        }
+        _ if approved => json!({ "decision": "allow" }),
+        _ => json!({ "decision": "deny", "reason": "" }),
+    }
+}
+
 /// 这件事已经有人答了（同一台的另一个客户端，或停下了）：收掉这边的待确认
 fn on_approve_cancel(params: &Value) {
     let session = params["session"].as_str().unwrap_or("").to_string();
@@ -2658,7 +2703,9 @@ fn on_approve_cancel(params: &Value) {
             .map(|(id, _)| id.clone())
             .collect();
         for id in &gone {
-            state.approvals.remove(id);
+            if state.approvals.remove(id).is_some_and(|pending| pending.request["method"] == "secret") {
+                state.filled.insert(id.clone());
+            }
         }
         let removed = !gone.is_empty();
         if removed {
@@ -2822,7 +2869,11 @@ fn pending_approvals(state: &State, session: &str) -> Vec<Value> {
         .filter(|(_, pending)| pending.session == session)
         .map(|(id, pending)| {
             let tool = pending.request["params"]["tool"].as_str().unwrap_or("");
-            json!({ "eventID": id, "tool": tool, "title": tool_look(tool).map_or(tool, |look| look.0), "summary": pending.request["params"]["summary"] })
+            let mut item = json!({ "eventID": id, "tool": tool, "title": tool_look(tool).map_or(tool, |look| look.0), "summary": pending.request["params"]["summary"] });
+            if pending.request["method"] == "question" {
+                item["questions"] = pending.request["params"]["questions"].clone();
+            }
+            item
         })
         .collect()
 }
@@ -2983,6 +3034,21 @@ fn browser_request(method: &str, params: &Value) -> Reply {
 
 // MARK: - 设置页（config.*、settings.*、tools.*、mcp.*：改的是 EDITH 的 config.json、mcp.json、技能目录）
 
+/// 设置 › 智能体「这些事停下来交给我」的几类（键、标题同 Friday 的 UserStops）；不用停的记在 config.json 的 userStopsOff，大脑照它写提示词
+const USER_STOPS: [(&str, &str); 7] = [
+    ("money", "花钱（付费、充值）"),
+    ("account", "注册、登录账号"),
+    ("secret", "要我提供密钥"),
+    ("authorization", "这段对话里还没给过的授权"),
+    ("decision", "要我拍板的取舍"),
+    ("handsOn", "只有我亲手才能验证的（真实键盘和输入法、拖动窗口、肉眼看效果）"),
+    ("system", "往系统目录装软件、写文件或改系统设置（Program Files、/usr、注册表、系统服务…）"),
+];
+
+fn user_stops(config: &Value, key: &str) -> bool {
+    !config["userStopsOff"].as_array().into_iter().flatten().any(|off| off == key)
+}
+
 /// SettingsState（设置 › 智能体）
 fn settings_state() -> Value {
     let config = read_json_file(&config_path());
@@ -2992,12 +3058,12 @@ fn settings_state() -> Value {
         "defaultSystemPrompt": "",
         "enableThinking": config["enableThinking"].as_bool().unwrap_or(false),
         "requireApproval": config["permissions"]["mode"].as_str() != Some("auto"),
-        "confirmPaidCalls": false,
+        "confirmPaidCalls": config["confirmPaidCalls"].as_bool().unwrap_or(false),
         "defaultPermissionMode": default_permission_mode(),
         "defaultEngineID": default_engine_id(&all),
         "workingDirectory": default_directory(),
         "teamMode": default_team_mode(),
-        "userStops": [],
+        "userStops": USER_STOPS.iter().map(|(key, title)| json!({ "key": key, "title": title, "stops": user_stops(&config, key) })).collect::<Vec<_>>(),
         "lightEngineID": "follow",
         "quotaFallback": "wait",
         "subAgentEngineID": "",
@@ -3220,6 +3286,13 @@ fn settings_request(method: &str, params: &Value) -> Reply {
                 if !params[from].is_null() {
                     config[to] = params[from].clone();
                 }
+            }
+            if let Some(on) = params["confirmPaidCalls"].as_bool() {
+                config["confirmPaidCalls"] = json!(on);
+            }
+            if let Some(changed) = params["userStops"].as_object() {
+                let stops = |key: &str| changed.get(key).and_then(Value::as_bool).unwrap_or_else(|| user_stops(&config, key));
+                config["userStopsOff"] = USER_STOPS.iter().map(|(key, _)| *key).filter(|key| !stops(key)).collect();
             }
             if let Some(required) = params["requireApproval"].as_bool() {
                 if !config["permissions"].is_object() {
@@ -3684,11 +3757,15 @@ fn handle_brain_message(brain: &Arc<Brain>, message: Value) {
                 "receives": ["*"],
                 "sessions": "all",
                 "approves": true,
+                "asks": true,
+                "secrets": true,
             }}));
         }
         (Some("event"), None) => on_brain_event(&message["params"]),
-        (Some("approve.cancel"), None) => on_approve_cancel(&message["params"]),
+        (Some("approve.cancel" | "question.cancel" | "secret.cancel"), None) => on_approve_cancel(&message["params"]),
         (Some("approve"), Some(_)) => on_brain_approve(brain, &message),
+        (Some("question"), Some(_)) => on_brain_question(brain, message),
+        (Some("secret"), Some(_)) => on_brain_secret(brain, message),
         (Some("ping"), Some(id)) => {
             brain.write(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
         }
@@ -4878,6 +4955,9 @@ fn handle(method: &str, params: &Value) -> Reply {
             let approved = params["approved"].as_bool().unwrap_or(false);
             let pending = STATE.lock().unwrap().approvals.remove(&event_id);
             let Some(pending) = pending else {
+                if STATE.lock().unwrap().filled.remove(&event_id) {
+                    return Ok(json!({}));
+                }
                 // Claude Code 等确认的工具行（大脑那边没有待确认，它停着等下一句）：在这段对话里回一句，桥按它放行 / 拒绝；
                 // 带 answer 的是在它的提问卡片上点了选项：回答写成一句话
                 let session = EXTERNAL_WAITING.lock().unwrap().remove(&event_id).ok_or((NOT_FOUND, "会话已经不在等这个了".to_string()))?;
@@ -4890,12 +4970,16 @@ fn handle(method: &str, params: &Value) -> Reply {
                 };
                 return submit(&json!({ "conversationID": session, "text": text }));
             };
-            let decision = if approved { json!({ "decision": "allow" }) } else { json!({ "decision": "deny", "reason": "" }) };
-            pending.brain.write(&json!({ "jsonrpc": "2.0", "id": pending.request["id"], "result": decision }));
+            let reply = settle(&pending, approved, &params["answer"]);
+            pending.brain.write(&json!({ "jsonrpc": "2.0", "id": pending.request["id"], "result": reply }));
             {
                 let mut state = STATE.lock().unwrap();
                 let outcome = if approved { "approved" } else { "denied" };
-                approvals_changed(&mut state, &pending.session, vec![json!({ "eventID": event_id, "outcome": outcome })]);
+                let mut resolved = json!({ "eventID": event_id, "outcome": outcome });
+                if approved && params["answer"].is_object() {
+                    resolved["answer"] = json!(answer_reply(&params["answer"]));
+                }
+                approvals_changed(&mut state, &pending.session, vec![resolved]);
                 let status = if approved { "running" } else { "denied" };
                 match &pending.agent {
                     Some(agent) => {
@@ -24237,7 +24321,9 @@ mod caps {
         };
         match chosen {
             Some(chosen) if !is_local(&chosen) => {
-                json!({ "target": text_of(&chosen, "title"), "summary": format!("用在线服务「{}」{}（按量计费）", text_of(&chosen, "title"), kind_title(&kind)), "rule": format!("friday__{action}") })
+                json!({ "target": text_of(&chosen, "title"), "summary": format!("用在线服务「{}」{}（按量计费）", text_of(&chosen, "title"), kind_title(&kind)), "rule": format!("friday__{action}"),
+                    // 设置里要确认付费的：自动模式也停下来问
+                    "stop": crate::read_json_file(&crate::config_path())["confirmPaidCalls"] == json!(true) })
             }
             _ => json!(false),
         }
@@ -45549,13 +45635,18 @@ mod browser_tools {
         ];
         let account = ["登录", "登入", "注册", "sign in", "log in", "login", "sign up", "register", "create account"];
         let card = ["cc-", "card", "卡号", "cvv", "cvc"];
-        match action.as_str() {
-            "type" if element.kind == "password" => Some("在密码框里输入"),
-            "type" if has(&format!("{} {} {}", element.autocomplete, element.field, element.name), &card) => Some("填卡号这类付款信息"),
-            "click" | "double_click" if has(&element.name, &money) => Some("点付款、下单这类按钮"),
-            "click" | "double_click" if has(&element.name, &account) => Some("点登录、注册这类按钮"),
-            _ => None,
-        }
+        let config = crate::read_json_file(&crate::config_path());
+        let (kind, words) = match action.as_str() {
+            "type" if element.kind == "password" => ("account", "在密码框里输入"),
+            "type" if has(&format!("{} {} {}", element.autocomplete, element.field, element.name), &card) => {
+                ("money", "填卡号这类付款信息")
+            }
+            "click" | "double_click" if has(&element.name, &money) => ("money", "点付款、下单这类按钮"),
+            "click" | "double_click" if has(&element.name, &account) => ("account", "点登录、注册这类按钮"),
+            _ => return None,
+        };
+        // 设置里说了不用停的不停
+        crate::user_stops(&config, kind).then_some(words)
     }
 
     #[cfg(test)]
