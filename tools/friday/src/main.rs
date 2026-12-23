@@ -32551,8 +32551,13 @@ mod assistant {
             record(&item);
             let directory = if track.cwd.is_empty() { crate::default_directory() } else { track.cwd.clone() };
             let sent = crate::serve_brain_for(&directory).and_then(|brain| {
-                let mut request = json!({ "session": session, "text": rest.trim(), "urgency": "queue", "kind": "user" });
-                crate::with_prefs(&mut request, &session, &[]);
+                let files: Vec<&str> = attachments.iter().map(String::as_str).collect();
+                let mut text = rest.trim().to_string();
+                if !files.is_empty() {
+                    text += &format!("\n\n（附件，在这台机器上：{}）", files.join("、"));
+                }
+                let mut request = json!({ "session": session, "text": text, "urgency": "queue", "kind": "user" });
+                crate::with_prefs(&mut request, &session, &files);
                 brain.request("sense", request, Duration::from_secs(30))
             });
             mention(&session);

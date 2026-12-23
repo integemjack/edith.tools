@@ -3111,6 +3111,16 @@ fn assistant_permission_switches() {
     push(&mut resident, SESSION, "t2", "done", json!({ "answer": "清理完了", "stopped": false, "error": null }));
     let _ = take_turn(&mut resident, "a2b", "receipt");
     finish(&mut resident, "a2b");
+    // 直接发给那段会话的话：附件跟着走，不经过助手
+    let said = client.send("assistant.say", json!({ "text": "#5d0c 照这个改", "attachments": ["/tmp/a.png", "/tmp/b.md"] }));
+    let sense = resident.wait_for(10, |message| message["method"] == "sense").expect("没发给会话");
+    assert_eq!(
+        (sense["params"]["session"].as_str(), sense["params"]["text"].as_str()),
+        (Some(SESSION), Some("照这个改\n\n（附件，在这台机器上：/tmp/a.png、/tmp/b.md）"))
+    );
+    assert_eq!(sense["params"]["images"], json!(["/tmp/a.png"]));
+    reply(&mut resident, &sense, json!({ "session": SESSION, "disposition": "started", "turn": "t3" }));
+    assert!(client.reply(said).get("error").is_none());
     let asked = say(&mut client, "把 #5d0c 删了", "desktop");
     take_turn(&mut resident, "a3", "user");
     assert!(client.reply(asked).get("error").is_none());
