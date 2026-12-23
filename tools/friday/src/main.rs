@@ -6395,6 +6395,9 @@ fn serve_brain_message(brain: &Arc<Brain>, message: Value, ready: &mut Option<Se
                 }
                 TURNS.lock().unwrap().insert((brain.workspace.clone(), one["id"].as_str().unwrap_or("").to_string()));
             }
+            let working: Vec<&str> =
+                sessions.iter().filter(|one| one["working"] == json!(true)).filter_map(|one| one["id"].as_str()).collect();
+            loops::settle(&brain.workspace, Some(&working));
             sessions.extend(assistant::orphans());
             assistant::catch_up(&sessions, &brain.since);
         }
@@ -6564,6 +6567,7 @@ fn serve_attach(entry: &Value, wait: Duration) -> Result<(), String> {
                 serve_log("brain", &format!("{} 的大脑断开了", brain.workspace));
                 // 只是这条连接断了（它还在）的不算；重新起的那份地址不一样
                 if !registry().iter().any(|entry| entry["address"] == address) {
+                    loops::settle(&brain.workspace, None);
                     assistant::cut_off(&brain.workspace);
                 }
             });
@@ -11361,7 +11365,7 @@ mod loops {
     //! （网关不交给模型，转到这里，问答记进会话），主智能体用 `loop` 工具建的（这里的动作，标成智能体建的，最多 5 个、每个一天最多 24 次）。
     //! 到点把内容（提示词 loop.run*）交给那段会话的大脑（排在手上这一轮之后；上一次没做完就跳过），这一轮的回答（done）就是这次的结果；
     //! 自己定节奏的按回复里单独一行的 `/loop next 20m` 定下次，智能体建的写 `/loop done` 就结束（用户建的只有用户能停）。
-    //! 错过的 12 小时内补一次。存在 `~/.edith/friday/loops.json`；有没暂停的任务时常驻的那份不退。
+    //! 错过的 12 小时内补一次。大脑中途没了的那一次算没做成；只做一次的没做成（错过、没发出去、断了）就暂停着留在列表里，不悄悄没了。存在 `~/.edith/friday/loops.json`；有没暂停的任务时常驻的那份不退。
 
     use std::sync::{LazyLock, Mutex};
     use std::time::Duration;
@@ -11927,6 +11931,57 @@ mod loops {
         change(&mut loops)
     }
 
+    /// 常驻那份什么时候起来的：在这之前开始的那次，没有谁在这里等它发出去
+    static SINCE: LazyLock<DateTime<Utc>> = LazyLock::new(Utc::now);
+
+    /// 记着「正在做」、其实已经没在做的那几次收尾，不然要等 6 小时，中间到点的都跳过。working 是 None：这个目录的大脑刚没了，
+    /// 没做完；有：刚连上（或者起来时没有大脑），不在里面的照存档收下——没在这里的时候可能做完了
+    pub fn settle(workspace: &str, working: Option<&[&str]>) {
+        let since = *SINCE;
+        let stuck: Vec<Task> = with(|loops| {
+            // 还没拿到是哪一轮的正在发：它自己会等到回话或者断开
+            let sent = |task: &&Task| task.run_started_at.is_some_and(|started| !task.run_turn.is_empty() || started < since);
+            loops
+                .tasks
+                .iter()
+                .filter(sent)
+                .filter(|task| !working.is_some_and(|working| working.contains(&task.conversation.as_str())))
+                .cloned()
+                .collect()
+        });
+        let mut brains = None;
+        for task in stuck {
+            let Some(session) = crate::stored_session(&task.conversation) else { continue };
+            if crate::workspace_key(if session.cwd.is_empty() { continue } else { &session.cwd }) != workspace {
+                continue;
+            }
+            let brains = brains.get_or_insert_with(crate::registry);
+            // 这次开始之后存档写过、最后是它的回答，才是这次的结果
+            let written = session.updated.map(DateTime::<Utc>::from);
+            let answer = || {
+                let last = session.history.last().filter(|last| last["role"] == "assistant")?;
+                (working.is_some() && written >= task.run_started_at && !crate::assistant::was_cut(&task.conversation, brains))
+                    .then(|| last["content"].as_str().filter(|text| !text.trim().is_empty()))?
+            };
+            match answer() {
+                Some(answer) => finish(&task.id, answer, "ok"),
+                None => finish(&task.id, "EDITH 中途退出了，没做完", "failed"),
+            }
+        }
+    }
+
+    /// 只做一次的没做成：暂停着留下（列表里看得到，能「马上跑」、能删）
+    fn keep(task: &mut Task, why: &str) {
+        task.paused = true;
+        task.next_run = None;
+        task.last_result = why.to_string();
+    }
+
+    /// 没做成、会话里又看不出来的（错过了、没发出去）：助手说一声
+    fn tell(task: &Task, why: &str) {
+        crate::assistant::loop_failed(&task.conversation, &format!("定时任务 #{}（{}）", task.number, brief(&task.content, 30)), why);
+    }
+
     fn save(loops: &Loops) {
         let value = json!({ "nextNumber": loops.next_number, "tasks": loops.tasks.iter().map(Task::to_json).collect::<Vec<_>>() });
         let _ = crate::write_json_file(&path(), &value);
@@ -11935,7 +11990,21 @@ mod loops {
 
     /// 起来时：每 30 秒看一次到点的（马上看一次），80 毫秒合并一次推 loops
     pub fn start() {
+        LazyLock::force(&SINCE);
         std::thread::spawn(|| {
+            // 大脑也没了的（机器重启）：没有谁会连上来，这里看一遍
+            let mut there: Vec<String> =
+                with(|loops| loops.tasks.iter().filter(|task| task.running()).map(|t| t.conversation.clone()).collect());
+            there = there.iter().filter_map(|id| crate::stored_session(id)).map(|session| crate::workspace_key(&session.cwd)).collect();
+            there.sort();
+            there.dedup();
+            if !there.is_empty() {
+                let alive: Vec<String> =
+                    crate::registry().iter().map(|entry| entry["workspace"].as_str().unwrap_or("").to_string()).collect();
+                for workspace in there.iter().filter(|workspace| !alive.contains(workspace)) {
+                    settle(workspace, Some(&[]));
+                }
+            }
             loop {
                 check_running();
                 tick();
@@ -12082,6 +12151,7 @@ mod loops {
     /// 到点的跑起来
     fn tick() {
         let now = Utc::now();
+        let mut missed = Vec::new();
         let due: Vec<Task> = with(|loops| {
             let mut dirty = false;
             let mut due = Vec::new();
@@ -12089,9 +12159,15 @@ mod loops {
                 let Some(next) = task.next_run.filter(|next| !task.paused && *next <= now) else { continue };
                 // 错过太久（常驻的那份没开）：不补，从现在算下一次
                 if (now - next).num_hours() >= CATCH_UP_HOURS {
-                    task.record(now, "missed", &format!("错过了 {} 那次（超过 {CATCH_UP_HOURS} 小时，不补）", when(&next, now)));
+                    let why = format!("错过了 {} 那次（超过 {CATCH_UP_HOURS} 小时，不补）", when(&next, now));
+                    task.record(now, "missed", &why);
+                    if matches!(task.trigger, Trigger::Once(_)) {
+                        keep(task, &why);
+                        missed.push((task.clone(), why));
+                        dirty = true;
+                        continue;
+                    }
                     task.next_run = match task.trigger {
-                        Trigger::Once(_) => None,
                         Trigger::Itself => Some(now),
                         _ => task.trigger.next_after(now),
                     };
@@ -12129,17 +12205,18 @@ mod loops {
                 dirty = true;
                 due.push(task.clone());
             }
-            // 一次性的、错过了的删掉
-            let before = loops.tasks.len();
-            loops.tasks.retain(|task| !(matches!(task.trigger, Trigger::Once(_)) && task.next_run.is_none() && !task.running()));
-            if dirty || loops.tasks.len() != before {
+            if dirty {
                 save(loops);
             }
             due
         });
+        for (task, why) in missed {
+            tell(&task, &why);
+        }
         for task in due {
             std::thread::spawn(move || {
                 let outcome = crate::fire_loop(&task.conversation, &task.run_text());
+                let failed = outcome.as_ref().err().filter(|error| !error.is_empty()).map(|error| format!("没发出去：{error}"));
                 with(|loops| {
                     let Some(current) = loops.tasks.iter_mut().find(|item| item.id == task.id) else { return };
                     match outcome {
@@ -12151,13 +12228,18 @@ mod loops {
                         Err(error) => {
                             current.run_started_at = None;
                             current.record(Utc::now(), "failed", &error);
-                            if current.trigger == Trigger::Itself {
-                                current.next_run = Some(Utc::now() + chrono::Duration::minutes(SELF_DEFAULT_MINUTES));
+                            match current.trigger {
+                                Trigger::Itself => current.next_run = Some(Utc::now() + chrono::Duration::minutes(SELF_DEFAULT_MINUTES)),
+                                Trigger::Once(_) => keep(current, &format!("没发出去：{error}")),
+                                _ => {}
                             }
                         }
                     }
                     save(loops);
                 });
+                if let Some(why) = failed {
+                    tell(&task, &why);
+                }
             });
         }
     }
@@ -12207,6 +12289,10 @@ mod loops {
             task.record(started, status, &last);
             let directive = if status == "ok" { directive(reply) } else { None };
             let mut ended = matches!(task.trigger, Trigger::Once(_));
+            if ended && status != "ok" {
+                keep(task, &last);
+                ended = false;
+            }
             // 用户建的只有用户能停：写了 /loop done 也不算
             if matches!(directive, Some(Command::Done)) && task.agent_can_stop() {
                 ended = true;
@@ -12267,7 +12353,10 @@ mod loops {
                         // 恢复时错过的不补：从现在算下一次
                         let now = Utc::now();
                         if !paused && task.next_run.is_none_or(|next| next < now) {
-                            task.next_run = if matches!(task.trigger, Trigger::Itself | Trigger::Interval(_)) {
+                            task.next_run = if matches!(task.trigger, Trigger::Itself | Trigger::Interval(_))
+                                // 只做一次、时间过了的：要它恢复就是现在做
+                                || matches!(task.trigger, Trigger::Once(at) if at <= now)
+                            {
                                 Some(now)
                             } else {
                                 task.trigger.next_after(now)
@@ -32607,6 +32696,17 @@ mod assistant {
         }
     }
 
+    /// 定时任务到点了没做成、那段会话里什么也看不到的（错过了、没发出去）
+    pub fn loop_failed(session: &str, what: &str, why: &str) {
+        if !enabled() {
+            return;
+        }
+        with_track(session, |_| {});
+        let all: Vec<String> = rows().iter().map(|(id, _)| hex(id)).collect();
+        let words = format!("出错｜{}｜{what} {}\n{why}", crate::hostname(), short_id(session, &all));
+        receipt(session, "loop", "immediate", words, json!({ "brief": { "status": "error", "line": why } }));
+    }
+
     /// 在跑的好一阵没动静（ASSISTANT.md §4.1：300 秒；有工具在跑时 15 分钟）：报一次「卡住了」
     fn check_stalled() {
         let stalled: Vec<(String, Track)> = {
@@ -33112,7 +33212,7 @@ mod assistant {
 
     /// 上次记着在干活的，是不是半路断了。大脑（draft.rs、ledger.rs）做着时留着 .going / .ledger：没有大脑、或者现在这个是后来才起的，
     /// 就是断了；它已经接进存档、删掉了的，看最后一句之后写没写「EDITH 中途退出」。都没有的是好好做完了、或者还在做
-    fn was_cut(id: &str, brains: &[Value]) -> bool {
+    pub fn was_cut(id: &str, brains: &[Value]) -> bool {
         let Some(session) = crate::stored_session(id) else { return false };
         let millis = |at: SystemTime| at.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |at| at.as_millis() as i64);
         let left = session_file(id).and_then(|path| {

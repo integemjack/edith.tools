@@ -4099,6 +4099,111 @@ fn work_cut_off_by_a_dead_brain_is_told() {
     again(3);
 }
 
+/// 定时任务没做成的不悄悄没了（edith.build 第 123 步）：记着「正在做」、大脑其实已经做完了的照存档收下；只做一次的错过了、
+/// 大脑中途没了，就暂停着留在列表里，会话里看不出来的助手说一声；恢复就是现在做，做成了才删
+#[test]
+fn loops_that_failed_stay_listed() {
+    let home = scratch("friday-loops");
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    write_session(&home, &work);
+    let other = "9b8c7d6e-0000-4000-8000-000000000123";
+    let lines = [
+        json!({ "type": "meta", "id": other, "cwd": work.to_string_lossy(), "created": "2026-12-23T10:00:00+08:00" }),
+        json!({ "type": "message", "message": { "role": "user", "content": "看 CI" } }),
+        json!({ "type": "message", "message": { "role": "assistant", "content": "CI 都过了" } }),
+    ];
+    std::fs::write(sessions_dir(&home).join(format!("{other}.jsonl")), lines.map(|line| format!("{line}\n")).concat()).unwrap();
+    let task = |id: &str, number: u64, session: &str, trigger: Value, more: Value| {
+        let mut task = json!({ "id": id, "number": number, "trigger": trigger, "content": format!("第 {number} 件"), "conversationID": session.to_uppercase(),
+            "createdBy": "user", "createdAt": "2026-12-20T00:00:00Z", "runCount": 0, "history": [] });
+        task.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        task
+    };
+    let ago = |minutes: i64| (chrono::Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
+    let once = |at: &str| json!({ "kind": "once", "at": at });
+    let (long, soon) = (ago(60 * 48), ago(1));
+    let started = json!({ "runStartedAt": ago(30), "runTurn": "gone", "nextRun": ago(-30) });
+    let tasks = json!([
+        task("A", 1, other, json!({ "kind": "interval", "minutes": 60 }), started),
+        task("B", 2, SESSION, once(&long), json!({ "nextRun": long })),
+        task("C", 3, SESSION, once(&soon), json!({ "nextRun": soon })),
+    ]);
+    std::fs::create_dir_all(home.join("friday").join("assistant")).unwrap();
+    std::fs::write(home.join("friday").join("loops.json"), json!({ "nextNumber": 4, "tasks": tasks }).to_string()).unwrap();
+    std::fs::write(home.join("friday").join("assistant").join("settings.json"), r#"{"enabled":true}"#).unwrap();
+    let brain = FakeBrain::new();
+    register(&home, &brain, &work);
+    let mut client = Client::start_with(&home, &work, &[("EDITH_FRIDAY_HUB_IDLE", "60")]);
+    let hello = client.send("hello", json!({ "protocol": 1 }));
+    let (mut gateway, mut resident) = (None, None);
+    for _ in 0..2 {
+        let mut link = brain.accept(15).expect("少了一条连接");
+        match link.handshake(json!({ "name": "EDITH", "version": "test" }))["name"].as_str() {
+            Some("friday-client") => gateway = Some(link),
+            _ => resident = Some(link),
+        }
+    }
+    let (mut gateway, mut resident) = (gateway.unwrap(), resident.unwrap());
+    let list = gateway.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    reply(&mut gateway, &list, json!([]));
+    let agents = gateway.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    reply(&mut gateway, &agents, json!([]));
+    assert!(client.reply(hello).get("error").is_none());
+    let list = resident.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    reply(&mut resident, &list, json!([]));
+    let fired = |resident: &mut Link, turn: &str| {
+        let sense =
+            resident.wait_for(15, |message| message["method"] == "sense" && message["params"]["kind"] == "loop").expect("没到点发出去");
+        assert!(sense["params"]["text"].as_str().unwrap().contains("第 3 件"), "{sense}");
+        reply(resident, &sense, json!({ "session": SESSION, "disposition": "started", "turn": turn }));
+        push(resident, SESSION, turn, "turn.started", json!({ "text": "第 3 件", "origin": { "kind": "loop" } }));
+    };
+    fired(&mut resident, "t1");
+    let wait = |client: &mut Client, id: &str, good: &dyn Fn(&Value) -> bool| -> Value {
+        let mut last = Value::Null;
+        for _ in 0..60 {
+            let state = client.request("loops.list", json!({}));
+            last = state["tasks"].as_array().unwrap().iter().find(|task| task["id"] == id).cloned().unwrap_or_default();
+            if good(&last) {
+                return last;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        panic!("{id} 还是 {last}");
+    };
+    // 其实已经做完了的
+    let first = wait(&mut client, "A", &|task| task["runStartedAt"].is_null());
+    assert_eq!((first["lastResult"].as_str(), first["history"][0]["status"].as_str()), (Some("CI 都过了"), Some("ok")));
+    assert!(first["nextRun"].is_string() && first["paused"].is_null(), "{first}");
+    // 错过太久的
+    let second = wait(&mut client, "B", &|task| task["paused"] == true);
+    assert!(second["lastResult"].as_str().unwrap().contains("错过了"), "{second}");
+    let entries = client.request("assistant.subscribe", json!({ "count": 50 }))["entries"].clone();
+    let told: Vec<&str> =
+        entries.as_array().unwrap().iter().filter(|one| one["kind"] == "receipt").filter_map(|one| one["text"].as_str()).collect();
+    assert!(told.len() == 1 && told[0].contains("定时任务 #2（第 2 件）") && told[0].contains("错过了"), "{told:?}");
+    // 做到一半大脑没了
+    wait(&mut client, "C", &|task| task["runTurn"] == "t1");
+    let registered = home.join("instances").join("work-1.json");
+    let entry = std::fs::read(&registered).unwrap();
+    std::fs::remove_file(&registered).unwrap();
+    drop(resident);
+    let third = wait(&mut client, "C", &|task| task["paused"] == true);
+    assert!(third["runStartedAt"].is_null() && third["lastResult"].as_str().unwrap().contains("没做完"), "{third}");
+    // 恢复：现在就做；做成了才删
+    std::fs::write(&registered, entry).unwrap();
+    client.request("loops.setPaused", json!({ "id": "C", "paused": false }));
+    let mut resident = brain.accept(20).expect("没重新连上");
+    resident.handshake(json!({ "name": "EDITH", "version": "test" }));
+    let list = resident.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    reply(&mut resident, &list, json!([]));
+    fired(&mut resident, "t2");
+    wait(&mut client, "C", &|task| task["runTurn"] == "t2");
+    push(&mut resident, SESSION, "t2", "done", json!({ "answer": "做好了", "stopped": false, "error": null }));
+    wait(&mut client, "C", &|task| task.is_null());
+}
+
 /// 被用户的新话打断时没回完的（同 Friday 859287d9，Friday 仓库 qt/docs/ASSISTANT.md §16.3.4；.51 那通电话：「你做那个做那个推期我」→
 /// 「每天12点清理系统磁盘」→「说你们两个」，每句都在助手还没出字时打断前一句，大脑只回了最后一句）：助手在回时用户又说一句，EDITH 停下那一轮、
 /// 带着新话重来——那一轮要回的几句列在新话前面的「[还没回完的]」里，连着打断的累加；还排着没开始的那一轮从大脑的队列里拿掉
