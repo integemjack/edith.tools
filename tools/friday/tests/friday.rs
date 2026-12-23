@@ -4243,7 +4243,8 @@ fn starts_after_a_reboot() {
     let registry = home.join("friday").join("serve.json");
     assert!(!registry.exists());
     let mut booted = Command::new("/bin/sh");
-    booted.args(["-c", &format!("{command} &")]).env_clear().env("HOME", &home).stdout(Stdio::null()).stderr(Stdio::null());
+    // 换行再 &：crontab 那行最后是注释
+    booted.args(["-c", &format!("(\n{command}\n) &")]).env_clear().env("HOME", &home).stdout(Stdio::null()).stderr(Stdio::null());
     assert!(booted.status().unwrap().success());
     assert!(edith_tools_support::wait_until(10, || registry.exists()), "没起来：{command}");
     // 起来的就是客户端要的那份；关掉
