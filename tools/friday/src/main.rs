@@ -33919,6 +33919,7 @@ mod channels {
                             }
                             set_status(&self.id, "online", "已连上");
                             connected = true;
+                            greet(&self.id);
                             failures = 0;
                         }
                         Ok((_, reply)) => {
@@ -34213,6 +34214,7 @@ mod channels {
                             let _ = self.call("setMyCommands", &json!({ "commands": commands }), 15);
                             set_status(&self.id, "online", "已连上");
                             connected = true;
+                            greet(&self.id);
                             failures = 0;
                         }
                         Err(error) if error.contains("Unauthorized") || error.contains("401") => {
@@ -34477,6 +34479,22 @@ mod channels {
         let sent = send_split(id, chat, words, "", &Vec::new());
         if let Some(entry) = entry {
             crate::assistant::mark_delivered(&entry, id, sent.err().as_deref().unwrap_or(""));
+        }
+    }
+
+    /// 预先绑好主人的（扫码接入）：第一次连上时跟主人打个招呼
+    static GREET: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+    fn greet(id: &str) {
+        if !GREET.lock().unwrap().remove(id) {
+            return;
+        }
+        for owner in channel(id).and_then(|channel| channel["owners"].as_array().cloned()).unwrap_or_default() {
+            reply(
+                id,
+                text(&owner, "chatKey"),
+                "接好了。在这里跟我说话，就是跟助手说：派活、问各会话怎么样了都行；回复某条回执就直接发给那个会话。发 /help 看命令。",
+            );
         }
     }
 
@@ -35416,6 +35434,173 @@ mod channels {
         parts
     }
 
+    // MARK: - 扫码接入 SChat
+
+    mod scan {
+        //! 同 Friday 的 SChatSetup（docs/ASSISTANT.md §7.4「一键接入」），整个在常驻的这份里跑：扫码登录 → 建机器人 → 互为好友 → 传头像 →
+        //! 退出登录（不在用户的账号里留设备）→ 加成渠道，扫码的人就是主人。用户的 token 只在内存里，用完就扔。
+        //! 进展发 assistant.channels.scan `{stage, text, qr?}`：connecting / waiting（qr 是要画成二维码的字）/ scanned / creating / done / failed。
+
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+
+        use serde_json::{Value, json};
+
+        /// 第几次：重来、不扫了，前一次的就停
+        static TURN: AtomicU64 = AtomicU64::new(0);
+        const AVATAR: &[u8] = include_bytes!("../assets/avatar.jpg");
+
+        pub fn cancel() {
+            TURN.fetch_add(1, Ordering::Relaxed);
+        }
+
+        pub fn start(server: &str) {
+            let turn = TURN.fetch_add(1, Ordering::Relaxed) + 1;
+            let server = server.to_string();
+            std::thread::spawn(move || {
+                let tell = |stage: &str, words: &str, qr: &str| {
+                    if TURN.load(Ordering::Relaxed) == turn {
+                        crate::notify_all_clients("assistant.channels.scan", json!({ "stage": stage, "text": words, "qr": qr }));
+                    }
+                };
+                match run(&server, &|| TURN.load(Ordering::Relaxed) == turn, &tell) {
+                    Ok(Some(channel)) => match super::request("assistant.channels.add", &channel) {
+                        Ok(_) => tell("done", "接好了：它已经是你的 SChat 好友，会先跟你打个招呼", ""),
+                        Err((_, error)) => tell("failed", &error, ""),
+                    },
+                    Ok(None) => {}
+                    Err(error) => tell("failed", &error, ""),
+                }
+            });
+        }
+
+        /// 数字的、写成字的编号
+        fn id_of(value: &Value) -> String {
+            value.as_str().map(str::to_string).or_else(|| value.as_i64().map(|id| id.to_string())).unwrap_or_default()
+        }
+
+        /// 走完一遍；回 assistant.channels.add 的参数，不扫了是 None
+        pub fn run(server: &str, wanted: &dyn Fn() -> bool, tell: &dyn Fn(&str, &str, &str)) -> Result<Option<Value>, String> {
+            let mut server = server.trim().trim_end_matches('/').to_string();
+            if server.is_empty() {
+                return Err("先填 SChat 服务器的地址".into());
+            }
+            if !server.contains("://") {
+                server = format!("http://{server}");
+            }
+            let mut pin = String::new();
+            // 回 (状态码, 回的)；状态码不是 2xx 的 error 里有字
+            let mut send = |path: &str, bearer: &str, body: Option<(&str, Vec<u8>)>| -> Result<(u16, Value), String> {
+                let headers = if bearer.is_empty() { vec![] } else { vec![("Authorization", format!("Bearer {bearer}"))] };
+                let method = if body.is_some() { "POST" } else { "GET" };
+                let (response, seen) =
+                    crate::pinhttp::request(method, &format!("{server}{path}"), &headers, body, Duration::from_secs(20), &pin)?;
+                // 自签证书：信第一次看到的，后面几步、渠道都按它认
+                if pin.is_empty() {
+                    pin = seen;
+                }
+                let mut json = response.json();
+                if !(200..300).contains(&response.status) && json["error"].as_str().is_none_or(str::is_empty) {
+                    json = json!({ "error": format!("HTTP {}", response.status) });
+                }
+                Ok((response.status, json))
+            };
+            let good = |reply: Result<(u16, Value), String>| match reply? {
+                (200..300, json) => Ok(json),
+                (_, json) => Err(super::text(&json, "error").to_string()),
+            };
+            let form = |body: Value| Some(("application/json", body.to_string().into_bytes()));
+
+            tell("connecting", &format!("在连 {server}…"), "");
+            let info = good(send("/server-info", "", None)).map_err(|error| format!("连不上 SChat 服务器：{error}"))?;
+            if info["qrLogin"] != true {
+                return Err("这台 SChat 服务器不支持扫码登录：在下面填 token".into());
+            }
+            let device = format!("friday-{}", uuid::Uuid::new_v4());
+            let named =
+                json!({ "deviceId": device, "devicePlatform": "friday", "deviceName": format!("EDITH 助手（{}）", crate::hostname()) });
+            let session = good(send("/login-sessions", "", form(named))).map_err(|error| format!("没能开始扫码登录：{error}"))?;
+            let code = super::text(&session, "token").to_string();
+            if code.is_empty() {
+                return Err("没能开始扫码登录：服务器没给登录码".into());
+            }
+            let qr = format!("SCSH:1:login:{code}");
+            let pause = Duration::from_millis(session["intervalMs"].as_u64().unwrap_or(2000).clamp(500, 10000));
+            tell("waiting", "用 SChat App 扫这个码，在手机上确认登录（5 分钟内）", &qr);
+            // 过期是服务器说了算（404）；一直连不上的也不无限等
+            let (deadline, mut scanned) = (Instant::now() + Duration::from_secs(360), false);
+            let login = loop {
+                std::thread::sleep(pause);
+                if !wanted() {
+                    return Ok(None);
+                }
+                if Instant::now() > deadline {
+                    return Err("二维码过期了，再扫一次".into());
+                }
+                match send("/login-sessions/poll", "", form(json!({ "token": code, "deviceId": device }))) {
+                    Ok((404, _)) => return Err("二维码过期了，再扫一次".into()),
+                    Ok((200..300, json)) => match super::text(&json, "status") {
+                        "denied" => return Err("手机上没同意登录".into()),
+                        "approved" => break json,
+                        "scanned" if !scanned => {
+                            scanned = true;
+                            tell("scanned", "扫到了：在手机上点「确认登录」", &qr);
+                        }
+                        _ => {}
+                    },
+                    // 网络抖一下：接着等
+                    _ => {}
+                }
+            };
+            // 到这儿就做完：半路停下会留一个没人用的机器人
+            tell("creating", "登录好了，在建机器人…", "");
+            let user = Some(super::text(&login, "token")).filter(|token| !token.is_empty()).unwrap_or(super::text(&login, "accessToken"));
+            let made = (|| -> Result<Value, String> {
+                let me = send("/me", user, None).map(|(_, json)| json).unwrap_or_default();
+                let me = if me["user"].is_object() { &me["user"] } else { &me };
+                let name = Some(super::text(me, "nickname")).filter(|name| !name.is_empty()).unwrap_or(super::text(me, "name")).to_string();
+                let nick = Some(super::text(&crate::assistant::config(), "name").to_string()).filter(|name| !name.is_empty());
+                let nick = nick.unwrap_or_else(|| "EDITH".into());
+                // 名字和用户名在一起排重：带随机的尾巴，撞了换一个
+                let mut tries = 0;
+                let bot = loop {
+                    let name = format!("edith_{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
+                    match send("/me/bots", user, form(json!({ "name": name, "nickname": nick })))? {
+                        (200..300, json) if !super::text(&json, "token").is_empty() => break json,
+                        (409, _) if tries < 3 => tries += 1,
+                        (_, json) if json["error"] == "too_many_bots" => {
+                            return Err("你的 SChat 账号已经有 10 个机器人了：先在 SChat「我的机器人」里停用一个".into());
+                        }
+                        (_, json) => {
+                            let why = Some(super::text(&json, "error")).filter(|why| !why.is_empty()).unwrap_or("服务器没给 token");
+                            return Err(format!("没建成机器人：{why}"));
+                        }
+                    }
+                };
+                let bot_id = id_of(&bot["botId"]);
+                good(send("/bots/rejoin", user, form(json!({ "botId": bot_id.parse::<i64>().unwrap_or(0) }))))
+                    .map_err(|error| format!("机器人建好了，但没能加成好友：{error}（可以在 SChat「我的机器人」里生成添加码自己扫）"))?;
+                // 头像传不上（旧的服务端）不挡接入
+                let (kind, body) = crate::capnet::multipart(&[], &[("file", "avatar.jpg", "image/jpeg", AVATAR)]);
+                if let Err(error) = good(send(&format!("/upload/avatar?userId={bot_id}"), user, Some((&kind, body)))) {
+                    crate::serve_log("channels", &format!("SChat 机器人的头像没传上：{error}"));
+                }
+                let who = id_of(&login["userId"]);
+                Ok(json!({
+                    "kind": "schat", "token": bot["token"], "options": { "server": "", "pin": "" },
+                    "owners": [{ "senderID": who, "chatKey": format!("user:{who}"), "name": name }],
+                }))
+            })();
+            // 这次登录只为建机器人：成没成都退出
+            if !super::text(&login, "refreshToken").is_empty() {
+                let _ = send("/auth/logout", user, form(json!({ "refreshToken": login["refreshToken"] })));
+            }
+            let mut made = made?;
+            made["options"] = if pin.is_empty() { json!({ "server": server }) } else { json!({ "server": server, "pin": pin }) };
+            Ok(Some(made))
+        }
+    }
+
     // MARK: - assistant.channels.*
 
     pub fn request(method: &str, params: &Value) -> crate::Reply {
@@ -35455,9 +35640,21 @@ mod channels {
                 let stamp = crate::iso(std::time::SystemTime::now());
                 let owners: Vec<Value> = params["owners"].as_array().into_iter().flatten().map(|owner| json!({ "senderID": owner["senderID"].as_str().map(str::to_string).unwrap_or_else(|| owner["senderID"].to_string()), "chatKey": owner["chatKey"], "name": owner["name"], "boundAt": stamp })).collect();
                 let channel = json!({ "id": new_id, "kind": kind, "name": params["name"].as_str().unwrap_or(""), "enabled": true, "notify": true, "groupCommands": false, "options": options, "owners": owners, "groups": [], "cursor": {} });
+                if channel["owners"].as_array().is_some_and(|owners| !owners.is_empty()) {
+                    GREET.lock().unwrap().insert(new_id.clone());
+                }
                 update(|channels| channels.push(channel));
                 apply();
                 return Ok(json!({ "id": new_id }));
+            }
+            // 扫码接入：开始 / 不扫了；进展是 assistant.channels.scan 通知
+            "assistant.channels.scan" => {
+                scan::start(params["server"].as_str().unwrap_or(""));
+                return Ok(json!({}));
+            }
+            "assistant.channels.scan.cancel" => {
+                scan::cancel();
+                return Ok(json!({}));
             }
             "assistant.channels.update" => {
                 let id = id()?;
@@ -35565,6 +35762,91 @@ mod channels {
             let parts = read_parts(&long);
             assert!(parts.len() > 2 && parts[0].chars().count() <= 60 && parts.iter().all(|part| part.chars().count() <= 300), "{parts:?}");
             assert_eq!(parts.concat(), long);
+        }
+
+        /// 扫码接入：出码 → 扫到 → 同意 → 建机器人（撞名换一个）→ 加好友 → 传头像 → 退出登录；没同意、不扫了、服务器不会的停在那
+        #[test]
+        fn scans_to_connect() {
+            let serve = |replies: Vec<(u16, Value)>| {
+                use std::io::Read;
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+                let log = seen.clone();
+                std::thread::spawn(move || {
+                    for (status, reply) in replies {
+                        let mut stream = BufReader::new(listener.accept().unwrap().0);
+                        let (mut first, mut length, mut auth) = (String::new(), 0, String::new());
+                        stream.read_line(&mut first).unwrap();
+                        loop {
+                            let mut line = String::new();
+                            stream.read_line(&mut line).unwrap();
+                            let low = line.trim().to_lowercase();
+                            if low.is_empty() {
+                                break;
+                            }
+                            if let Some(n) = low.strip_prefix("content-length:") {
+                                length = n.trim().parse().unwrap();
+                            } else if low.starts_with("authorization:") {
+                                auth = low;
+                            }
+                        }
+                        let mut body = vec![0; length];
+                        stream.read_exact(&mut body).unwrap();
+                        let path = first.split(' ').nth(1).unwrap().to_string();
+                        log.lock().unwrap().push((path, format!("{auth} {}", String::from_utf8_lossy(&body))));
+                        let text = reply.to_string();
+                        let _ = write!(stream.get_mut(), "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{text}", text.len());
+                    }
+                });
+                (format!("127.0.0.1:{port}/"), seen)
+            };
+            let told = Mutex::new(Vec::new());
+            let tell = |stage: &str, _: &str, qr: &str| told.lock().unwrap().push((stage.to_string(), qr.to_string()));
+            let open = || vec![(200, json!({ "qrLogin": true })), (200, json!({ "token": "L1", "intervalMs": 1 }))];
+            let rest = vec![
+                (200, json!({ "status": "pending" })),
+                (200, json!({ "status": "scanned" })),
+                (200, json!({ "status": "approved", "userId": 7, "token": "ut", "refreshToken": "rt" })),
+                (200, json!({ "user": { "id": 7, "nickname": "小王" } })),
+                (409, json!({ "error": "name_taken" })),
+                (200, json!({ "botId": 99, "token": "scbt_1" })),
+                (200, json!({})),
+                (404, json!({})),
+                (200, json!({})),
+            ];
+            let (server, seen) = serve([open(), rest].concat());
+            let made = scan::run(&server, &|| true, &tell).unwrap().unwrap();
+            assert_eq!((text(&made, "kind"), text(&made, "token")), ("schat", "scbt_1"));
+            assert_eq!(made["options"], json!({ "server": format!("http://{}", server.trim_end_matches('/')) }));
+            assert_eq!(made["owners"], json!([{ "senderID": "7", "chatKey": "user:7", "name": "小王" }]));
+            let qr = "SCSH:1:login:L1".to_string();
+            assert_eq!(
+                *told.lock().unwrap(),
+                [("connecting", ""), ("waiting", &qr), ("scanned", &qr), ("creating", "")].map(|(a, b)| (a.to_string(), b.to_string()))
+            );
+            let seen = seen.lock().unwrap();
+            let paths: Vec<&str> = seen.iter().map(|one| one.0.as_str()).collect();
+            assert_eq!(paths[5..], ["/me", "/me/bots", "/me/bots", "/bots/rejoin", "/upload/avatar?userId=99", "/auth/logout"]);
+            assert!(seen[5..].iter().all(|one| one.1.starts_with("authorization: bearer ut")) && seen[8].1.contains("\"botId\":99"));
+            assert!(seen[10].1.contains("rt"));
+
+            let denied = [open(), vec![(200, json!({ "status": "denied" }))]].concat();
+            assert!(scan::run(&serve(denied).0, &|| true, &tell).unwrap_err().contains("没同意"));
+            let late = [open(), vec![(404, json!({ "error": "invalid_or_expired" }))]].concat();
+            assert!(scan::run(&serve(late).0, &|| true, &tell).unwrap_err().contains("过期"));
+            assert_eq!(scan::run(&serve(open()).0, &|| false, &tell), Ok(None));
+            assert!(scan::run(&serve(vec![(200, json!({}))]).0, &|| true, &tell).unwrap_err().contains("不支持扫码"));
+            // 建到一半不成也退出登录
+            let half = vec![
+                (200, json!({ "status": "approved", "userId": 7, "token": "ut", "refreshToken": "rt" })),
+                (200, json!({})),
+                (400, json!({ "error": "too_many_bots" })),
+                (200, json!({})),
+            ];
+            let (server, seen) = serve([open(), half].concat());
+            assert!(scan::run(&server, &|| true, &tell).unwrap_err().contains("10 个机器人"));
+            assert_eq!(seen.lock().unwrap().last().unwrap().0, "/auth/logout");
         }
 
         /// 本地的假 SChat：收 n 个请求，/upload/* 回 {url}、别的回 {messageId: 42}；回 (端口, 收到的 (请求行和头, 请求体))
