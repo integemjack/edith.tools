@@ -5625,7 +5625,7 @@ fn serve_initialize() -> Value {
         "actions": actions,
         // text、stats：语音会话的回复边写边念、插话时哪段不念了（voice）；input、tool、result：复盘记这一轮做了什么（learn）；
         // notice：等额度（带 quota）时助手的状态板标「等额度」（2026-11-26；没订的话大脑不推，239 实测时状态板一直是在跑）
-        "receives": ["turn.started", "input", "text", "tool", "result", "stats", "approval", "notice", "done"],
+        "receives": ["turn.started", "input", "text", "tool", "result", "stats", "approval", "question", "notice", "done"],
         "sessions": "all",
         "hooks": hooks::EVENTS,
         // 本地模型（power://llm）的真地址由这里给（能力协议 §6.6）
@@ -29449,6 +29449,7 @@ mod assistant {
     //!   不是这次回执里的也不是用户让盯着的）。设置 autoContinue 关着时那句不发，成一张「是否按下面的继续做」的卡片（是 / 否）；
     //!   send_to_session 带 extra 的（用户要的范围之外）成「还可以做的」卡片（开始）。卡片是日志里一条说明的 data.question，
     //!   助手页（assistant.answerQuestion）和聊天工具的按钮都能点；点了头才发的那句落款带「· 用户已确认」。
+    //! - 会话做到一半停下来问用户（大脑的 question 事件）：同样一张卡片（data.question 带 call），在哪答都行，经 questions.answer 交回去。
 
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::path::{Path, PathBuf};
@@ -30889,6 +30890,80 @@ mod assistant {
             .collect()
     }
 
+    /// 会话做到一半停下来问用户的那几张还挂着的（call 空 = 这段会话全部）：不在等了，写上在那边怎么答的
+    fn close_asked(session: &str, call: &str, why: &str) {
+        let wanted = json!(crate::upper(session));
+        for mut item in recent(300) {
+            let question = &item["data"]["question"];
+            let asked = question["conversationID"] == wanted && question["state"] == json!("pending") && !text(question, "call").is_empty();
+            if asked && (call.is_empty() || text(question, "call") == call) {
+                settle_question(&mut item, "closed", why);
+            }
+        }
+    }
+
+    /// 会话做到一半停下来问用户（大脑的 question 事件）：助手页上一张卡片，推到聊天工具，在哪答都行（answer_question）。
+    /// 同 Friday：不叫醒大脑，问题本身就是要说的话。要密钥的只说一声，值只能在那段会话里填
+    fn session_asks(session: &str, data: &Value) {
+        let all: Vec<String> = rows().iter().map(|(id, _)| hex(id)).collect();
+        let track = BOARD.lock().unwrap().tracks.get(session).cloned().unwrap_or_default();
+        let (tag, call) = (short_id(session, &all), text(data, "call"));
+        let conversation = crate::upper(session);
+        let mut payload = json!({ "machineID": "local", "conversationID": conversation, "level": "immediate", "status": "question", "event": "question" });
+        let secret = text(data, "secret");
+        let asked = if secret.is_empty() {
+            payload["question"] = json!({
+                "id": uuid::Uuid::new_v4().simple().to_string()[..8].to_string(), "state": "pending",
+                "session": format!("{tag} {}", truncate(&track.title, 30)), "machineID": "local", "conversationID": conversation,
+                "eventID": crate::stable_uuid(&[session, "question", call]), "call": call, "questions": data["questions"],
+            });
+            asked_lines(&data["questions"])
+        } else {
+            format!("要密钥 {secret}：{}\n在那段会话里填，别发在聊天里", text(data, "reason"))
+        };
+        let words = format!("在问你｜{}｜{} {tag}\n{asked}", crate::hostname(), truncate(&track.title, 30));
+        let mut item = entry("receipt", "", &words, payload);
+        item["refs"] = json!([conversation]);
+        if !track.cwd.is_empty() {
+            item["projects"] = json!([format!("local:{}", track.cwd)]);
+        }
+        record(&item);
+        if !should_push("immediate", &track) || BOARD.lock().unwrap().presence.values().any(|viewed| viewed == session) {
+            return;
+        }
+        if secret.is_empty() {
+            crate::notify_all_clients("assistant.push", json!({ "text": words, "kind": "receipt", "targets": [] }));
+            crate::channels::offer(&item["data"]["question"], "");
+        } else {
+            push_receipt(&words, Some(&tag));
+        }
+    }
+
+    /// 几个题和选项写成几行
+    fn asked_lines(questions: &Value) -> String {
+        let mut lines = Vec::new();
+        for question in questions.as_array().into_iter().flatten() {
+            let many = if question["multiple"] == json!(true) { "（可以多选）" } else { "" };
+            lines.push(format!("{}{many}", text(question, "question")));
+            for (index, option) in question["options"].as_array().into_iter().flatten().enumerate() {
+                let best = if question["recommended"].as_u64() == Some(index as u64) { "（推荐）" } else { "" };
+                let detail = Some(text(option, "detail")).filter(|detail| !detail.is_empty()).map(|detail| format!("：{detail}"));
+                lines.push(format!("{}. {}{best}{}", index + 1, text(option, "label"), detail.unwrap_or_default()));
+            }
+        }
+        lines.join("\n")
+    }
+
+    /// 点一下就能答的选项：只有一题、单选。几题、多选的在聊天工具里回一句话（交给模型照着理解），或者去那段会话里答
+    pub fn pickable(question: &Value) -> Vec<String> {
+        match question["questions"].as_array().map(Vec::as_slice) {
+            Some([only]) if only["multiple"] != json!(true) => {
+                only["options"].as_array().into_iter().flatten().map(|option| text(option, "label").to_string()).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// 改卡片的状态，带着它的日志条目跟着改、推给看着的客户端
     fn settle_question(item: &mut Value, state: &str, answer: &str) {
         let question = &mut item["data"]["question"];
@@ -30906,6 +30981,14 @@ mod assistant {
     /// 聊天工具里那条卡片的字（同 Friday 的 ChannelHub::questionText）：
     /// 「#3f2a 登录页 做完了一轮：\n是否按下面的继续做？\n…\n1. 是\n2. 否\n点一下，或者回复这条写你的想法」
     pub fn question_card(question: &Value, buttons: bool) -> String {
+        if !text(question, "call").is_empty() {
+            let hint = match (pickable(question).is_empty(), buttons) {
+                (true, _) => "回复这条写你的回答",
+                (_, true) => "点一下，或者回复这条写你的回答",
+                _ => "回复这条：编号，或者直接写你的回答",
+            };
+            return format!("{} 在问你：\n{}\n{hint}", text(question, "session"), asked_lines(&question["questions"]));
+        }
         let extra = question["proposalExtra"] == json!(true);
         let mut lines = vec![
             format!("{} {}：", text(question, "session"), if extra { "做完了" } else { "做完了一轮" }),
@@ -31026,6 +31109,9 @@ mod assistant {
         let by = if who.is_empty() { String::new() } else { format!("（{who}）") };
         let label = text(&question, "session").to_string();
         let reply = reply.trim();
+        if !text(&question, "call").is_empty() {
+            return answer_session(item, answers, reply, &by);
+        }
         if !reply.is_empty() {
             settle_question(&mut item, "answered", &format!("回答：{reply}{by}"));
             let asked = one_line(text(&question["questions"][0], "question"));
@@ -31041,6 +31127,40 @@ mod assistant {
             return Ok(format!("好，先不让 {label} 接着做"));
         }
         accept_continue(item, &format!("已选：{choice}{by}"), source)
+    }
+
+    /// 会话正停着问的那题：交给它的大脑，它接着做。那边已经不等了就关掉卡片，没交到放回去
+    fn answer_session(mut item: Value, answers: &[String], reply: &str, by: &str) -> Result<String, String> {
+        let question = item["data"]["question"].clone();
+        let label = text(&question, "session").to_string();
+        let chosen: Vec<&str> = answers.iter().map(|answer| answer.trim()).filter(|answer| !answer.is_empty()).collect();
+        let said = match (reply.is_empty(), chosen.is_empty()) {
+            (false, _) => format!("回答：{reply}"),
+            (_, true) => "跳过了".to_string(),
+            _ => format!("已选：{}", chosen.join("；")),
+        };
+        // 先记上：大脑接着报的「问完了」到时卡片已经是答过的
+        settle_question(&mut item, "answered", &format!("{said}{by}"));
+        let session = text(&question, "conversationID").to_lowercase();
+        let sent = match resolve(&session) {
+            None => Ok(json!({ "resolved": false })),
+            Some((session, track)) => {
+                let directory = if track.cwd.is_empty() { crate::default_directory() } else { track.cwd.clone() };
+                let request = json!({ "session": session, "call": question["call"], "answers": answers, "reply": reply });
+                crate::serve_brain_for(&directory).and_then(|brain| brain.request("questions.answer", request, Duration::from_secs(10)))
+            }
+        };
+        match sent {
+            Ok(sent) if sent["resolved"] == json!(true) => Ok(format!("告诉 {label} 了：{said}")),
+            Ok(_) => {
+                settle_question(&mut item, "closed", "它已经不等这个回答了");
+                Err("它已经不等这个回答了".into())
+            }
+            Err(error) => {
+                settle_question(&mut item, "pending", "");
+                Err(format!("没发过去：{error}"))
+            }
+        }
     }
 
     /// 用户点了「是」/「开始」：把那句发给会话（它已经又开了一轮就不发，卡片关掉写清原因）。落款带「· 用户已确认」：
@@ -31218,6 +31338,11 @@ mod assistant {
         if kind == "approval" && data["waiting"] != json!(true) {
             approval_ended(&crate::stable_uuid(&[session, "approval", text(data, "call")]), data["approved"].as_bool());
         }
+        // 停下来问用户的问完了：在会话里答的、停了的，卡片关掉（在卡片上答的那时已经不挂着了）
+        if kind == "question" && data["waiting"] != json!(true) {
+            let answer = text(data, "answer");
+            close_asked(session, text(data, "call"), &if answer.is_empty() { "会话停了".into() } else { format!("已在会话里：{answer}") });
+        }
         // 这一轮开始时才认（客人的、分出去的另一支不上状态板）；没在跟的会话的别的事件不看（流式的字很多）
         if kind != "turn.started" && !BOARD.lock().unwrap().tracks.contains_key(session) {
             return;
@@ -31285,6 +31410,7 @@ mod assistant {
                 });
                 // 它又开了一轮（用户自己接着说了、别处让它做了）：还挂着的「要不要接着做」不用答了
                 close_offers(session, "它已经接着做别的了");
+                close_asked(session, "", "它已经接着做别的了");
                 // 上一轮的确认都不等了：助手页上那几条回执写上结局
                 reconcile_receipts(session);
             }
@@ -31360,6 +31486,7 @@ mod assistant {
                     with_track(session, resume_from_quota);
                 }
             }
+            "question" if data["waiting"] == json!(true) => session_asks(session, data),
             "approval" => {
                 let waiting = data["waiting"] == json!(true);
                 let call = text(data, "call").to_string();
@@ -35158,13 +35285,7 @@ mod channels {
             }
         };
         let Some(question) = open(&card) else { return false };
-        let options: Vec<String> = question["questions"][0]["options"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|option| option["label"].as_str())
-            .map(str::to_string)
-            .collect();
+        let options = crate::assistant::pickable(&question);
         let picked = match_option(&options, words);
         // 没引用那条：回的是编号 / 选项名才算（别的话照常交给助手，它看得到在等的卡片）
         if picked.is_none() && quoted.is_none() {
@@ -35644,16 +35765,12 @@ mod channels {
             let card = text(&question, "id").to_string();
             for (id, chat) in targets {
                 let Some(platform) = platform(&id) else { continue };
-                let row: Vec<(String, String)> = question["questions"][0]["options"]
-                    .as_array()
+                let row: Vec<(String, String)> = crate::assistant::pickable(&question)
                     .into_iter()
-                    .flatten()
                     .enumerate()
-                    .map(|(index, option)| {
+                    .map(|(index, label)| {
                         // 按钮上的字最多这么长（再长的平台会截）
-                        let label = text(option, "label");
-                        let label =
-                            if label.chars().count() > 24 { label.chars().take(23).collect::<String>() + "…" } else { label.to_string() };
+                        let label = if label.chars().count() > 24 { label.chars().take(23).collect::<String>() + "…" } else { label };
                         (label, format!("qa:{card}:0:{index}"))
                     })
                     .collect();

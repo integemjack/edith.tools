@@ -3674,6 +3674,62 @@ fn channel_replies_show_on_the_assistant_page() {
     assert_eq!(replied["interrupted"], true);
     assert_eq!(wait_sent(4)[3], "前半句\n\n（被打断）");
 
+    // 会话做到一半停下来问用户：助手页一张卡片、聊天里推一条，不叫醒大脑
+    let ask = |resident: &mut Link, client: &mut Client, call: &str, questions: Value| -> Value {
+        push(resident, SESSION, "t1", "question", json!({ "call": call, "waiting": true, "questions": questions }));
+        entry(client, "问题卡片", &|entry| entry["data"]["question"]["call"] == call)
+    };
+    let settled = |client: &mut Client, card: &Value, state: &str| -> Value {
+        entry(client, "卡片的结局", &|entry| entry["id"] == card["id"] && entry["data"]["question"]["state"] == state)["data"]["question"]["answer"].clone()
+    };
+    let handed = |resident: &mut Link, resolved: bool| -> Value {
+        let message = resident.wait_for(10, |message| message["method"] == "questions.answer").expect("没交给大脑");
+        reply(resident, &message, json!({ "resolved": resolved }));
+        message["params"].clone()
+    };
+    let styles = json!([{ "question": "哪种样式", "multiple": false, "recommended": 1,
+        "options": [{ "label": "卡片", "detail": "占地方" }, { "label": "列表", "detail": "" }] }]);
+    push(&mut resident, SESSION, "t1", "turn.started", json!({ "text": "改首页", "origin": { "kind": "user" } }));
+    let card = ask(&mut resident, &mut client, "q1", styles.clone());
+    assert!(card["text"].as_str().unwrap().starts_with("在问你｜") && card["data"]["question"]["state"] == "pending", "{card}");
+    let pushed = wait_sent(5)[4].clone();
+    assert!(pushed.ends_with(" 在问你：\n哪种样式\n1. 卡片：占地方\n2. 列表（推荐）\n回复这条：编号，或者直接写你的回答"), "{pushed}");
+    // 聊天里回编号：交给那段会话的大脑，卡片写上谁答的
+    inbound("2");
+    let params = handed(&mut resident, true);
+    assert_eq!((&params["session"], &params["call"], &params["answers"]), (&json!(SESSION), &json!("q1"), &json!(["列表"])));
+    assert_eq!(settled(&mut client, &card, "answered"), "已选：列表（我）");
+    assert!(wait_sent(6)[5].ends_with("了：已选：列表"), "{:?}", sent());
+    push(&mut resident, SESSION, "t1", "question", json!({ "call": "q1", "waiting": false, "answer": "已选：列表" }));
+    // 助手页上写了一句
+    let card = ask(&mut resident, &mut client, "q2", styles.clone());
+    wait_sent(7);
+    let answering = client
+        .send("assistant.answerQuestion", json!({ "id": card["data"]["question"]["id"], "answer": { "answers": [], "reply": "瀑布流" } }));
+    assert_eq!(handed(&mut resident, true)["reply"], "瀑布流");
+    assert_eq!(client.reply(answering)["result"], json!({}));
+    assert_eq!(settled(&mut client, &card, "answered"), "回答：瀑布流");
+    // 那边已经不等了；在会话里先答了；几题的没有编号可回
+    let card = ask(&mut resident, &mut client, "q3", styles.clone());
+    let answering =
+        client.send("assistant.answerQuestion", json!({ "id": card["data"]["question"]["id"], "answer": { "answers": ["卡片"] } }));
+    handed(&mut resident, false);
+    assert_eq!(client.reply(answering)["error"]["message"], "它已经不等这个回答了");
+    let two = json!([styles[0], { "question": "平台", "multiple": true, "recommended": null, "options": [{ "label": "Mac", "detail": "" }, { "label": "Win", "detail": "" }] }]);
+    let card = ask(&mut resident, &mut client, "q4", two);
+    assert!(wait_sent(9)[8].ends_with("平台（可以多选）\n1. Mac\n2. Win\n回复这条写你的回答"), "{:?}", sent());
+    push(&mut resident, SESSION, "t1", "question", json!({ "call": "q4", "waiting": false, "answer": "已选：卡片；Mac" }));
+    assert_eq!(settled(&mut client, &card, "closed"), "已在会话里：已选：卡片；Mac");
+    // 要密钥的只说一声
+    push(
+        &mut resident,
+        SESSION,
+        "t1",
+        "question",
+        json!({ "call": "q5", "waiting": true, "secret": "GITHUB_TOKEN", "reason": "查私有仓库" }),
+    );
+    assert!(wait_sent(10)[9].ends_with("要密钥 GITHUB_TOKEN：查私有仓库\n在那段会话里填，别发在聊天里"), "{:?}", sent());
+
     // 5. 发不出去（渠道停了）：记成没发到、带原因；后来发成的不盖掉（同一条只发一次，这里看记下的）
     client.request("assistant.channels.update", json!({ "id": id, "enabled": false }));
     let said = client.send("assistant.say", json!({ "text": "还在吗", "source": id }));
@@ -3684,7 +3740,7 @@ fn channel_replies_show_on_the_assistant_page() {
     let reply_id = replied["id"].as_str().unwrap().to_string();
     let marked = entry(&mut client, "没发到", &|entry| delivered(entry, &reply_id));
     assert_eq!(marked["data"]["delivery"][&id], json!({ "ok": false, "error": "渠道没连上" }), "{marked}");
-    assert_eq!(sent().len(), 4);
+    assert_eq!(sent().len(), 10);
     // 重新订阅拿到的（内存里那份）也带着
     let entries = client.request("assistant.subscribe", json!({ "count": 20 }))["entries"].as_array().unwrap().clone();
     let kept = entries.iter().find(|entry| entry["id"] == reply_id.as_str()).expect("日志里没有这条");
