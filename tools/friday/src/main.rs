@@ -45582,7 +45582,7 @@ mod browser_tools {
                 }
                 let what =
                     [text("ref"), text("text"), text("key")].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
-                let mut need = json!({ "target": what, "summary": format!("在网页里 {kind}：{}", clip_line(&what, 200)), "rule": tool });
+                let mut need = json!({ "target": what, "summary": clip_line(&act_words(&kind, arguments, session), 200), "rule": tool });
                 if let Some(stop) = needs_stop(arguments, session) {
                     need["stop"] = json!(true);
                     need["summary"] = json!(format!("{}（{stop}）", need["summary"].as_str().unwrap_or("")));
@@ -45597,9 +45597,32 @@ mod browser_tools {
         }
     }
 
-    /// 审批：这一下点 / 输入的是付款、登录、密码、卡号这类（同 Friday 的 stopFor）——什么模式下都要用户确认
-    pub fn needs_stop(arguments: &Map<String, Value>, session: &str) -> Option<&'static str> {
-        let action = text_arg(arguments, "action").unwrap_or_default().to_lowercase();
+    /// 批准框里那句：在网页里点「登录」。没读过元素的只能写编号、坐标
+    fn act_words(kind: &str, arguments: &Map<String, Value>, session: &str) -> String {
+        let text = |key: &str| text_arg(arguments, key).unwrap_or_default();
+        let spot = match element_of(arguments, session).filter(|element| !element.name.is_empty()) {
+            Some(element) => format!("「{}」", element.name),
+            None if !text("ref").is_empty() => format!(" {} ", text("ref")),
+            None => match (arguments.get("x").and_then(Value::as_f64), arguments.get("y").and_then(Value::as_f64)) {
+                (Some(x), Some(y)) => format!(" ({x:.0}, {y:.0}) "),
+                _ => String::new(),
+            },
+        };
+        let words = match kind {
+            "click" => format!("点{spot}"),
+            "double_click" => format!("双击{spot}"),
+            "right_click" => format!("右键点{spot}"),
+            "type" if spot.is_empty() => format!("输入：{}", text("text")),
+            "type" => format!("往{spot}里输入：{}", text("text")),
+            "select" => format!("把{spot}选成：{}", text("text")),
+            "key" => format!("按 {}", text("key")),
+            _ => format!("{kind}{spot}{}", text("text")),
+        };
+        format!("在网页里{}", words.trim_end())
+    }
+
+    /// ref 指的元素（最近一次 browser_read elements 列出来的）
+    fn element_of(arguments: &Map<String, Value>, session: &str) -> Option<Element> {
         let reference = text_arg(arguments, "ref")?;
         let tab = match text_arg(arguments, "tab") {
             Some(wanted) => {
@@ -45611,7 +45634,13 @@ mod browser_tools {
             }
             None => browser::current_tab(session)?,
         };
-        let element = ELEMENTS.lock().unwrap().get(&tab)?.get(&reference)?.clone();
+        ELEMENTS.lock().unwrap().get(&tab)?.get(&reference).cloned()
+    }
+
+    /// 审批：这一下点 / 输入的是付款、登录、密码、卡号这类（同 Friday 的 stopFor）——什么模式下都要用户确认
+    pub fn needs_stop(arguments: &Map<String, Value>, session: &str) -> Option<&'static str> {
+        let action = text_arg(arguments, "action").unwrap_or_default().to_lowercase();
+        let element = element_of(arguments, session)?;
         let has = |text: &str, words: &[&str]| {
             let lower = text.to_lowercase();
             words.iter().any(|word| lower.contains(word))

@@ -1403,7 +1403,8 @@ fn storage_moves_there_and_back() {
     });
     restart(&mut client);
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(read(log.clone()).lines().count(), writer.join().unwrap());
+    let lines = writer.join().unwrap();
+    assert_eq!(read(log.clone()).lines().count(), lines);
     let mut client = start(&old);
     let state = client.request("storage.get", json!({}));
     assert!(state["error"].as_str().is_some_and(|error| error.contains("还有程序在往里写")), "{state}");
@@ -1771,6 +1772,44 @@ fn resident_part_joins_the_brain() {
     resident.send(json!({ "jsonrpc": "2.0", "id": 5, "method": "act", "params": act }));
     let done = resident.wait_for(30, |message| message["id"] == 5).expect("动作没回");
     assert!(done["result"]["text"].as_str().is_some_and(|text| !text.is_empty()), "{done}");
+    if !actions.contains(&"browser_act") {
+        return;
+    }
+    // 网页里点登录、付款：停下来问；设置里说了登录不用停的只停付款
+    let shop = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", shop.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in shop.incoming().flatten() {
+            let _ = std::io::Read::read(&mut stream, &mut [0; 4096]);
+            let page = "<meta charset=utf-8><title>店</title><button>登录</button><button>立即付款</button><button>看看别的</button>";
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                page.len()
+            );
+        }
+    });
+    let act = |link: &mut Link, id: i64, action: &str, arguments: Value| {
+        let params = json!({ "call": format!("c{id}"), "action": action, "arguments": arguments, "session": SESSION, "turn": "t1" });
+        link.send(json!({ "jsonrpc": "2.0", "id": id, "method": "act", "params": params }));
+        link.wait_for(70, |message| message["id"] == id).expect("动作没回")["result"]["text"].as_str().unwrap_or("").to_string()
+    };
+    act(&mut resident, 11, "browser_navigate", json!({ "url": url }));
+    let listed = act(&mut resident, 12, "browser_read", json!({ "mode": "elements" }));
+    let reference = |name: &str| {
+        let line = listed.lines().find(|line| line.contains(name)).unwrap_or_else(|| panic!("没列出「{name}」：{listed}"));
+        let word = line.split(|c: char| !c.is_ascii_alphanumeric()).find(|word| !word.is_empty());
+        word.unwrap().to_string()
+    };
+    let mut stops = |id: i64, name: &str| {
+        let click = json!({ "action": "click", "ref": reference(name) });
+        let need = hook(&mut resident, id, "friday__browser_act", click)["need"].clone();
+        assert!(need["summary"].as_str().unwrap().starts_with(&format!("在网页里点「{name}」")), "{need}");
+        need["stop"] == true
+    };
+    assert_eq!((stops(13, "登录"), stops(14, "立即付款"), stops(15, "看看别的")), (true, true, false), "{listed}");
+    client.request("settings.update", json!({ "userStops": { "account": false } }));
+    assert_eq!((stops(16, "登录"), stops(17, "立即付款")), (false, true));
 }
 
 /// 浏览器在常驻的那份里（这台装着 Chrome 时真开一个标签）：标签按会话开、推 browser；没有的标签不理
@@ -2042,6 +2081,15 @@ fn tool_models_pick_from_services() {
         link.send(json!({ "jsonrpc": "2.0", "id": id, "method": "act", "params": params }));
         link.wait_for(60, |message| message["id"] == id).expect("动作没回")["result"].clone()
     };
+    // 用按量计费的：平时自动模式不停下来问，设置里打开「付费前先问」的停
+    let paid = |link: &mut Link, id: i64| {
+        let params = json!({ "hook_event_name": "PreToolUse", "session_id": SESSION, "tool_name": "friday__generate_image", "tool_input": { "prompt": "猫" } });
+        link.send(json!({ "jsonrpc": "2.0", "id": id, "method": "hook", "params": params }));
+        link.wait_for(10, |message| message["id"] == id).expect("钩子没回")["result"]["need"]["stop"].clone()
+    };
+    assert_eq!(paid(&mut resident, 21), false);
+    client.request("settings.update", json!({ "confirmPaidCalls": true }));
+    assert_eq!(paid(&mut resident, 22), true);
     // 看图：图直接交给对话模型，写明用的是哪个
     let seen = act(&mut resident, 1, "analyze_image", json!({ "image": image.to_string_lossy(), "question": "图里是什么" }));
     assert!(
@@ -4295,7 +4343,7 @@ fn sent(log: &ChatLog, method: &str) -> Vec<Value> {
 /// 用户给的附件转给会话（send_to_session 的 attachments）：写在话后面，图片直接给模型看
 #[test]
 fn assistant_sends_files_and_passes_them_on() {
-    let mut rig = Rig::new("friday-files");
+    let mut rig = Rig::new("friday-sent-files");
     // 两个共用一个假服务器的收件箱：SChat 等 Telegram 那句收到了再接
     rig.add("telegram", "7");
     let picture = rig.work.join("图 一.png");
