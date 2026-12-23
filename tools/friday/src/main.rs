@@ -12334,7 +12334,7 @@ mod loops {
                 value
             })
             .collect();
-        json!({ "tasks": tasks })
+        json!({ "tasks": tasks, "startup": crate::startup::on() })
     }
 
     /// loops.*（设置 › 定时任务看着这台时）
@@ -12370,6 +12370,12 @@ mod loops {
                     return Err(missing(&id));
                 }
                 std::thread::spawn(tick);
+            }
+            // 开机后自动开始（这台重启后没人打开客户端，到点也做）
+            "loops.setStartup" => {
+                let on = params["on"].as_bool().ok_or((-32602, "缺少参数 on（布尔）".to_string()))?;
+                crate::startup::set(on).map_err(|error| (crate::NOT_ALLOWED, error))?;
+                DIRTY.set();
             }
             "loops.runNow" => {
                 let id = id()?;
@@ -12462,6 +12468,201 @@ mod loops {
             let monday = Local.with_ymd_and_hms(2026, 10, 19, 9, 0, 0).unwrap().with_timezone(&Utc);
             assert_eq!(weekly.next_after(saturday), Some(monday));
             assert_eq!(weekly.describe(), "工作日 9:00");
+        }
+    }
+}
+
+// MARK: - 开机后自动开始
+
+mod startup {
+    //! 开机（登录）后自己把常驻那份起起来（设置里的开关，默认关）：不然电脑重启后，没人打开客户端，定时任务到点也不做。
+    //! 只起 `edith-friday serve`，没有窗口；没有定时任务、助手也关着时它照常闲一会儿就退。
+    //! macOS：`~/Library/LaunchAgents/com.integem.edith.plist`；Linux：crontab 的 @reboot（不用登录），没有 crontab 的写
+    //! `~/.config/autostart/edith.desktop`；Windows：注册表 HKCU 的 Run。都是下次开机才生效，现在这份不动。
+    //! 那时候的环境很空：现在的 PATH、SHELL、LANG、EDITH_HOME 一起写在命令后面（`serve 名字=值 …`）。
+
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::sync::Mutex;
+
+    /// 开着没有；None 是还没看过
+    static ON: Mutex<Option<bool>> = Mutex::new(None);
+    /// crontab 里认自己那行的记号
+    const MARK: &str = "# edith-friday";
+
+    fn arguments() -> Vec<String> {
+        let exe = std::env::current_exe().unwrap_or_default().to_string_lossy().trim_start_matches(r"\\?\").to_string();
+        let mut all = vec![exe, "serve".into()];
+        let names: &[&str] = if cfg!(windows) { &["EDITH_HOME"] } else { &["EDITH_HOME", "PATH", "SHELL", "LANG"] };
+        all.extend(names.iter().filter_map(|name| Some(format!("{name}={}", std::env::var(name).ok().filter(|value| !value.is_empty())?))));
+        all
+    }
+
+    /// `serve` 后面的 名字=值：开机起的那份照着设上
+    pub fn adopt(arguments: &[String]) {
+        for (name, value) in arguments.iter().filter_map(|argument| argument.split_once('=')) {
+            // 刚进 main，还没有别的线程
+            unsafe { std::env::set_var(name, value) };
+        }
+    }
+
+    fn plist(arguments: &[String]) -> String {
+        let escape = |text: &str| text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let all: String = arguments.iter().map(|argument| format!("    <string>{}</string>\n", escape(argument))).collect();
+        // AbandonProcessGroup：它退了，它起的大脑照常干活
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+             <plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>com.integem.edith</string>\n  <key>ProgramArguments</key>\n  <array>\n{all}  </array>\n  \
+             <key>RunAtLoad</key>\n  <true/>\n  <key>AbandonProcessGroup</key>\n  <true/>\n  <key>ProcessType</key>\n  <string>Interactive</string>\n</dict>\n</plist>\n"
+        )
+    }
+
+    /// crontab 里的一行：% 在那里是换行，要转
+    fn cron_line(arguments: &[String]) -> String {
+        let quote = |text: &String| format!("'{}'", text.replace('\'', "'\\''")).replace('%', "\\%");
+        format!("@reboot {} >/dev/null 2>&1 {MARK}", arguments.iter().map(quote).collect::<Vec<_>>().join(" "))
+    }
+
+    /// 别人的行原样留着
+    fn cron_with(old: &str, line: Option<&str>) -> String {
+        let mut lines: Vec<&str> = old.lines().filter(|line| !line.ends_with(MARK)).collect();
+        lines.extend(line);
+        lines.iter().map(|line| format!("{line}\n")).collect()
+    }
+
+    fn desktop(arguments: &[String]) -> String {
+        let quote = |text: &String| {
+            let mut quoted = String::from("\"");
+            for c in text.chars() {
+                match c {
+                    '"' | '`' | '$' => quoted.extend(['\\', '\\', c]),
+                    '\\' => quoted.push_str("\\\\\\\\"),
+                    '%' => quoted.push_str("%%"),
+                    _ => quoted.push(c),
+                }
+            }
+            quoted + "\""
+        };
+        let all = arguments.iter().map(quote).collect::<Vec<_>>().join(" ");
+        format!("[Desktop Entry]\nType=Application\nName=EDITH\nExec={all}\nNoDisplay=true\n")
+    }
+
+    fn file() -> PathBuf {
+        let place =
+            if cfg!(target_os = "macos") { "Library/LaunchAgents/com.integem.edith.plist" } else { ".config/autostart/edith.desktop" };
+        crate::user_home().join(place)
+    }
+
+    fn put(path: &Path, text: Option<&str>) -> Result<(), String> {
+        let said = |error: std::io::Error| format!("写不了 {}：{error}", path.display());
+        match text {
+            Some(text) => {
+                std::fs::create_dir_all(path.parent().unwrap()).map_err(said)?;
+                std::fs::write(path, text).map_err(said)
+            }
+            None => match std::fs::remove_file(path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(format!("删不了 {}：{error}", path.display())),
+                _ => Ok(()),
+            },
+        }
+    }
+
+    /// 现在的 crontab；None 是没装。读不出来的不能当成空的，不然写回去就把别人的冲掉了
+    fn crontab() -> Result<Option<String>, String> {
+        let output = match Command::new("crontab").arg("-l").env("LC_ALL", "C").stdin(Stdio::null()).output() {
+            Ok(output) => output,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("读不了 crontab：{error}")),
+        };
+        let said = String::from_utf8_lossy(&output.stderr);
+        if output.status.success() || said.contains("no crontab") {
+            String::from_utf8(output.stdout).map(Some).map_err(|_| "读不懂现在的 crontab，没有改".into())
+        } else {
+            Err(format!("读不了 crontab：{}", said.trim()))
+        }
+    }
+
+    fn set_crontab(text: &str) -> Result<(), String> {
+        let mut child =
+            Command::new("crontab").arg("-").stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|error| error.to_string())?;
+        child.stdin.take().unwrap().write_all(text.as_bytes()).map_err(|error| error.to_string())?;
+        let output = child.wait_with_output().map_err(|error| error.to_string())?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!("写不了 crontab：{}", String::from_utf8_lossy(&output.stderr).trim()))
+        }
+    }
+
+    const RUN: [&str; 3] = [r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "EDITH"];
+
+    fn reg(verb: &str, more: &[&str]) -> std::io::Result<std::process::Output> {
+        let mut process = Command::new("reg");
+        process.arg(verb).args(RUN).args(more).stdin(Stdio::null());
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut process, 0x0800_0000);
+        process.output()
+    }
+
+    /// 写着的那条（没有就是关着）
+    fn written() -> Option<String> {
+        if cfg!(windows) {
+            let output = reg("query", &[]).ok().filter(|output| output.status.success())?;
+            return Some(String::from_utf8_lossy(&output.stdout).into_owned());
+        }
+        let line = if cfg!(target_os = "macos") { None } else { crontab().ok().flatten() };
+        line.and_then(|all| all.lines().find(|line| line.ends_with(MARK)).map(str::to_string))
+            .or_else(|| std::fs::read_to_string(file()).ok())
+    }
+
+    pub fn on() -> bool {
+        *ON.lock().unwrap().get_or_insert_with(|| written().is_some())
+    }
+
+    pub fn set(on: bool) -> Result<(), String> {
+        let arguments = arguments();
+        if cfg!(windows) {
+            // conhost --headless：开机时不闪一个黑窗口
+            let line =
+                format!("conhost.exe --headless {}", arguments.iter().map(|text| format!("\"{text}\"")).collect::<Vec<_>>().join(" "));
+            let done = if on { reg("add", &["/t", "REG_SZ", "/d", &line, "/f"]) } else { reg("delete", &["/f"]) };
+            let output = done.map_err(|error| format!("改不了注册表：{error}"))?;
+            // 删的时候本来就没有：也算关上了
+            if !output.status.success() && (on || written().is_some()) {
+                return Err(format!("改不了注册表：{}", String::from_utf8_lossy(&output.stderr).trim()));
+            }
+        } else if cfg!(target_os = "macos") {
+            put(&file(), on.then(|| plist(&arguments)).as_deref())?;
+        } else if let Some(old) = crontab()? {
+            set_crontab(&cron_with(&old, on.then(|| cron_line(&arguments)).as_deref()))?;
+            put(&file(), None)?;
+        } else if on && std::env::var_os("XDG_CURRENT_DESKTOP").is_none() {
+            return Err("这台没有 crontab，也没有桌面，开不了".into());
+        } else {
+            put(&file(), on.then(|| desktop(&arguments)).as_deref())?;
+        }
+        *ON.lock().unwrap() = Some(on);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn what_is_written_for_the_next_boot() {
+            let all = ["/a b/it's 100%", "serve", "PATH=/x&y:$z"].map(String::from);
+            let line = cron_line(&all);
+            assert_eq!(line, r"@reboot '/a b/it'\''s 100\%' 'serve' 'PATH=/x&y:$z' >/dev/null 2>&1 # edith-friday");
+            // 别人的行不动；开两次只有一行；关了就没了
+            let old = "# 我的\n0 3 * * * backup\n";
+            let once = cron_with(old, Some(&line));
+            assert_eq!(once, format!("{old}{line}\n"));
+            assert_eq!(cron_with(&once, Some(&line)), once);
+            assert_eq!(cron_with(&once, None), old);
+            assert!(plist(&all).contains("<string>PATH=/x&amp;y:$z</string>"));
+            assert!(desktop(&all).contains(r#"Exec="/a b/it's 100%%" "serve" "PATH=/x&y:\\$z""#), "{}", desktop(&all));
         }
     }
 }
@@ -46680,6 +46881,7 @@ fn main() {
     }
     // 常驻的那份（网关拉起它，整台机器一个）
     if arguments.first().map(String::as_str) == Some("serve") {
+        startup::adopt(&arguments[1..]);
         if let Err(message) = serve() {
             log(&message);
             std::process::exit(1);

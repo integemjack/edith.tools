@@ -111,6 +111,9 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   到点把 loop.run 提示词交给那段会话的大脑（排在手上这一轮之后，照会话选的档位；大脑没在跑就起），这一轮的回答就是这次的结果，
   自己定节奏的按 `/loop next`，智能体建的 `/loop done` 就结束，用户建的只有用户能停；错过的 12 小时内补一次。
   主智能体的 `loop` 动作（最多 5 个、一天 24 次，子 Agent 不给）。存在 `~/.edith/friday/loops.json`；有没暂停的任务时常驻的那份不退。
+  大脑中途没了的那次马上算没做成；只做一次的没做成（错过、没发出去、断了）就暂停着留下，不删。
+  `loops.setStartup {on}` 开机（登录）后自己起 `edith-friday serve`，状态里 `startup` 是开着没有：Mac 写 LaunchAgents，Linux 写 crontab 的 @reboot
+  （没有 crontab 的写 autostart），Windows 写 HKCU 的 Run；那时环境很空，要的环境变量写在 `serve` 后面（`名字=值`）。
 - **脚本工具**：`~/.edith/friday/tools/<名字>/`（格式同 Swift / Qt，存储用 friday-core 的 script_tools）；启用了的是常驻那份的动作，
   按权限加沙盒（macOS sandbox-exec，Linux 有 bwrap 时用它），声明的密钥从 EDITH 的密钥库按同名环境变量给，60 秒超时。
   智能体的 `create_tool` / `update_tool` / `delete_tool` / `list_tools` / `read_tool`（存了就自测，通过才启用）；设置 › 工具的建、存、自测、回滚、开关、删。
@@ -462,7 +465,7 @@ cp edith ~/.friday-server/bin/                            # 或者 edith 在 PAT
 | 浏览器 | `browser.open` / `select` / `close` / `navigate` / `watch`（带 `sharp: true` 播两倍清楚的，坐标不变）/ `container` / `fit` / `input`（鼠标、滚轮、键、`text`、输入法正在组的字 `compose`）/ `selection`（选着的字，密码框里的不给）/ `dialog` / `handOverDone`、`browser`、`browser.frame`、`browser.handOver` 事件 |
 | 本地能力（特性 `powers`、`userVoices`） | `powers.subscribe` / `unsubscribe` / `refresh` / `install` / `cancel` / `uninstall` / `setEnabled` / `setOption` / `start` / `stop` / `importVoice` / `deleteVoice` / `tryVoice`、`powers` 事件 |
 | 本地模型（特性 `models`） | `models.subscribe` / `unsubscribe` / `refresh` / `search` / `files` / `use` / `download` / `cancel` / `retry` / `dismiss` / `release` / `delete`、`models`、`modelsFailed` 事件 |
-| 定时任务（特性 `loops`） | 会话里的 `/loop …`、`loops.list` / `setPaused` / `runNow` / `remove`、`loops` 事件 |
+| 定时任务（特性 `loops`） | 会话里的 `/loop …`、`loops.list` / `setPaused` / `runNow` / `remove` / `setStartup`、`loops` 事件 |
 | 脚本工具 | `tools.scriptVersions` / `saveScript` / `testScript` / `rollback` / `createScript` / `deleteScript`、`tools.setEnabled` |
 | 钩子（特性 `hooks`）、内置钩子（特性 `builtinHooks`） | `hooks.state` / `saveGlobal` / `trust` / `example` / `setBuiltin` |
 | 插件（特性 `plugins`） | `plugins.list` / `inspectGithub` / `inspectData` / `update` / `install` / `discard` / `setEnabled` / `uninstall` |

@@ -4204,6 +4204,60 @@ fn loops_that_failed_stay_listed() {
     wait(&mut client, "C", &|task| task.is_null());
 }
 
+/// 开机后自动开始（edith.build 第 124 步）：默认关；开了写一条开机项，照着它跑起来的常驻那份就是这个数据目录的；关了就没了、别人的不动。
+/// 家目录、crontab 都是假的
+#[cfg(unix)]
+#[test]
+fn starts_after_a_reboot() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = scratch("friday-startup");
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    write_session(&home, &work);
+    let (bin, table) = (home.join("bin"), home.join("crontab.txt"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(&table, "0 3 * * * backup\n").unwrap();
+    let fake = format!("#!/bin/sh\nif [ \"$1\" = -l ]; then cat '{0}'; else cat > '{0}'; fi\n", table.display());
+    std::fs::write(bin.join("crontab"), fake).unwrap();
+    std::fs::set_permissions(bin.join("crontab"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let start = || Client::start_with(&home, &work, &[("EDITH_FRIDAY_HUB_IDLE", "60"), ("HOME", home.to_str().unwrap()), ("PATH", &path)]);
+    let mut client = start();
+    client.request("hello", json!({ "protocol": 1 }));
+    assert_eq!(client.request("loops.list", json!({}))["startup"], false, "默认关");
+    assert_eq!(client.request("loops.setStartup", json!({ "on": true }))["startup"], true);
+    let plist = home.join("Library/LaunchAgents/com.integem.edith.plist");
+    // 照写着的命令，在几乎空的环境里起（开机时就是这样）
+    let command = if cfg!(target_os = "macos") {
+        assert!(Command::new("plutil").arg("-lint").arg(&plist).stdout(Stdio::null()).status().unwrap().success());
+        let read = Command::new("plutil").args(["-extract", "ProgramArguments", "json", "-o", "-"]).arg(&plist).output().unwrap();
+        let all: Vec<String> = serde_json::from_slice(&read.stdout).unwrap();
+        all.iter().map(|one| format!("'{one}'")).collect::<Vec<_>>().join(" ")
+    } else {
+        let all = std::fs::read_to_string(&table).unwrap();
+        assert!(all.starts_with("0 3 * * * backup\n@reboot ") && all.lines().count() == 2, "{all}");
+        all.lines().last().unwrap().trim_start_matches("@reboot ").to_string()
+    };
+    client.close_gateway();
+    stop_resident(&home);
+    let registry = home.join("friday").join("serve.json");
+    assert!(!registry.exists());
+    let mut booted = Command::new("/bin/sh");
+    booted.args(["-c", &format!("{command} &")]).env_clear().env("HOME", &home).stdout(Stdio::null()).stderr(Stdio::null());
+    assert!(booted.status().unwrap().success());
+    assert!(edith_tools_support::wait_until(10, || registry.exists()), "没起来：{command}");
+    // 起来的就是客户端要的那份；关掉
+    let pid = |registry: &Path| serde_json::from_slice::<Value>(&std::fs::read(registry).unwrap()).unwrap()["pid"].clone();
+    let booted = pid(&registry);
+    let mut client = start();
+    client.request("hello", json!({ "protocol": 1 }));
+    assert_eq!(client.request("loops.list", json!({}))["startup"], true);
+    assert_eq!(pid(&registry), booted);
+    assert_eq!(client.request("loops.setStartup", json!({ "on": false }))["startup"], false);
+    assert!(!plist.exists());
+    assert_eq!(std::fs::read_to_string(&table).unwrap(), "0 3 * * * backup\n");
+}
+
 /// 被用户的新话打断时没回完的（同 Friday 859287d9，Friday 仓库 qt/docs/ASSISTANT.md §16.3.4；.51 那通电话：「你做那个做那个推期我」→
 /// 「每天12点清理系统磁盘」→「说你们两个」，每句都在助手还没出字时打断前一句，大脑只回了最后一句）：助手在回时用户又说一句，EDITH 停下那一轮、
 /// 带着新话重来——那一轮要回的几句列在新话前面的「[还没回完的]」里，连着打断的累加；还排着没开始的那一轮从大脑的队列里拿掉
