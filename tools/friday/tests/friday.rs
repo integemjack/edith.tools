@@ -1245,7 +1245,11 @@ fn settings_mcp_and_memory() {
     assert_eq!((found["items"][0]["text"].as_str(), found["items"][0]["pinned"].as_bool()), (Some("回复一律用中文"), Some(true)));
     let state = client.request("memory.archive", json!({ "id": id }));
     assert_eq!((state["count"].as_u64(), state["archivedCount"].as_u64()), (Some(0), Some(1)));
-    client.request("memory.restore", json!({ "id": id }));
+    assert_eq!((state["metrics"]["week"]["tasks"].as_i64(), state["metrics"]["week"]["firstPassText"].as_str()), (Some(0), Some("还没有")));
+    // 恢复的从现在重新数，不然下次整理又给归档回去
+    let state = client.request("memory.restore", json!({ "id": id }));
+    let row = &state["items"][0];
+    assert_eq!((row["rate"].as_str(), row["archivedAt"].is_null(), row["lastUsed"] != ""), (Some("还没用上"), true, true));
     let state = client.request("memory.remove", json!({ "id": id }));
     assert_eq!(state["count"], 0);
     let missing = client.send("memory.remove", json!({ "id": id }));

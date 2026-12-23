@@ -3496,11 +3496,18 @@ fn local_time(text: &str) -> String {
 /// MemoryState 的一行
 fn memory_row(item: &Value) -> Value {
     let field = |key: &str| item[key].as_str().unwrap_or("").to_string();
-    let uses = item["uses"].as_u64().unwrap_or(0);
+    let number = |key: &str| item[key].as_u64().unwrap_or(0);
+    let (uses, wins, losses) = (number("uses"), number("wins"), number("losses"));
+    let judged = wins + losses;
+    let rate = match (uses, judged) {
+        (0, _) => "还没用上".to_string(),
+        (_, 0) => format!("用了 {uses} 次"),
+        _ => format!("用了 {uses} 次 · 判过 {judged} 次成 {wins} 次"),
+    };
     let mut row = json!({
         "id": field("id"), "shortId": field("id"), "kind": field("kind"), "kindLabel": memory_label(&field("kind")), "text": field("text"),
         "project": field("project"), "pinned": item["pinned"] == true, "auto": field("source").starts_with("auto:"), "uses": uses,
-        "judged": 0, "wins": 0, "losses": 0, "rate": if uses > 0 { format!("用了 {uses} 次") } else { String::new() },
+        "judged": judged, "wins": wins, "losses": losses, "rate": rate,
         "lastUsed": local_time(&field("last_used_at")), "updatedAt": local_time(&field("updated_at")),
     });
     if field("state") == "archived" {
@@ -3522,12 +3529,11 @@ fn memory_state(recent: Option<usize>) -> Value {
         newest(&mut active, "updated_at");
         newest(&mut archived, "archived_at");
     }
-    let metrics =
-        json!({ "episodes": 0, "tasks": 0, "firstPass": 0, "deliveries": 0, "followups": 0, "firstPassText": "", "followupText": "" });
+    let marks = learn::marks();
     json!({
         "items": active.into_iter().map(memory_row).collect::<Vec<_>>(),
         "archived": archived.into_iter().map(memory_row).collect::<Vec<_>>(),
-        "metrics": { "week": metrics, "month": metrics }, "byVersion": [], "pending": [],
+        "metrics": { "week": marks["week"], "month": marks["month"] }, "byVersion": marks["byVersion"], "pending": [],
         "count": count, "archivedCount": archived_count, "recent": recent.unwrap_or(0),
     })
 }
@@ -3598,8 +3604,11 @@ fn memory_request(method: &str, params: &Value) -> Reply {
                 item["archive_reason"] = json!("手动归档");
             }
             "memory.restore" => {
-                item["state"] = json!("active");
-                item["updated_at"] = json!(now);
+                // 从现在重新数（同 EDITH 的 memory.set）：不清掉的话，下次整理又照旧的成败、多久没用给归档回去
+                (item["state"], item["uses"], item["last_used_at"]) = (json!("active"), json!(0), json!(now));
+                if let Some(item) = item.as_object_mut() {
+                    item.retain(|key, _| !["archived_at", "archive_reason", "wins", "losses"].contains(&key.as_str()));
+                }
             }
             "memory.remove" => {
                 items.remove(index);
@@ -27752,20 +27761,50 @@ mod learn {
     }
 
     fn metrics(since: DateTime<Utc>, version: Option<&str>) -> Metrics {
+        metrics_of(&list("episodes"), since, version)
+    }
+
+    fn metrics_of(episodes: &[Value], since: DateTime<Utc>, version: Option<&str>) -> Metrics {
         let mut result = Metrics::default();
-        for episode in list("episodes") {
-            if time_of(&episode, "judgedAt").is_some_and(|judged| judged >= since)
-                && version.is_none_or(|version| text(&episode, "promptVersion") == version)
+        for episode in episodes {
+            if time_of(episode, "judgedAt").is_some_and(|judged| judged >= since)
+                && version.is_none_or(|version| text(episode, "promptVersion") == version)
             {
-                result.add(&episode);
+                result.add(episode);
             }
         }
         result
     }
 
+    /// 设置 › 记忆 的「成绩」：{week, month, byVersion（最近 30 天，最近的版本在前）}。网关问的：现读文件，不用这个进程里那份
+    pub fn marks() -> Value {
+        let episodes = load()["episodes"].as_array().cloned().unwrap_or_default();
+        let since = |days: i64| Utc::now() - chrono::Duration::days(days);
+        let rate = |rate: f64| if rate < 0.0 { "还没有".to_string() } else { percent(rate) };
+        let row = |metrics: Metrics| {
+            json!({
+                "tasks": metrics.tasks, "firstPass": metrics.first_pass, "deliveries": metrics.deliveries, "followups": metrics.followups,
+                "firstPassText": rate(metrics.first_pass_rate()), "followupText": rate(metrics.followup_rate()),
+            })
+        };
+        let versions = by_version(&episodes, since(30)).into_iter().rev().map(|(version, metrics)| {
+            let mut row = row(metrics);
+            row["version"] = json!(if version.is_empty() { "没记版本" } else { &version });
+            row
+        });
+        json!({
+            "week": row(metrics_of(&episodes, since(7), None)), "month": row(metrics_of(&episodes, since(30), None)),
+            "byVersion": versions.collect::<Vec<_>>(),
+        })
+    }
+
     fn metrics_by_version(since: DateTime<Utc>) -> Vec<(String, Metrics)> {
+        by_version(&list("episodes"), since)
+    }
+
+    fn by_version(episodes: &[Value], since: DateTime<Utc>) -> Vec<(String, Metrics)> {
         let mut by: Vec<(String, Metrics)> = Vec::new();
-        for episode in list("episodes").iter().filter(|episode| time_of(episode, "judgedAt").is_some_and(|judged| judged >= since)) {
+        for episode in episodes.iter().filter(|episode| time_of(episode, "judgedAt").is_some_and(|judged| judged >= since)) {
             let version = text(episode, "promptVersion").to_string();
             match by.iter_mut().find(|(name, _)| *name == version) {
                 Some((_, metrics)) => metrics.add(episode),
