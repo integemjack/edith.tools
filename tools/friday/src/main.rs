@@ -6980,9 +6980,12 @@ fn version_older(a: &str, b: &str) -> bool {
     !a.trim().is_empty() && parse(a) < parse(b)
 }
 
+/// 这个程序在哪。一起来就记下（main）：升级把文件换掉以后再问，Linux 给的是「….old-123 (deleted)」，照那个起不了东西
+static EXE: LazyLock<PathBuf> = LazyLock::new(|| std::env::current_exe().unwrap_or_default());
+
 /// 这个程序文件和它现在的样子（修改时间、大小）：常驻那份记进 serve.json，网关拿来看它是不是旧的（换过包、同一版的补丁号工程版本不变）
 fn own_build() -> (String, String) {
-    let exe = std::env::current_exe().ok().and_then(|path| path.canonicalize().ok()).unwrap_or_default();
+    let exe = EXE.canonicalize().unwrap_or_default();
     let build = std::fs::metadata(&exe)
         .ok()
         .map(|meta| {
@@ -7063,8 +7066,7 @@ fn retire_old_hub(entry: &Value) -> bool {
 
 /// 在后台起常驻的那份（serve）、搬数据的（__move）：脱离这次 SSH，网关退了它还在。回进程号
 fn spawn_apart(what: &str) -> Result<u32, String> {
-    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-    let mut process = std::process::Command::new(exe);
+    let mut process = std::process::Command::new(&*EXE);
     process.arg(what).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     #[cfg(unix)]
     unsafe {
@@ -12492,7 +12494,7 @@ mod startup {
     const MARK: &str = "# edith-friday";
 
     fn arguments() -> Vec<String> {
-        let exe = std::env::current_exe().unwrap_or_default().to_string_lossy().trim_start_matches(r"\\?\").to_string();
+        let exe = crate::EXE.to_string_lossy().trim_start_matches(r"\\?\").to_string();
         let mut all = vec![exe, "serve".into()];
         let names: &[&str] = if cfg!(windows) { &["EDITH_HOME"] } else { &["EDITH_HOME", "PATH", "SHELL", "LANG"] };
         all.extend(names.iter().filter_map(|name| Some(format!("{name}={}", std::env::var(name).ok().filter(|value| !value.is_empty())?))));
@@ -41719,8 +41721,7 @@ mod calls {
             if work.child.is_some() {
                 return Ok(());
             }
-            let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-            let mut child = std::process::Command::new(executable)
+            let mut child = std::process::Command::new(&*crate::EXE)
                 .arg("--attach")
                 .env("EDITH_FRIDAY_CHANNEL", "work")
                 .env("EDITH_FRIDAY_WORK_ID", request)
@@ -46869,6 +46870,7 @@ fn answer_request(message: &Value) {
 }
 
 fn main() {
+    LazyLock::force(&EXE);
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     if arguments.iter().any(|argument| argument == "--version" || argument == "-V") {
         println!("edith-friday {VERSION}");
