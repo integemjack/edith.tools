@@ -144,7 +144,7 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   自动回滚的开关；评测现在的和上一版（见下面「复盘」）。
 - **文件存放位置**（`storage.*`）：整个数据根（默认 `~/.edith`）换位置，默认位置留 `storage.json` 指过去（EDITH、网关、edith-connect、edith-websocket 都按它找）；
   「重启服务」（`storage.restart`）时才搬：有在干活的、模型在下的不搬；网关起一个单独的进程（`edith-friday __move`，客户端关了、ssh 断了也搬完）就退出，
-  它停掉常驻那份和大脑，复制、核对、改指向、删旧的；搬的时候有 `storage.moving`，新起的大脑和网关等着。没搬成的原因在 `storage.get` 的 `error`。
+  它停掉常驻那份和大脑，复制（抄的时候又被改过的再抄，停不下来就不搬；链接照样建链接，建不了就不搬）、核对、改指向、写到盘上了再删旧的；搬的时候有 `storage.moving`，新起的大脑和网关等着。没搬成的原因在 `storage.get` 的 `error`。
   留在原地的：`~/.edith/bin`（程序，客户端和 ssh 按它找；`keepsPrograms: true` 表示这一版会留）、一个指向新位置的 `uploads` 链接（旧对话里记的附件路径）。
   断电留下的半份（里面有 `.edith-half`）下次能接着往那里搬；搬回默认位置时，跟着数据放的本地模型放回默认缓存。模型文件夹单独选，默认缓存里的能「搬过来」。
 - **实时语音**（`voice.*`）：客户端只管麦克风和喇叭（`voice.feed` 进、`voice.audio` 出，16 位 PCM），听写、交给大脑、边写边念、插话都在常驻那份做——

@@ -289,9 +289,12 @@ impl Meta {
 
     /// 读回最新的、改、写回（先写临时文件再换名，读的一方不会读到半个）
     fn update(&self, change: impl FnOnce(&mut Value)) {
-        let mut cache = self.cache.lock().unwrap();
+        let (_hold, mut cache) = (hold(), self.cache.lock().unwrap());
         let mut value = Self::read();
         change(&mut value);
+        if unreadable(&Self::path()) {
+            return cache.0 = value; // 不盖它；这个网关里先照改过的用
+        }
         let _ = std::fs::create_dir_all(edith_home());
         let temporary = Self::path().with_extension(format!("json.{}", std::process::id()));
         if std::fs::write(&temporary, serde_json::to_vec_pretty(&value).unwrap_or_default()).is_ok() {
@@ -1939,8 +1942,61 @@ fn read_json_file(path: &Path) -> Value {
     std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).filter(Value::is_object).unwrap_or(json!({}))
 }
 
+/// 改几个进程都在写的文件时拿着（密钥库、模型配置、记忆、friday.json：各目录的大脑、各个网关、常驻那份都读回来、改、整个写回去），
+/// 不然两边同时改，后写的会把先写的盖掉。同一个线程里可以套着拿。大脑（edith 的 home.rs）用的是同一个文件：~/.edith/.writing
+pub struct Hold;
+
+thread_local! {
+    static HELD: std::cell::RefCell<(usize, Option<std::fs::File>)> = const { std::cell::RefCell::new((0, None)) };
+}
+
+pub fn hold() -> Hold {
+    HELD.with_borrow_mut(|(depth, file)| {
+        *depth += 1;
+        if *depth > 1 {
+            return;
+        }
+        let _ = std::fs::create_dir_all(edith_home());
+        // 只追加打开的在 Windows 上锁不住：要带 read
+        let Ok(lock) = std::fs::OpenOptions::new().create(true).read(true).append(true).open(edith_home().join(".writing")) else { return };
+        // 拿着的都是写个小文件的工夫；真有卡住的，等够了照样写，不能一起卡住
+        for _ in 0..1000 {
+            match lock.try_lock() {
+                Ok(()) => {
+                    *file = Some(lock);
+                    break;
+                }
+                Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+    });
+    Hold
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        HELD.with_borrow_mut(|(depth, file)| {
+            *depth -= 1;
+            if *depth == 0 {
+                *file = None;
+            }
+        });
+    }
+}
+
+/// 用户自己的几份（密钥、模型、MCP、记忆……）在、但读不懂（手改漏了个逗号）：read_json_file 读出来是空的，照着写回去就全没了
+fn unreadable(path: &Path) -> bool {
+    let own = path.parent() == Some(&edith_home()) && !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("storage."));
+    own && std::fs::read(path)
+        .is_ok_and(|bytes| !bytes.trim_ascii().is_empty() && !serde_json::from_slice::<Value>(&bytes).is_ok_and(|value| value.is_object()))
+}
+
 /// 写 EDITH 的配置文件（里面有密钥：只有自己能读；先写临时文件再换名）
 fn write_json_file(path: &Path, value: &Value) -> Result<(), (i64, String)> {
+    if unreadable(path) {
+        return Err((NOT_ALLOWED, format!("{} 读不懂，没有改：先把它改对", path.display())));
+    }
     let failed = |error: std::io::Error| (NOT_ALLOWED, format!("写不了 {}：{error}", path.display()));
     std::fs::create_dir_all(edith_home()).map_err(failed)?;
     let temporary = path.with_extension(format!("json.{}", std::process::id()));
@@ -2101,6 +2157,7 @@ fn engines_request(method: &str, params: &Value) -> Reply {
     if method.starts_with("secrets.") {
         let name = text_param(params, "name")?;
         let path = edith_home().join("secrets.json");
+        let lock = hold();
         let mut secrets = read_json_file(&path);
         if method == "secrets.set" {
             secrets[&name] = json!(params["value"].as_str().unwrap_or(""));
@@ -2108,6 +2165,7 @@ fn engines_request(method: &str, params: &Value) -> Reply {
             all.remove(&name);
         }
         write_json_file(&path, &secrets)?;
+        drop(lock);
         // 新存的是已知服务的密钥：自动接入（默认模型、能力提供方），同 Friday 的密钥库回调
         if method == "secrets.set"
             && serve_mode() != "off"
@@ -2121,6 +2179,7 @@ fn engines_request(method: &str, params: &Value) -> Reply {
         return Ok(json!({}));
     }
     let path = config_path();
+    let lock = hold();
     let mut config = read_json_file(&path);
     let mut list: Vec<Value> = config["engines"].as_array().cloned().unwrap_or_default();
     match method {
@@ -2174,6 +2233,7 @@ fn engines_request(method: &str, params: &Value) -> Reply {
         config["engines"] = json!(list);
     }
     write_json_file(&path, &config)?;
+    drop(lock);
     engines_event();
     Ok(json!({}))
 }
@@ -3148,6 +3208,7 @@ fn settings_request(method: &str, params: &Value) -> Reply {
                 return Err((-32602, format!("不认识的权限模式：{mode}")));
             }
             let path = config_path();
+            let lock = hold();
             let mut config = read_json_file(&path);
             for (from, to) in
                 [("systemPrompt", "systemPrompt"), ("enableThinking", "enableThinking"), ("defaultPermissionMode", "defaultPermissionMode")]
@@ -3177,6 +3238,7 @@ fn settings_request(method: &str, params: &Value) -> Reply {
                 }
             }
             write_json_file(&path, &config)?;
+            drop(lock);
             if let Some(directory) = params["workingDirectory"].as_str() {
                 if !directory.is_empty() && !Path::new(directory).is_dir() {
                     return Err((-32602, format!("工作目录不存在：{directory}")));
@@ -3234,6 +3296,7 @@ fn settings_request(method: &str, params: &Value) -> Reply {
                 return Ok(json!({}));
             }
             let path = config_path();
+            let lock = hold();
             let mut config = read_json_file(&path);
             let mut disabled: Vec<Value> = config["disabledTools"].as_array().cloned().unwrap_or_default();
             disabled.retain(|item| *item != json!(tool));
@@ -3242,6 +3305,7 @@ fn settings_request(method: &str, params: &Value) -> Reply {
             }
             config["disabledTools"] = json!(disabled);
             write_json_file(&path, &config)?;
+            drop(lock);
             config_changed(&["tools"]);
             Ok(json!({}))
         }
@@ -3295,6 +3359,7 @@ fn settings_request(method: &str, params: &Value) -> Reply {
         }
         "mcp.list" => Ok(json!({ "servers": mcp_servers() })),
         "mcp.update" | "mcp.saveServer" | "mcp.saveConfigText" | "mcp.importText" => {
+            let lock = hold();
             let mut servers = mcp_servers();
             let mut names = Vec::new();
             let outcome: Result<(), String> = (|| {
@@ -3329,6 +3394,7 @@ fn settings_request(method: &str, params: &Value) -> Reply {
                 }
                 write_mcp_servers(servers.clone()).map_err(|(_, message)| message)
             })();
+            drop(lock);
             if method == "mcp.update" {
                 outcome.map_err(|message| (-32602, message))?;
                 config_changed(&["mcp", "tools"]);
@@ -3347,6 +3413,7 @@ fn settings_request(method: &str, params: &Value) -> Reply {
         }
         "mcp.remove" | "mcp.setDisabled" | "mcp.setAutoApprove" => {
             let server = name()?;
+            let lock = hold();
             let mut servers = mcp_servers();
             match method {
                 "mcp.remove" => {
@@ -3363,6 +3430,7 @@ fn settings_request(method: &str, params: &Value) -> Reply {
                 }
             }
             write_mcp_servers(servers)?;
+            drop(lock);
             config_changed(&["mcp", "tools"]);
             Ok(json!({}))
         }
@@ -3486,6 +3554,7 @@ fn memory_request(method: &str, params: &Value) -> Reply {
         return Ok(memory_state(Some(recent)));
     }
     let now = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    let _lock = hold();
     let mut items = memory_items();
     if method == "memory.add" {
         let text = text_param(params, "text")?;
@@ -9476,6 +9545,7 @@ mod models {
             return;
         }
         let path = crate::config_path();
+        let _lock = crate::hold();
         let mut config = crate::read_json_file(&path);
         let mut touched = false;
         for engine in config["engines"].as_array_mut().into_iter().flatten() {
@@ -9532,6 +9602,7 @@ mod models {
             "disabled": !chat_available(),
         });
         let path = crate::config_path();
+        let _lock = crate::hold();
         let mut config = crate::read_json_file(&path);
         if !config.is_object() {
             config = json!({});
@@ -9554,6 +9625,7 @@ mod models {
             Some(conversation) => crate::META.set_setting(conversation, "engineID", engine_id),
             None => {
                 let path = crate::config_path();
+                let _lock = crate::hold();
                 let mut config = crate::read_json_file(&path);
                 if config.is_object() {
                     config["defaultEngine"] = json!(engine_id);
@@ -10223,6 +10295,7 @@ mod agent_powers {
     /// 去掉了的能力（OpenCode）以前建的引擎：常驻的那份起来时删掉
     pub fn remove_retired() {
         let path = crate::config_path();
+        let _lock = crate::hold();
         let mut config = crate::read_json_file(&path);
         let Some(engines) = config["engines"].as_array_mut() else { return };
         let before = engines.len();
@@ -10444,6 +10517,7 @@ mod agent_powers {
     fn apply(kind: &Kind, models: &[Value]) {
         let wanted: Vec<Value> = models.iter().filter_map(|model| engine_json(kind, model)).collect();
         let path = crate::config_path();
+        let _lock = crate::hold();
         let mut config = crate::read_json_file(&path);
         if !config.is_object() {
             config = json!({});
@@ -10489,6 +10563,7 @@ mod agent_powers {
     /// Power 关了 / 卸了：引擎关掉（会话里选着的不删）；又开了：打开
     fn set_disabled(kind: &Kind, disabled: bool) {
         let path = crate::config_path();
+        let _lock = crate::hold();
         let mut config = crate::read_json_file(&path);
         let mut touched = false;
         for engine in config["engines"].as_array_mut().into_iter().flatten() {
@@ -13767,6 +13842,7 @@ mod plugins {
         }
         // MCP：并进 ~/.edith/mcp.json，带 fridayPlugin 标记；${CLAUDE_PLUGIN_ROOT} 换成插件文件夹
         let path = mcp_path();
+        let _lock = crate::hold();
         let mut config = crate::read_json_file(&path);
         if !config.is_object() {
             config = json!({});
@@ -15339,7 +15415,7 @@ mod storage {
     /// 顶层不搬、不算的：storage.json（只在默认位置）、正在搬的标记、大脑的登记、常驻那份的登记和锁；`bin/` 是程序，客户端、ssh 上都按
     /// `~/.edith/bin/edith` 找它，留在原地；`uploads` 本身（在 uploads/ 里面的才搬）是上次搬走时留下的链接
     fn skipped(relative: &str) -> bool {
-        matches!(relative, "storage.json" | "storage.moving" | "friday/serve.json" | "friday/serve.lock" | "uploads" | HALF)
+        matches!(relative, "storage.json" | "storage.moving" | ".writing" | "friday/serve.json" | "friday/serve.lock" | "uploads" | HALF)
             || relative.starts_with("instances/")
             || relative.starts_with("bin/")
     }
@@ -15622,7 +15698,6 @@ mod storage {
         let old = root();
         let from = if old.is_empty() { default_home() } else { PathBuf::from(&old) };
         let to = if target.is_empty() { default_home() } else { PathBuf::from(&target) };
-        let files = files_in(&from, &[]);
         // 登记以后那里又放进了别的东西：不盖它
         if !half(&to) && !files_in(&to, &[]).is_empty() {
             let _ = write_pointer(&old, None, None);
@@ -15631,44 +15706,67 @@ mod storage {
         unlink_uploads(&to);
         let _ = std::fs::create_dir_all(&to);
         let _ = std::fs::write(to.join(HALF), b"");
-        let fail = |reason: String| {
-            for (relative, _) in &files {
+        // 抄过的，和抄的时候它的大小、时间
+        type Copied = std::collections::BTreeMap<String, (u64, Option<std::time::SystemTime>)>;
+        let mut copied: Copied = Copied::new();
+        let fail = |copied: &Copied, reason: String| {
+            for relative in copied.keys() {
                 let _ = std::fs::remove_file(to.join(relative));
             }
             let _ = std::fs::remove_file(to.join(HALF));
             let _ = write_pointer(&old, None, None);
             Err(reason)
         };
-        for (relative, size) in &files {
-            let source = from.join(relative);
-            let destination = to.join(relative);
-            if let Some(parent) = destination.parent()
-                && std::fs::create_dir_all(parent).is_err()
-            {
-                return fail(format!("建不了文件夹 {}", native(parent)));
-            }
-            let meta = std::fs::symlink_metadata(&source).ok();
-            if meta.as_ref().is_some_and(|meta| meta.file_type().is_symlink()) {
-                #[cfg(unix)]
-                if let Ok(link) = std::fs::read_link(&source) {
-                    let _ = std::os::unix::fs::symlink(link, &destination);
+        // 抄完再看一遍：抄的这会儿又写过的（还有程序没停）再抄，直到一遍下来没有变的；不然删旧的时候新写的就没了
+        for round in 0.. {
+            let mut fresh = false;
+            for (relative, size) in files_in(&from, &[]) {
+                let (source, destination) = (from.join(&relative), to.join(&relative));
+                let Ok(meta) = std::fs::symlink_metadata(&source) else { continue };
+                let stamp = (meta.len(), meta.modified().ok());
+                if copied.get(&relative) == Some(&stamp) {
+                    continue;
                 }
-                continue;
+                fresh = true;
+                copied.insert(relative, stamp);
+                if let Some(parent) = destination.parent()
+                    && std::fs::create_dir_all(parent).is_err()
+                {
+                    return fail(&copied, format!("建不了文件夹 {}", native(parent)));
+                }
+                if meta.file_type().is_symlink() {
+                    let _ = std::fs::remove_file(&destination);
+                    if let Err(error) = std::fs::read_link(&source).and_then(|link| relink(&source, &link, &destination)) {
+                        return fail(&copied, format!("{} 是个链接，新位置放不下链接：{error}", native(&source)));
+                    }
+                    continue;
+                }
+                if let Err(error) = std::fs::copy(&source, &destination) {
+                    return fail(&copied, format!("复制 {} 出错（空间不够？）：{error}", native(&source)));
+                }
+                if std::fs::metadata(&destination).map(|meta| meta.len()).unwrap_or(0) < size {
+                    return fail(&copied, format!("{} 复制得不完整", native(&source)));
+                }
             }
-            if let Err(error) = std::fs::copy(&source, &destination) {
-                return fail(format!("复制 {} 出错（空间不够？）：{error}", native(&source)));
+            if !fresh {
+                break;
             }
-            if std::fs::metadata(&destination).map(|meta| meta.len()).unwrap_or(0) != *size {
-                return fail(format!("{} 复制得不完整", native(&source)));
+            if round >= 5 {
+                return fail(&copied, "还有程序在往里写，停不下来：关掉别的窗口再搬".into());
             }
         }
+        // 真写到盘上了再删旧的：刚搬完就拔盘也不丢
+        #[cfg(unix)]
+        unsafe {
+            libc::sync()
+        };
         // 模型跟着位置走（没选模型文件夹）：原来 <旧根>/friday/models 在根里，复制过去了；原来在默认缓存的留着照样认（设置里能「搬过来」）
         if let Err(error) = write_pointer(&target, None, None) {
-            return fail(error);
+            return fail(&copied, error);
         }
         let _ = std::fs::remove_file(to.join(HALF));
         // 搬好了：旧的删掉（默认位置留着 storage.json）；停掉了的大脑、常驻那份的登记也删
-        for (relative, _) in &files {
+        for relative in copied.keys() {
             let _ = std::fs::remove_file(from.join(relative));
         }
         let _ = std::fs::remove_dir_all(from.join("instances"));
@@ -15689,6 +15787,14 @@ mod storage {
             let _ = std::fs::remove_dir(&from);
         }
         Ok(())
+    }
+
+    /// 照样建一个链接
+    fn relink(_source: &Path, link: &Path, to: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(link, to);
+        #[cfg(windows)]
+        return if _source.is_dir() { std::os::windows::fs::symlink_dir(link, to) } else { std::os::windows::fs::symlink_file(link, to) };
     }
 
     /// 以前的对话里记的是图和附件的完整路径：旧位置留一个 uploads 指过去，还打得开
@@ -16385,6 +16491,7 @@ mod services {
 
     fn save_engines(list: Vec<Value>) -> Result<(), String> {
         let path = crate::config_path();
+        let _lock = crate::hold();
         let mut config = crate::read_json_file(&path);
         if !config.is_object() {
             config = json!({});
@@ -16415,6 +16522,7 @@ mod services {
 
     fn set_secret(name: &str, value: &str) -> Result<(), String> {
         let path = crate::edith_home().join("secrets.json");
+        let _lock = crate::hold();
         let mut all = crate::read_json_file(&path);
         if !all.is_object() {
             all = json!({});
@@ -16431,6 +16539,7 @@ mod services {
 
     fn remove_secret(name: &str) -> Result<(), String> {
         let path = crate::edith_home().join("secrets.json");
+        let _lock = crate::hold();
         let mut all = crate::read_json_file(&path);
         if let Some(object) = all.as_object_mut() {
             object.remove(name);
@@ -16808,6 +16917,7 @@ mod services {
     /// 大脑读进来也是看不了、不再给它图；能看的自动挑时排在前面。推 engines.changed
     pub fn remember_vision(id: &str, sees: bool) -> bool {
         let path = crate::config_path();
+        let _lock = crate::hold();
         let mut config = crate::read_json_file(&path);
         let Some(engine) = config["engines"].as_array_mut().and_then(|list| list.iter_mut().find(|engine| engine["id"] == json!(id)))
         else {
@@ -17587,6 +17697,7 @@ mod usage {
             };
             let save = |token: &str| {
                 let path = crate::edith_home().join("secrets.json");
+                let _lock = crate::hold();
                 let mut all = crate::read_json_file(&path);
                 if !all.is_object() {
                     all = json!({});
@@ -33368,6 +33479,7 @@ mod channels {
 
     fn set_secret(name: &str, value: Option<&str>) {
         let path = crate::edith_home().join("secrets.json");
+        let _lock = crate::hold();
         let mut all = crate::read_json_file(&path);
         if !all.is_object() {
             all = json!({});
@@ -35645,6 +35757,7 @@ mod devices {
     /// mcp.json 里的 client：桥连着时写上（地址、令牌每次拉起都可能变），断了去掉
     fn write_mcp(server: Option<(String, String)>) {
         let path = crate::mcp_path();
+        let _lock = crate::hold();
         let mut config = crate::read_json_file(&path);
         if !config.is_object() {
             config = json!({});

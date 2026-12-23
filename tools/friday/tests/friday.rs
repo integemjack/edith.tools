@@ -1003,6 +1003,20 @@ fn models_secrets_and_turn_settings() {
     assert_eq!(client.event("secrets", |_| true)["params"]["names"], json!(["SECOND_KEY"]));
     let secrets: Value = serde_json::from_slice(&std::fs::read(home.join("secrets.json")).unwrap()).unwrap();
     assert_eq!(secrets["SECOND_KEY"], "k");
+    // 文件坏了（手改漏了个逗号）：说读不懂、不动它，不能当成空的盖掉
+    for (name, method, params) in [
+        ("secrets.json", "secrets.set", json!({ "name": "THIRD_KEY", "value": "k3" })),
+        ("config.json", "engines.update", json!({ "engine": { "id": "third", "baseURL": "https://third.example/v1", "model": "m3" } })),
+        ("friday.json", "session.setPinned", json!({ "sessionID": "c0a80101-0000-4000-8000-000000000001", "pinned": true })),
+    ] {
+        let good = std::fs::read(home.join(name)).unwrap_or_else(|_| b"{}".to_vec());
+        let bad = [&good[..good.len() - 1], b"\n  \"x\""].concat();
+        std::fs::write(home.join(name), &bad).unwrap();
+        let id = client.send(method, params);
+        let answer = client.reply(id);
+        assert_eq!(std::fs::read(home.join(name)).unwrap(), bad, "{name} 被盖掉了：{answer}");
+        std::fs::write(home.join(name), &good).unwrap();
+    }
     client.request("engines.update", json!({ "engine": { "id": "third", "baseURL": "https://third.example/v1", "model": "m3" } }));
     client.event("engines", |params| params["engines"].as_array().unwrap().len() == 3);
     client.request("engines.remove", json!({ "id": "third" }));
@@ -1299,6 +1313,38 @@ fn storage_moves_there_and_back() {
     assert_eq!(read(folder.join("config.json")), "别人的配置");
     assert_eq!(read(old.join("projects/p/sessions/a.jsonl")), "一段对话");
 
+    // 搬的时候还有程序一直在写：不搬，写的一行不少
+    std::fs::remove_dir_all(&folder).unwrap();
+    let mut client = start(&old);
+    client.request("storage.move", json!({ "folder": there }));
+    let (log, stop) = (old.join("projects/p/sessions/b.jsonl"), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let writer = std::thread::spawn({
+        let (log, stop) = (log.clone(), stop.clone());
+        move || {
+            use std::io::Write;
+            let mut lines = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok(mut file) = std::fs::File::options().create(lines == 0).append(true).open(&log) else { break };
+                file.write_all(b"x\n").unwrap();
+                lines += 1;
+            }
+            lines
+        }
+    });
+    restart(&mut client);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(read(log.clone()).lines().count(), writer.join().unwrap());
+    let mut client = start(&old);
+    let state = client.request("storage.get", json!({}));
+    assert!(state["error"].as_str().is_some_and(|error| error.contains("还有程序在往里写")), "{state}");
+    std::fs::remove_file(&log).unwrap();
+    client.request("storage.move", json!({ "folder": there }));
+    put(folder.join("config.json"), "别人的配置");
+    // 链接照样是链接
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(there.join("别人的.txt"), old.join("projects/p/链接")).unwrap();
+    restart(&mut client);
+
     let mut client = start(&old);
     let state = client.request("storage.get", json!({}));
     assert!(state["error"].as_str().is_some_and(|error| error.contains("已经有文件")) && state.get("pending").is_none(), "{state}");
@@ -1308,6 +1354,8 @@ fn storage_moves_there_and_back() {
     restart(&mut client);
     assert_eq!(read(folder.join("projects/p/sessions/a.jsonl")), "一段对话");
     assert!(!old.join("projects").exists() && !old.join("config.json").exists());
+    #[cfg(unix)]
+    assert_eq!(std::fs::read_link(folder.join("projects/p/链接")).unwrap(), there.join("别人的.txt"));
     assert_eq!(read(old.join("bin/edith")), "程序");
     assert!(!folder.join("bin").exists());
     assert_eq!(read(there.join("别人的.txt")), "别动");
