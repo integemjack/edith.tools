@@ -4424,3 +4424,89 @@ fn replies_are_written_out_as_they_come_in_schat() {
     wait("没写上被打断", &|| deltas().last().is_some_and(|delta| delta == "\n\n（被打断）"));
     assert_eq!(sent(&log, "sendMessage").len(), messages, "都在各自那条里，没有另发的");
 }
+
+/// 回复、文件回说话的那个聊天：中途在群里又说了一句也不跟过去；桌面端说的发给主人，不进群。
+/// 没答的卡片隔了几百条还答得了；大脑回到一半断了，那句照出错收尾
+#[test]
+fn replies_go_back_where_they_were_asked() {
+    let mut rig = Rig::new("friday-places");
+    rig.add("telegram", "7");
+    let list = rig.client.request("assistant.subscribe", json!({ "count": 1 }))["channels"].clone();
+    let id = list["channels"][0]["id"].as_str().or(list[0]["id"].as_str()).unwrap_or_else(|| panic!("{list}")).to_string();
+    rig.client.request("assistant.channels.update", json!({ "id": id, "groupCommands": true }));
+    let note = rig.work.join("说明.md");
+    std::fs::write(&note, "# 说明").unwrap();
+    let log = rig.log.clone();
+    let wait = |what: &str, seen: &dyn Fn() -> bool| {
+        assert!(edith_tools_support::wait_until(10, seen), "{what}：{:?}", log.lock().unwrap());
+    };
+    let to = |words: &str| -> Vec<String> {
+        let all = sent(&log, "sendMessage");
+        all.iter().filter(|body| body["text"] == words).map(|body| body["chat_id"].to_string().replace('"', "")).collect()
+    };
+    let files = || -> Vec<bool> {
+        let private = |body: &Value| body["form"].as_str().unwrap().contains("name=\"chat_id\"\r\n\r\n7\r\n");
+        sent(&log, "sendDocument").iter().map(private).collect()
+    };
+    let message = |at: i64, chat: Value, words: &str| {
+        json!({ "update_id": at, "message": { "message_id": at + 10, "chat": chat, "from": { "id": 7, "first_name": "小王" }, "text": words } })
+    };
+
+    // 1. 私聊里问的还没回完，群里又说一句：各回各的
+    rig.updates.lock().unwrap().push(message(1, json!({ "id": 7, "type": "private" }), "把说明发我"));
+    rig.take_turn("g1");
+    let call = rig.act("g1", "send_file", json!({ "path": note }));
+    assert!(rig.result(call).0);
+    rig.updates.lock().unwrap().push(message(2, json!({ "id": -9, "type": "group" }), "大家都在忙什么"));
+    let sense = rig.resident.wait_for(15, |message| message["method"] == "sense").expect("群里那句没交给助手");
+    let session = rig.session.clone();
+    reply(&mut rig.resident, &sense, json!({ "session": session, "disposition": "queued", "turn": "g2" }));
+    std::thread::sleep(Duration::from_millis(300));
+    rig.finish("g1", "说明在这");
+    wait("说明没发出去", &|| !files().is_empty());
+    assert_eq!((to("说明在这"), files()), (vec!["7".to_string()], vec![true]));
+    rig.push("g2", "turn.started", json!({ "text": "", "origin": { "kind": "user" } }));
+    rig.finish("g2", "都闲着");
+    wait("群里那句没回", &|| !to("都闲着").is_empty());
+    assert_eq!(to("都闲着")[0], "-9");
+
+    // 2. 最近是在群里说的话，桌面端让发到手机：只给主人
+    let saying = rig.client.send("assistant.say", json!({ "text": "发到我手机上" }));
+    rig.take_turn("g3");
+    rig.client.reply(saying);
+    let call = rig.act("g3", "send_file", json!({ "path": note, "to_chat": true }));
+    assert!(rig.result(call).0);
+    rig.finish("g3", "发了");
+    wait("没发到手机", &|| files().len() == 2);
+    assert_eq!(files(), [true, true]);
+
+    // 3. 问了一张卡片没答，日志又过了三百多条：还答得了
+    let saying = rig.client.send("assistant.say", json!({ "text": "你看着办" }));
+    rig.take_turn("g4");
+    rig.client.reply(saying);
+    let call = rig.act("g4", "ask_user", json!({ "question": "用哪个？", "options": ["SQLite", "MySQL"] }));
+    let (ok, told) = rig.result(call);
+    assert!(ok, "{told}");
+    rig.finish("g4", "先定这个");
+    let asked = rig.client.event("assistant.entry", |params| params["entry"]["data"]["question"]["state"] == "pending");
+    let card = asked["params"]["entry"]["data"]["question"]["id"].clone();
+    for _ in 0..160 {
+        rig.client.request("assistant.say", json!({ "text": "/help" }));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let recent = rig.client.request("assistant.subscribe", json!({ "count": 300 }));
+    assert!(recent["entries"].as_array().unwrap().iter().all(|entry| entry["data"]["question"].is_null()), "卡片该被挤出去了");
+    let answering = rig.client.send("assistant.answerQuestion", json!({ "id": card, "answer": { "answers": ["SQLite"] } }));
+    let heard = rig.take_turn("g5");
+    assert!(heard.contains("SQLite"), "{heard}");
+    let answered = rig.client.reply(answering);
+    assert!(answered.get("error").is_none(), "{answered}");
+
+    // 4. 说到一半大脑断了
+    rig.push("g5", "text", json!({ "text": "那就用 SQL" }));
+    std::thread::sleep(Duration::from_millis(300));
+    let Rig { resident, mut client, .. } = rig;
+    drop(resident);
+    let ended = client.event("assistant.entry", |params| params["entry"]["data"]["error"].is_string());
+    assert_eq!((&ended["params"]["entry"]["text"], &ended["params"]["entry"]["streaming"]), (&json!("那就用 SQL"), &Value::Null));
+}
