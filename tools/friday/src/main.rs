@@ -6227,7 +6227,7 @@ fn serve_initialize() -> Value {
         "actions": actions,
         // text、stats：语音会话的回复边写边念、插话时哪段不念了（voice）；input、tool、result：复盘记这一轮做了什么（learn）；
         // notice：等额度（带 quota）时助手的状态板标「等额度」（2026-11-26；没订的话大脑不推，239 实测时状态板一直是在跑）
-        "receives": ["turn.started", "input", "text", "tool", "result", "stats", "approval", "question", "notice", "done"],
+        "receives": ["turn.started", "input", "text", "tool", "result", "stats", "approval", "question", "notice", "agent", "done"],
         "sessions": "all",
         "hooks": hooks::EVENTS,
         // 本地模型（power://llm）的真地址由这里给（能力协议 §6.6）
@@ -30656,6 +30656,8 @@ mod assistant {
         commands: i64,
         failed: i64,
         agents: i64,
+        /// 派出去、还在干的子智能体
+        team: HashSet<String>,
         /// 正在跑的工具（标题、摘要、名字；在问用户的没有名字）
         tool: Option<(String, String, String)>,
         approvals: Vec<Value>,
@@ -30753,6 +30755,7 @@ mod assistant {
         let rank = |track: &Track| match track.status.as_str() {
             "approval" | "question" | "error" => 0,
             "running" | "quota" => 1,
+            _ if !track.team.is_empty() => 1,
             _ => 2,
         };
         rows.sort_by(|a, b| rank(&a.1).cmp(&rank(&b.1)).then(b.1.changed.cmp(&a.1.changed)));
@@ -30778,6 +30781,8 @@ mod assistant {
             "question" => "在问你".into(),
             "error" => "出错".into(),
             "quota" => "等额度".into(),
+            // 它自己说完了，派出去的还没回来
+            _ if !track.team.is_empty() => format!("{} 个子智能体在干", track.team.len()),
             _ => track.brief.as_ref().map(|brief| label(text(brief, "status")).to_string()).unwrap_or_else(|| "空闲".into()),
         }
     }
@@ -30821,6 +30826,8 @@ mod assistant {
                     "line": line_of(track), "progress": "", "awaited": awaited(track), "dispatched": track.dispatched, "watched": track.watched,
                     "approvals": track.approvals,
                     // 在用哪个工具：界面照它画图标
+                    // 主智能体停下了、派出去的还在干：几个
+                    "team": track.team.len(),
                     "tool": track.tool.as_ref().filter(|_| track.busy()).map(|tool| tool.2.as_str()).unwrap_or(""),
                 })
             })
@@ -30840,7 +30847,7 @@ mod assistant {
             if track.unreported {
                 since.push(format!("{short} {}", status_text(track)));
             }
-            if track.status == "idle" && !awaited(track) {
+            if track.status == "idle" && track.team.is_empty() && !awaited(track) {
                 idle.push((short, track));
                 continue;
             }
@@ -32268,6 +32275,10 @@ mod assistant {
                     settle_receipt(&mut approvals, &event);
                 }
             }
+            // 断着的时候交回了、大脑换了一份：没有在干的了
+            if one["team"].is_null() && BOARD.lock().unwrap().tracks.get(session).is_some_and(|track| !track.team.is_empty()) {
+                with_track(session, |track| track.team.clear());
+            }
             let known = BOARD.lock().unwrap().tracks.get(session).is_some_and(Track::busy);
             if one["working"] != json!(true) || known || crate::stored_session(session).is_none() {
                 continue;
@@ -32298,6 +32309,8 @@ mod assistant {
             .map(|item| text(&item["data"], "conversationID").to_lowercase())
             .collect();
         asking.extend(approvals().receipts.values().map(|item| text(&item["data"], "conversationID").to_lowercase()));
+        // 状态板上还写着子智能体在干的也核对
+        asking.extend(BOARD.lock().unwrap().tracks.iter().filter(|(_, track)| !track.team.is_empty()).map(|(id, _)| id.clone()));
         if asking.is_empty() {
             return Vec::new();
         }
@@ -32364,6 +32377,7 @@ mod assistant {
                         continued_answer: old.continued_answer,
                         stuck: old.stuck,
                         own_text: old.own_text,
+                        team: old.team,
                         ..Default::default()
                     };
                     let said = truncate(&words, 600);
@@ -32403,6 +32417,20 @@ mod assistant {
             "input" => {
                 if data["origin"]["kind"] != "agent" {
                     with_track(session, |track| track.relayed = crate::relayed_origin(&data["origin"]));
+                }
+            }
+            // 子智能体开始、交回（它每用一个工具也报一次，没变的不动状态板）
+            "agent" => {
+                let id = text(data, "id");
+                let on = matches!(text(data, "state"), "running" | "waiting");
+                if BOARD.lock().unwrap().tracks.get(session).is_some_and(|track| track.team.contains(id) != on) {
+                    with_track(session, |track| {
+                        if on {
+                            track.team.insert(id.to_string());
+                        } else {
+                            track.team.remove(id);
+                        }
+                    });
                 }
             }
             // 2026-11-26 额度用完 / 余额不足在等恢复（大脑在 notice 里带 quota）：标「等额度」——不算卡住、不出回执（同 Friday）；

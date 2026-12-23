@@ -3980,8 +3980,19 @@ fn quota_waits_show_on_the_board() {
     push(&mut resident, SESSION, "t1", "notice", json!({ "text": "上下文太长，压短了重发" }));
     push(&mut resident, SESSION, "t1", "text", json!({ "text": "接着做了" }));
     status(&mut client, "running");
-    push(&mut resident, SESSION, "t1", "done", json!({ "answer": "整理好了", "stopped": false, "error": null }));
-    status(&mut client, "idle");
+    // 自己停下了、派出去的还在干（edith.build 第 118 步）：写着几个；都交回了才没有
+    let agent = |id: &str, state: &str| json!({ "id": id, "name": "查资料", "state": state });
+    push(&mut resident, SESSION, "t1", "agent", agent("a1", "running"));
+    push(&mut resident, SESSION, "t1", "agent", agent("a2", "waiting"));
+    push(&mut resident, SESSION, "t1", "done", json!({ "answer": "派好了，等它们回来", "stopped": false, "error": null }));
+    assert_eq!(status(&mut client, "idle"), "2 个子智能体在干");
+    push(&mut resident, SESSION, "t1", "agent", agent("a1", "done"));
+    push(&mut resident, SESSION, "t1", "agent", agent("a2", "failed"));
+    let team = |params: &Value| {
+        params["board"]["machines"][0]["entries"].as_array().unwrap().iter().map(|e| e["team"].as_u64().unwrap()).sum::<u64>()
+    };
+    let board = client.event("assistant.board", |params| team(params) == 0);
+    assert!(!board.to_string().contains("个子智能体在干"), "{board}");
 }
 
 /// 被用户的新话打断时没回完的（同 Friday 859287d9，Friday 仓库 qt/docs/ASSISTANT.md §16.3.4；.51 那通电话：「你做那个做那个推期我」→
