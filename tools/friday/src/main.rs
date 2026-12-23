@@ -2369,10 +2369,16 @@ fn write_json_file(path: &Path, value: &Value) -> Result<(), (i64, String)> {
     if unreadable(path) {
         return Err((NOT_ALLOWED, format!("{} 读不懂，没有改：先把它改对", path.display())));
     }
-    let failed = |error: std::io::Error| (NOT_ALLOWED, format!("写不了 {}：{error}", path.display()));
+    let failed = |error: std::io::Error| {
+        let why = if error.kind() == std::io::ErrorKind::StorageFull { "磁盘满了".into() } else { error.to_string() };
+        (NOT_ALLOWED, format!("写不了 {}：{why}", path.display()))
+    };
     std::fs::create_dir_all(edith_home()).map_err(failed)?;
     let temporary = path.with_extension(format!("json.{}", std::process::id()));
-    std::fs::write(&temporary, serde_json::to_vec_pretty(value).unwrap_or_default()).map_err(failed)?;
+    if let Err(error) = std::fs::write(&temporary, serde_json::to_vec_pretty(value).unwrap_or_default()) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(failed(error));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
