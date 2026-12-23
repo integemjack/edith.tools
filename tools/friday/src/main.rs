@@ -33595,7 +33595,7 @@ mod channels {
                     "id": id, "kind": channel["kind"],
                     "title": Some(text(channel, "name")).filter(|name| !name.is_empty()).unwrap_or(kind_title(text(channel, "kind"))),
                     "enabled": on, "notify": channel["notify"] != json!(false), "groupCommands": channel["groupCommands"] == json!(true),
-                    "calls": calls_wanted(channel), "callsReady": calls_wanted(channel) && crate::calls::ready(id),
+                    "calls": calls_wanted(channel), "callsReady": calls_wanted(channel) && crate::calls::ready(id), "callsBuilt": crate::calls::compiled(),
                     "status": if !on || !enabled { "off" } else if status.status.is_empty() { "connecting" } else { status.status.as_str() },
                     "statusText": if !on { "关着".to_string() } else if !enabled { "助手关着".to_string() } else { status.text.clone() },
                     "botName": status.bot, "server": channel["options"]["server"].as_str().unwrap_or(""),
