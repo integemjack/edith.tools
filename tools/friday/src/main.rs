@@ -42161,6 +42161,8 @@ mod pty {
 
     /// 重放最多留多少输出
     const KEEP: usize = 512 * 1024;
+    /// 输出最快多久发一次
+    const GATHER: Duration = Duration::from_millis(12);
 
     /// 伪终端的那一头：写进去、改大小、结束
     trait Pty: Send + Sync {
@@ -42393,22 +42395,46 @@ mod pty {
             started: Instant::now(),
         });
         TERMINALS.lock().unwrap().insert(id.to_string(), terminal.clone());
-        {
-            let terminal = terminal.clone();
+        let drained = {
+            // 刷屏时一次只读得到 1 KB（macOS）：攒一小会儿合成一条发。隔了一阵才来的（打字的回显）马上发；攒满了读的那头等着
+            let (read, chunks) = std::sync::mpsc::sync_channel::<Vec<u8>>(256);
             let mut reader = reader;
             std::thread::spawn(move || {
                 let mut buffer = [0u8; 16 * 1024];
-                loop {
-                    match reader.read(&mut buffer) {
-                        Ok(0) | Err(_) => break,
-                        Ok(count) => terminal.output(&buffer[..count]),
+                while let Ok(count) = reader.read(&mut buffer) {
+                    if count == 0 || read.send(buffer[..count].to_vec()).is_err() {
+                        break;
                     }
                 }
             });
-        }
+            let terminal = terminal.clone();
+            let (sender, drained) = std::sync::mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                let _sender = sender;
+                let mut last: Option<Instant> = None;
+                while let Ok(mut data) = chunks.recv() {
+                    if let Some(rest) = last.and_then(|last| GATHER.checked_sub(last.elapsed())) {
+                        std::thread::sleep(rest);
+                    }
+                    while data.len() < 128 * 1024
+                        && let Ok(more) = chunks.try_recv()
+                    {
+                        data.extend(more);
+                    }
+                    last = Some(Instant::now());
+                    terminal.output(&data);
+                }
+            });
+            drained
+        };
         {
             let terminal = terminal.clone();
-            std::thread::spawn(move || terminal.exited(waiter()));
+            std::thread::spawn(move || {
+                let code = waiter();
+                // 最后几行先送完再说它退了（它起的后台程序还占着终端时读不到头，不多等）
+                let _ = drained.recv_timeout(Duration::from_millis(200));
+                terminal.exited(code);
+            });
         }
         Ok(terminal)
     }
@@ -42482,6 +42508,8 @@ mod pty {
         let master = unsafe { OwnedFd::from_raw_fd(master) };
         use std::os::fd::AsRawFd;
         let fd = master.as_raw_fd();
+        // 不让起的程序带着主端：带着的话常驻的这份没了，主端还开着，里面跑的收不到挂断，一直卡在写上
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
         if unsafe { libc::grantpt(fd) } != 0 || unsafe { libc::unlockpt(fd) } != 0 {
             return Err(failed("grantpt"));
         }
@@ -42493,7 +42521,7 @@ mod pty {
             }
             unsafe { std::ffi::CStr::from_ptr(name) }.to_owned()
         };
-        let slave = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+        let slave = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
         if slave < 0 {
             return Err(failed("open"));
         }

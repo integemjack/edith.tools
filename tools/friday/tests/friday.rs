@@ -1558,10 +1558,37 @@ fn terminals_live_in_the_resident_part() {
         opened.get("error").is_none()
     };
     assert!(one(&mut client, "T3"));
+    // 刷屏的攒着发：读得全、不乱；刷着的时候它没了，里面的命令也得跟着没（以前攥着终端的主端，一直卡着不退）
+    #[cfg(unix)]
+    let flood = {
+        let file = work.join("flood.pid");
+        let say = |client: &mut Client, text: &str| {
+            let data = base64::engine::general_purpose::STANDARD.encode(text);
+            let write = client.send("term.write", json!({ "id": "T3", "data": data }));
+            assert!(client.reply(write).get("error").is_none());
+        };
+        say(&mut client, "i=0; while [ $i -lt 20000 ]; do i=$((i+1)); echo L$i; done; echo END$((40+2))\n");
+        let (mut seen, mut messages) = (Vec::new(), 0);
+        while !String::from_utf8_lossy(&seen).contains("END42") {
+            let output = client.event("term.output", |params| params["id"] == "T3");
+            seen.extend(base64::engine::general_purpose::STANDARD.decode(output["params"]["data"].as_str().unwrap()).unwrap());
+            messages += 1;
+        }
+        let seen = String::from_utf8_lossy(&seen).into_owned();
+        // 第一行前面带着 shell 的控制字符：从第二行起认
+        let wanted: String = (2..=20000).map(|line| format!("L{line}\r\n")).collect();
+        assert!(seen.contains(&wanted), "漏了或乱了：{}", seen.len());
+        assert!(messages < 100, "{messages} 条");
+        say(&mut client, &format!("sh -c 'echo $$ > \"{}\"; while :; do echo x; done'\n", file.display()));
+        assert!(edith_tools_support::wait_until(10, || std::fs::read_to_string(&file).is_ok_and(|text| text.ends_with('\n'))));
+        std::fs::read_to_string(&file).unwrap().trim().parse::<i32>().unwrap()
+    };
     client.backlog.clear();
     let registered: Value = serde_json::from_slice(&std::fs::read(home.join("friday").join("serve.json")).unwrap()).unwrap();
     kill_resident(registered["pid"].as_u64().unwrap());
     client.event("terminals", |params| params["terminals"].as_array().unwrap().is_empty());
+    #[cfg(unix)]
+    assert!(edith_tools_support::wait_until(10, || unsafe { libc::kill(flood, 0) } != 0), "里面的命令还在");
     // 正好撞上没了的那一刻的：马上说断了，不干等到超时；再来就行
     assert!(one(&mut client, "T4") || one(&mut client, "T4"));
     let close = client.send("term.close", json!({ "id": "T4" }));
