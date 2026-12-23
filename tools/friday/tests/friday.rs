@@ -4312,6 +4312,23 @@ fn changes_made_elsewhere_reach_friday_and_back() {
         client.reply(sent);
     }
 
+    // 新客户端加的模型（没设的项不写）：Friday 要的一项不少，Mac 版少一项就整个不认
+    let engine = json!({ "id": "E9", "model": "新加的", "baseURL": "http://127.0.0.1:9/v1", "supportsTools": true });
+    std::fs::write(home.join("config.json"), json!({ "engines": [engine] }).to_string()).unwrap();
+    push(&mut link, "", "", "changed", json!({ "what": "models", "by": "desktop" }));
+    let engines = client.event("engines", |params| params["engines"][0]["id"] == "E9");
+    let engine = &engines["params"]["engines"][0];
+    for key in ["id", "title", "baseURL", "apiKeySecret", "model", "extraBody"] {
+        assert!(engine[key].is_string(), "少了 {key}：{engine}");
+    }
+    for key in ["supportsVision", "supportsTools", "sendsEnableThinking"] {
+        assert!(engine[key].is_boolean(), "少了 {key}：{engine}");
+    }
+    // Friday 加的，别的客户端也知道
+    let sent = client.send("engines.remove", json!({ "id": "E9" }));
+    assert_eq!(answer(&mut link, "sessions.touch", json!({})), json!({ "what": "models" }));
+    client.reply(sent);
+
     // 删了
     std::fs::remove_file(&file).unwrap();
     client.backlog.clear();

@@ -2450,6 +2450,12 @@ fn engines() -> Vec<Value> {
                 engine[key] = json!(default);
             }
         }
+        // Mac 版 Friday 少一项就整个不认（新客户端加的模型没设额外参数时不写这一项）
+        for (key, default) in [("baseURL", ""), ("apiKeySecret", "none"), ("model", ""), ("extraBody", "")] {
+            if !engine[key].is_string() {
+                engine[key] = json!(default);
+            }
+        }
         // 没定的在线模型先当能看（同大脑读进来的）
         engine["supportsVision"] = json!(engine_vision(&engine).0);
         list.push(engine);
@@ -2476,7 +2482,18 @@ fn engine_for(session: &str) -> Value {
 
 /// 模型变了（加 / 改 / 删、接入服务、本地模型下好）：推 engines，订着的会话的运行状态里的模型跟着变，一起重推
 /// （不然连上时这台还没有模型、之后才同步过来的，客户端一直按连上时的运行状态认为这段对话没有可用的模型：「在线服务都关掉了」）
+/// 是这边改的，也告诉别的客户端（自己写的 config.json，EDITH 不知道；旧版的不认，不管它）
 fn engines_event() {
+    push_engines();
+    let brains: Vec<Arc<Brain>> = STATE.lock().unwrap().brains.values().cloned().collect();
+    std::thread::spawn(move || {
+        for brain in brains {
+            let _ = brain.request("sessions.touch", json!({ "what": "models" }), Duration::from_secs(5));
+        }
+    });
+}
+
+fn push_engines() {
     event("engines", engines_state());
     let ids: Vec<String> = {
         let state = STATE.lock().unwrap();
@@ -4367,6 +4384,9 @@ fn take_queue(row: &Value) {
 
 /// 别的客户端（桌面端、另一个 Friday）改了会话：改名、置顶、排着的、换分支、删掉
 fn on_changed_elsewhere(brain: &Brain, params: &Value) {
+    if params["data"]["what"] == "models" {
+        return push_engines();
+    }
     let id = params["session"].as_str().unwrap_or("").to_string();
     if params["data"]["what"] == "gone" {
         let mut state = STATE.lock().unwrap();
