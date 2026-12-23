@@ -1609,8 +1609,9 @@ fn slow_clients_get_the_latest_and_never_block_the_rest() {
     std::fs::create_dir_all(work.join(".git")).unwrap();
     write_session(&home, &work);
     let mut client = Client::start_with(&home, &work, &[("EDITH_FRIDAY_HUB", "nobrains"), ("EDITH_FRIDAY_HUB_IDLE", "2")]);
-    let hello = client.send("hello", json!({ "protocol": 1, "features": ["flow"] }));
-    client.reply(hello);
+    // `brief`：不要会话摘要（桌面端自己问大脑）
+    let hello = client.send("hello", json!({ "protocol": 1, "features": ["flow", "brief"] }));
+    assert_eq!(client.reply(hello)["result"]["state"]["summaries"], json!([]));
     let command = "i=0; while [ $i -lt 60000 ]; do i=$((i+1)); echo LINE$i; done; echo END$((40+2))";
     let open = client.send("term.open", json!({ "id": "T1", "conversationID": SESSION, "cols": 90, "rows": 20, "command": command }));
     client.reply(open);

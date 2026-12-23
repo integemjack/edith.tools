@@ -2486,7 +2486,7 @@ fn engines_event() {
     };
     let sessions: Vec<Stored> = ids.iter().filter_map(|id| find_session(id)).collect();
     let state = STATE.lock().unwrap();
-    event("summaries", json!({ "summaries": summaries(&state) }));
+    push_summaries(&state);
     for session in &sessions {
         event("runtime", json!({ "conversationID": upper(&session.id), "runtime": runtime(session, &state) }));
     }
@@ -2662,6 +2662,15 @@ fn summary(session: &Stored, state: &State) -> Value {
     value
 }
 
+/// 客户端说不要会话摘要（hello 的 features 带 `brief`：桌面端自己问大脑要会话列表）。会话一多，一份就有一两百 KB，每轮要推两遍
+static BRIEF: AtomicBool = AtomicBool::new(false);
+
+fn push_summaries(state: &State) {
+    if !BRIEF.load(Ordering::Relaxed) {
+        event("summaries", json!({ "summaries": summaries(state) }));
+    }
+}
+
 fn summaries(state: &State) -> Value {
     Value::Array(all_sessions().iter().map(|session| summary(session, state)).collect())
 }
@@ -2745,7 +2754,7 @@ fn changed(session_id: &str, structure: bool) {
     if !state.greeted {
         return;
     }
-    event("summaries", json!({ "summaries": summaries(&state) }));
+    push_summaries(&state);
     event("runner", runner_state(&state));
     if state.subscribed.contains(session_id)
         && let Some(session) = session
@@ -4778,6 +4787,8 @@ fn hello(params: &Value) -> Reply {
     }
     // 这几样要问常驻那份、读文件：先问好再上锁。拿着锁问的话，收它回话的线程也等着这把锁，连一次白等 5 秒
     let (server, engines, secrets, directories) = (server_info(), engines_state(), secret_names(), directories_state());
+    let brief = params["features"].as_array().is_some_and(|features| features.iter().any(|feature| feature == "brief"));
+    BRIEF.store(brief, Ordering::Relaxed);
     let mut state = STATE.lock().unwrap();
     state.greeted = true;
     Ok(json!({
@@ -4785,7 +4796,7 @@ fn hello(params: &Value) -> Reply {
         "server": server,
         "trusted": true,
         "state": {
-            "summaries": summaries(&state),
+            "summaries": if BRIEF.load(Ordering::Relaxed) { json!([]) } else { summaries(&state) },
             "runner": runner_state(&state),
             "team": team_state(&state),
             "engines": engines,
