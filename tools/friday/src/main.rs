@@ -1923,6 +1923,8 @@ struct State {
     storage: bool,
     /// 调过 improve.*（设置 › 自我改进）：之后推 improve 事件
     improve: bool,
+    /// 问过脚本工具有哪些（tools.scripts）：变了告诉它
+    scripts: bool,
     /// 订了 assistant.subscribe（助手页看这台）：之后推 assistant.* 事件
     assistant: bool,
     /// 常驻那份开着的终端（TerminalInfo 们）、浏览器（BrowserState；还没连上它时是 None）
@@ -3270,6 +3272,14 @@ fn settings_request(method: &str, params: &Value) -> Reply {
             }
             config_changed(&["settings"]);
             Ok(settings_state())
+        }
+        // 只要脚本工具（桌面端：别的它自己问大脑）；之后变了发 scripts
+        "tools.scripts" => {
+            STATE.lock().unwrap().scripts = true;
+            hub()
+                .map_err(|error| (NOT_ALLOWED, error))?
+                .request("scripts.state", json!({}), Duration::from_secs(10))
+                .map_err(|error| hub_error(&error))
         }
         // 脚本工具（常驻那份的）：存、自测、回滚、建、删
         "tools.scriptVersions"
@@ -6450,6 +6460,9 @@ fn on_hub_message(hub: &Arc<Brain>, message: Value) {
         Some("devices.request") => reverse_request(&message["params"]),
         // 脚本工具、能力提供方变了：设置页重列（另起线程：重列要问常驻那份，回话得靠这个线程读）
         Some("scripts") => {
+            if STATE.lock().unwrap().scripts {
+                event("scripts", json!({}));
+            }
             std::thread::spawn(|| config_changed(&["tools"]));
         }
         Some("capabilities") => {
