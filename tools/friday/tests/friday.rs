@@ -1838,6 +1838,35 @@ fn browser_tabs_live_in_the_resident_part() {
     assert_eq!(item["conversationID"], json!(SESSION.to_uppercase()));
     let unknown = client.send("browser.select", json!({ "tab": "nope" }));
     assert!(client.reply(unknown).get("error").is_none());
+    // 用户在客户端里看、操作：画面总会来一张；打字、输入法组字、全选、拿选着的字（密码框里的不给）
+    let page = "data:text/html,<title>ready</title><input id=a autofocus><input id=b type=password>";
+    let go = client.send("browser.navigate", json!({ "tab": tab, "url": page }));
+    client.reply(go);
+    client.event("browser", |params| {
+        params["tabs"].as_array().unwrap().iter().any(|item| item["id"] == json!(tab) && item["title"] == "ready")
+    });
+    client.request("browser.container", json!({ "tab": tab, "width": 640, "height": 480 }));
+    client.request("browser.watch", json!({ "tab": tab, "width": 640, "height": 480 }));
+    let frame = client.event("browser.frame", |params| params["tab"] == json!(tab));
+    assert!(frame["params"]["data"].as_str().is_some_and(|data| data.len() > 100) && frame["params"]["viewport"] == json!([640, 480]));
+    let input = |client: &mut Client, mut event: Value| {
+        event["tab"] = json!(tab);
+        client.request("browser.input", event);
+    };
+    input(&mut client, json!({ "kind": "compose", "text": "ni hao" }));
+    input(&mut client, json!({ "kind": "compose", "text": "" }));
+    input(&mut client, json!({ "kind": "text", "text": "你好" }));
+    input(&mut client, json!({ "kind": "key", "press": true, "key": "a", "code": "KeyA", "text": "a" }));
+    let all = json!({ "kind": "key", "press": true, "key": "a", "code": "KeyA", "modifiers": 0x0400_0000 });
+    input(&mut client, all.clone());
+    let picked = |client: &mut Client, want: &str| {
+        edith_tools_support::wait_until(10, || client.request("browser.selection", json!({ "tab": tab }))["text"] == want)
+    };
+    assert!(picked(&mut client, "你好a"), "选着的字没拿到");
+    input(&mut client, json!({ "kind": "key", "press": true, "key": "Tab", "code": "Tab" }));
+    input(&mut client, json!({ "kind": "text", "text": "secret" }));
+    input(&mut client, all);
+    assert!(picked(&mut client, ""), "密码框里的字不该给");
     let close = client.send("browser.close", json!({ "tab": tab }));
     assert!(client.reply(close).get("error").is_none());
     client.event("browser", |params| params["tabs"].as_array().unwrap().iter().all(|item| item["id"] != json!(tab)));

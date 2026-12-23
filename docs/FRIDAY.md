@@ -459,7 +459,7 @@ cp edith ~/.friday-server/bin/                            # 或者 edith 在 PAT
 | 设置页（特性 `config`） | `config.subscribe`、`settings.get` / `update`、`tools.setEnabled` / `skill` / `deleteSkill` / `refreshSkills`、`mcp.*` |
 | 记住的事（特性 `memory`、`memorySearch`） | `memory.get` / `search` / `add` / `setText` / `setPinned` / `archive` / `restore` / `remove`、`memory` 事件 |
 | 终端 | `term.open` / `attach` / `detach` / `write` / `resize` / `close`、`terminals`、`term.output` 事件 |
-| 浏览器 | `browser.open` / `select` / `close` / `navigate` / `watch` / `container` / `fit` / `input` / `dialog` / `handOverDone`、`browser`、`browser.frame`、`browser.handOver` 事件 |
+| 浏览器 | `browser.open` / `select` / `close` / `navigate` / `watch` / `container` / `fit` / `input`（鼠标、滚轮、键、`text`、输入法正在组的字 `compose`）/ `selection`（选着的字，密码框里的不给）/ `dialog` / `handOverDone`、`browser`、`browser.frame`、`browser.handOver` 事件 |
 | 本地能力（特性 `powers`、`userVoices`） | `powers.subscribe` / `unsubscribe` / `refresh` / `install` / `cancel` / `uninstall` / `setEnabled` / `setOption` / `start` / `stop` / `importVoice` / `deleteVoice` / `tryVoice`、`powers` 事件 |
 | 本地模型（特性 `models`） | `models.subscribe` / `unsubscribe` / `refresh` / `search` / `files` / `use` / `download` / `cancel` / `retry` / `dismiss` / `release` / `delete`、`models`、`modelsFailed` 事件 |
 | 定时任务（特性 `loops`） | 会话里的 `/loop …`、`loops.list` / `setPaused` / `runNow` / `remove`、`loops` 事件 |

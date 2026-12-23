@@ -3023,6 +3023,9 @@ fn browser_request(method: &str, params: &Value) -> Reply {
         Err(error) if error.starts_with("没有标签") => return Ok(json!({})),
         Err(error) => return Err((NOT_ALLOWED, error)),
     };
+    if method == "browser.selection" {
+        return Ok(reply);
+    }
     // 用户在卡片上点了「好了」：替用户往这段会话说一句（照这段会话选的权限模式、模型），智能体接着做
     if method == "browser.handOverDone"
         && let (Some(session), Some(text)) = (reply["session"].as_str(), reply["text"].as_str())
@@ -42774,6 +42777,8 @@ mod browser {
         world: u64,
         /// 智能体请用户在这里做的事（browser_hand_over）
         hand_over: Option<String>,
+        /// 播出来第几张画面了
+        frames: u64,
         /// 下载完、还没告诉智能体的文件
         downloads: Vec<String>,
         /// 用户最近一次在卡片里动（智能体让开）
@@ -42940,6 +42945,9 @@ mod browser {
             "--no-default-browser-check",
             "--mute-audio",
             "--hide-scrollbars",
+            // 几个会话的窗口叠在一起（都没有真的显示）：别把压在下面的当成看不见的，不画了
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
             "--window-size=1280,800",
             "--lang=zh-CN",
         ]
@@ -43340,6 +43348,7 @@ mod browser {
                 changed();
             }
             "Page.screencastFrame" => {
+                tab.frames += 1;
                 let (id, viewport, watchers) = (tab.id.clone(), tab.viewport(), tab.watchers.keys().cloned().collect::<Vec<_>>());
                 let cdp = tab.cdp.clone();
                 drop(inner);
@@ -43429,7 +43438,10 @@ mod browser {
             return Ok(());
         }
         let target = if target.is_empty() {
-            call("Target.createTarget", json!({ "url": "about:blank" }), "")?["targetId"].as_str().unwrap_or("").to_string()
+            call("Target.createTarget", json!({ "url": "about:blank", "newWindow": true }), "")?["targetId"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
         } else {
             target
         };
@@ -43486,6 +43498,33 @@ mod browser {
             ),
             None => post("Page.stopScreencast", json!({}), &cdp),
         }
+    }
+
+    /// 刚开始看：网页没在动时浏览器常常一张都不播，等一会儿没有就截一张给它
+    fn first_frame(id: &str, watcher: &str) {
+        use base64::Engine;
+        let (id, watcher) = (id.to_string(), watcher.to_string());
+        let seen = |id: &str| with_tab(id, |tab| (tab.frames, tab.viewport())).ok();
+        let Some((before, _)) = seen(&id) else { return };
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            if seen(&id).is_none_or(|now| now.0 != before) {
+                return;
+            }
+            let Ok(shot) = screenshot(&id) else { return };
+            // 截的工夫播出来了就用播的；不看了、换了别的也不送
+            if let Some((now, viewport)) = seen(&id)
+                && now == before
+                && with_tab(&id, |tab| tab.watchers.contains_key(&watcher)).unwrap_or(false)
+            {
+                let data = base64::engine::general_purpose::STANDARD.encode(shot);
+                crate::notify_clients(
+                    &[watcher],
+                    "browser.frame",
+                    json!({ "tab": id, "data": data, "viewport": [viewport.0, viewport.1] }),
+                );
+            }
+        });
     }
 
     fn navigate_to(id: &str, url: &str) {
@@ -43831,6 +43870,15 @@ mod browser {
                     screencast(&tab);
                 }
                 if watching {
+                    // 网页自己另开的标签和它在一个窗口里，被挡着就不出画面：播起来以后提到前面
+                    if let Ok(cdp) = with_tab(&id, |tab| tab.cdp.clone())
+                        && !cdp.is_empty()
+                    {
+                        post("Page.bringToFront", json!({}), &cdp);
+                        // 挡着的时候大小会丢（按窗口的 1280 宽排）：重设一遍
+                        apply_viewport(&id);
+                        first_frame(&id, watcher);
+                    }
                     wake(&id);
                 }
             }
@@ -43873,6 +43921,16 @@ mod browser {
                     // 替用户说的那句由网关照这段会话选的权限模式、模型交给大脑
                     return Ok(json!({ "session": session, "text": format!("浏览器里弄好了（{reason}）") }));
                 }
+            }
+            // 网页里选着的字（用户按了复制）；密码框里的不给
+            "browser.selection" => {
+                let cdp = with_tab(&id, |tab| tab.cdp.clone())?;
+                let script = "(() => { const e = document.activeElement; \
+                    if (e && e.type === 'password') return ''; \
+                    if (e && typeof e.value === 'string' && e.selectionStart != null) return e.value.slice(e.selectionStart, e.selectionEnd); \
+                    return String(getSelection()); })()";
+                let got = call("Runtime.evaluate", json!({ "expression": script, "returnByValue": true }), &cdp)?;
+                return Ok(json!({ "text": got["result"]["value"].as_str().unwrap_or("") }));
             }
             "browser.input" => {
                 let cdp = with_tab(&id, |tab| {
@@ -43922,9 +43980,29 @@ mod browser {
                         if press && !text.is_empty() {
                             event["text"] = json!(text);
                         }
+                        // 没有窗口的浏览器不认 ⌘A、⌘Z 这类组合键（Mac 上归菜单管）：写明要做什么
+                        if press && modifiers(qt) & (2 | 4) != 0 {
+                            let shift = modifiers(qt) & 8 != 0;
+                            let command = match key.to_lowercase().as_str() {
+                                "a" => "selectAll",
+                                "z" if shift => "redo",
+                                "z" => "undo",
+                                "y" => "redo",
+                                _ => "",
+                            };
+                            if !command.is_empty() {
+                                event["commands"] = json!([command]);
+                            }
+                        }
                         post("Input.dispatchKeyEvent", event, &cdp);
                     }
                     "text" => post("Input.insertText", json!({ "text": params["text"].as_str().unwrap_or("") }), &cdp),
+                    // 输入法正在组的字（空的是不组了）
+                    "compose" => {
+                        let text = params["text"].as_str().unwrap_or("");
+                        let end = text.encode_utf16().count();
+                        post("Input.imeSetComposition", json!({ "text": text, "selectionStart": end, "selectionEnd": end }), &cdp);
+                    }
                     _ => {}
                 }
             }
