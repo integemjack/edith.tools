@@ -1599,6 +1599,47 @@ fn terminals_live_in_the_resident_part() {
     assert!(edith_tools_support::wait_until(15, || !home.join("friday").join("serve.json").exists()), "常驻的那份没退");
 }
 
+/// 带 `flow` 的客户端（桌面端）收得慢：终端输出发到一定多就停下等它回 `flow.got`，别的请求照样马上回；回了接着发，落后太多的跳到最新
+#[test]
+#[cfg(unix)]
+fn slow_clients_get_the_latest_and_never_block_the_rest() {
+    use base64::Engine;
+    let home = scratch("friday-flow");
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    write_session(&home, &work);
+    let mut client = Client::start_with(&home, &work, &[("EDITH_FRIDAY_HUB", "nobrains"), ("EDITH_FRIDAY_HUB_IDLE", "2")]);
+    let hello = client.send("hello", json!({ "protocol": 1, "features": ["flow"] }));
+    client.reply(hello);
+    let command = "i=0; while [ $i -lt 60000 ]; do i=$((i+1)); echo LINE$i; done; echo END$((40+2))";
+    let open = client.send("term.open", json!({ "id": "T1", "conversationID": SESSION, "cols": 90, "rows": 20, "command": command }));
+    client.reply(open);
+    std::thread::sleep(Duration::from_secs(3));
+    // 一条都没回：只来了窗口那么多，请求照样有回音
+    let ping = client.send("server.status", json!({}));
+    client.reply_within(2, ping);
+    let data = |message: &Value| base64::engine::general_purpose::STANDARD.decode(message["params"]["data"].as_str().unwrap()).unwrap();
+    let output = |client: &mut Client| client.event("term.output", |params| params["id"] == "T1");
+    let (mut seen, mut last) = (Vec::new(), 0);
+    while let Some(at) = client.backlog.iter().position(|message| message["method"] == "term.output") {
+        let message = client.backlog.remove(at);
+        seen.extend(data(&message));
+        last = message["params"]["n"].as_u64().unwrap();
+    }
+    assert!((60_000..200_000).contains(&last), "{last}");
+    while !String::from_utf8_lossy(&seen).contains("END42") {
+        client.send("flow.got", json!({ "n": last }));
+        let message = output(&mut client);
+        seen.extend(data(&message));
+        last = message["params"]["n"].as_u64().unwrap();
+    }
+    let seen = String::from_utf8_lossy(&seen);
+    assert!(seen.contains("线路跟不上，跳过") && seen.contains("LINE60000\r\n") && seen.len() < 400_000, "{}", seen.len());
+    let close = client.send("term.close", json!({ "id": "T1" }));
+    client.reply(close);
+    client.close_gateway();
+}
+
 /// 智能体的终端（同 Friday v2.88）：run_in_terminal 开的命令打出 ::friday:: 标记行、跑完时，常驻的那份经 sense（interject）送回开它的会话；
 /// 有后台命令在跑时新版网关请它退（serve.retire）回 busy，跑完它自己退
 #[test]

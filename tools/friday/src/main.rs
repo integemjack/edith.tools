@@ -1626,12 +1626,373 @@ impl Live {
 
 // MARK: - 往客户端写
 
-static OUT: LazyLock<Mutex<std::io::Stdout>> = LazyLock::new(|| Mutex::new(std::io::stdout()));
-
 fn send(message: &Value) {
-    let mut out = OUT.lock().unwrap();
-    let _ = writeln!(out, "{message}");
-    let _ = out.flush();
+    outbox::line(message);
+}
+
+mod outbox {
+    //! 往客户端发的都从这里走，一个线程写标准输出。
+    //! 客户端握手时带 `flow` 特性的（桌面端）：终端输出、网页画面带上 `n`（一共发了多少），它收到回 `flow.got { n }`。
+    //! 路上积着的到了窗口就先不发，别的消息照样先走；终端落后太多就跳到最新的几行，画面只留最新一张。
+    //! 线路慢时以前全排在一条队里：刷一下屏，终端停在半分钟前，点「停掉」也等着。不带 `flow` 的（Friday）照旧一条条发。
+
+    use std::collections::{HashMap, VecDeque};
+    use std::io::Write;
+    use std::sync::{Condvar, LazyLock, Mutex};
+    use std::time::{Duration, Instant};
+
+    use base64::Engine;
+    use serde_json::{Value, json};
+
+    /// 排着这么多还没写出去：发的等着
+    const FULL: usize = 4 << 20;
+    /// 终端一条最多带多少
+    const PIECE: usize = 12 * 1024;
+    /// 排着的终端输出超过 KEEP、最早的等了 LATE 以上：只留最后 TAIL
+    const KEEP: usize = 64 * 1024;
+    const MANY: usize = 2 << 20;
+    const LATE: Duration = Duration::from_secs(1);
+    const TAIL: usize = 24 * 1024;
+    /// 路上最多让它多等这么久
+    const QUEUE: Duration = Duration::from_millis(150);
+
+    enum Item {
+        Line(String),
+        Term(String),
+        Frame,
+    }
+
+    #[derive(Default)]
+    struct Term {
+        chunks: VecDeque<(Instant, Vec<u8>)>,
+        bytes: usize,
+        /// 跳过了几行（写在接着发的前面）
+        skipped: usize,
+    }
+
+    impl Term {
+        fn push(&mut self, data: Vec<u8>, now: Instant) {
+            self.bytes += data.len();
+            self.chunks.push_back((now, data));
+            // 刷得太猛的不等到发才跳，免得攒几十 MB
+            if self.bytes > MANY && self.chunks.front().is_some_and(|(at, _)| now.duration_since(*at) > LATE / 4) {
+                self.skip(now);
+            }
+        }
+
+        fn late(&self, now: Instant) -> bool {
+            self.bytes > KEEP && self.chunks.front().is_some_and(|(at, _)| now.duration_since(*at) > LATE)
+        }
+
+        /// 只留最后几行（从一行的开头起）
+        fn skip(&mut self, now: Instant) {
+            let all: Vec<u8> = self.chunks.drain(..).flat_map(|(_, data)| data).collect();
+            let cut = all.len() - TAIL;
+            let cut = all[cut..].iter().position(|byte| *byte == b'\n').map_or(cut, |at| cut + at + 1);
+            self.skipped += all[..cut].iter().filter(|byte| **byte == b'\n').count().max(1);
+            self.bytes = all.len() - cut;
+            self.chunks.push_back((now, all[cut..].to_vec()));
+        }
+
+        /// 要发的一段。落后太多的先跳到最新
+        fn take(&mut self, now: Instant) -> Vec<u8> {
+            if self.late(now) {
+                self.skip(now);
+            }
+            let mut piece = Vec::new();
+            if self.skipped > 0 {
+                // 前面断在一半的控制序列先作废（CAN），颜色还原
+                let skipped = std::mem::take(&mut self.skipped);
+                piece.extend(format!("\x18\x1b[0m\r\n\x1b[2m… 线路跟不上，跳过 {skipped} 行 …\x1b[0m\r\n").bytes());
+            }
+            let mut room = PIECE;
+            while room > 0
+                && let Some((at, mut data)) = self.chunks.pop_front()
+            {
+                if data.len() > room {
+                    self.chunks.push_front((at, data.split_off(room)));
+                }
+                room -= data.len();
+                self.bytes -= data.len();
+                piece.extend(data);
+            }
+            piece
+        }
+    }
+
+    /// 路上积了多少、能积多少。一来一回比最快的那次多出来的就是排队：多出 QUEUE 就收窄，没到就放宽
+    struct Flow {
+        window: usize,
+        sent: u64,
+        got: u64,
+        flying: VecDeque<(u64, Instant)>,
+        best: Duration,
+        /// 上次之后碰到过窗口（没碰到过的不用放宽）
+        full: bool,
+        narrowed: Option<Instant>,
+    }
+
+    impl Flow {
+        fn new() -> Flow {
+            Flow { window: 128 * 1024, sent: 0, got: 0, flying: VecDeque::new(), best: Duration::MAX, full: false, narrowed: None }
+        }
+
+        fn open(&mut self) -> bool {
+            let open = self.flying.is_empty() || ((self.sent - self.got) as usize) < self.window;
+            self.full |= !open;
+            open
+        }
+
+        fn went(&mut self, bytes: usize, now: Instant) -> u64 {
+            self.sent += bytes as u64;
+            self.flying.push_back((self.sent, now));
+            self.sent
+        }
+
+        fn got(&mut self, count: u64, now: Instant) {
+            let mut at = None;
+            while self.flying.front().is_some_and(|(n, _)| *n <= count) {
+                at = self.flying.pop_front().map(|(_, at)| at);
+            }
+            let Some(at) = at else { return };
+            let more = (count - self.got) as usize;
+            self.got = count;
+            let took = now.duration_since(at);
+            self.best = self.best.min(took);
+            if took > self.best + QUEUE {
+                // 一来一回里只收一次：这段时间里回来的都还是收窄之前发的
+                if self.narrowed.is_none_or(|last| now.duration_since(last) > took) {
+                    let ratio = (self.best + QUEUE).as_secs_f64() / took.as_secs_f64();
+                    self.window = ((self.window as f64 * ratio) as usize).max(PIECE);
+                    self.narrowed = Some(now);
+                }
+            } else if std::mem::take(&mut self.full) && took < self.best + QUEUE * 3 / 4 {
+                self.window = (self.window + more).min(8 << 20);
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Out {
+        queue: VecDeque<Item>,
+        /// 普通消息排着多少
+        bytes: usize,
+        terms: HashMap<String, Term>,
+        frame: Option<Value>,
+        flow: Option<Flow>,
+        writing: bool,
+        started: bool,
+    }
+
+    impl Out {
+        /// 下一条写什么。路上满了就跳过终端、画面
+        fn next(&mut self, now: Instant) -> Option<String> {
+            let open = self.flow.as_mut().is_none_or(Flow::open);
+            let at = self.queue.iter().position(|item| open || matches!(item, Item::Line(_)))?;
+            match self.queue.remove(at)? {
+                Item::Line(line) => {
+                    self.bytes -= line.len();
+                    Some(line)
+                }
+                Item::Term(id) => {
+                    let Some(term) = self.terms.get_mut(&id) else { return self.next(now) };
+                    let data = base64::engine::general_purpose::STANDARD.encode(term.take(now));
+                    if term.bytes > 0 {
+                        self.queue.push_back(Item::Term(id.clone()));
+                    } else {
+                        self.terms.remove(&id);
+                    }
+                    self.bulk("term.output", json!({ "id": id, "data": data }), now)
+                }
+                Item::Frame => {
+                    let frame = self.frame.take()?;
+                    self.bulk("browser.frame", frame, now)
+                }
+            }
+        }
+
+        fn bulk(&mut self, method: &str, mut params: Value, now: Instant) -> Option<String> {
+            if let Some(flow) = &mut self.flow {
+                let bytes = params["data"].as_str().map_or(0, str::len) + 100;
+                params["n"] = json!(flow.went(bytes, now));
+            }
+            Some(format!("{}\n", json!({ "jsonrpc": "2.0", "method": method, "params": params })))
+        }
+    }
+
+    static OUT: LazyLock<Mutex<Out>> = LazyLock::new(Mutex::default);
+    static MOVED: Condvar = Condvar::new();
+
+    fn change(put: impl FnOnce(&mut Out)) {
+        let mut out = OUT.lock().unwrap();
+        put(&mut out);
+        if !std::mem::replace(&mut out.started, true) {
+            std::thread::spawn(write);
+        }
+        MOVED.notify_all();
+    }
+
+    fn write() {
+        let mut out = OUT.lock().unwrap();
+        loop {
+            let Some(line) = out.next(Instant::now()) else {
+                out = MOVED.wait(out).unwrap();
+                continue;
+            };
+            out.writing = true;
+            drop(out);
+            let mut stdout = std::io::stdout().lock();
+            let _ = stdout.write_all(line.as_bytes()).and_then(|_| stdout.flush());
+            drop(stdout);
+            out = OUT.lock().unwrap();
+            out.writing = false;
+            MOVED.notify_all();
+        }
+    }
+
+    pub fn line(message: &Value) {
+        let line = format!("{message}\n");
+        drop(MOVED.wait_while(OUT.lock().unwrap(), |out| out.bytes > FULL).unwrap());
+        change(|out| {
+            out.bytes += line.len();
+            out.queue.push_back(Item::Line(line));
+        });
+    }
+
+    fn paced() -> bool {
+        OUT.lock().unwrap().flow.is_some()
+    }
+
+    /// 终端的输出（`{ id, data }`）
+    pub fn terminal(params: &Value) {
+        let data = params["data"].as_str().and_then(|data| base64::engine::general_purpose::STANDARD.decode(data).ok());
+        let (true, Some(id), Some(data)) = (paced(), params["id"].as_str(), data) else {
+            return crate::event("term.output", params.clone());
+        };
+        change(|out| {
+            if !out.terms.contains_key(id) {
+                out.queue.push_back(Item::Term(id.to_string()));
+            }
+            out.terms.entry(id.to_string()).or_default().push(data, Instant::now());
+        });
+    }
+
+    /// 不看了、重新接：排着的不要了
+    pub fn forget(id: &str) {
+        change(|out| {
+            out.terms.remove(id);
+            out.queue.retain(|item| !matches!(item, Item::Term(other) if other == id));
+        });
+    }
+
+    /// 网页的一张画面
+    pub fn frame(params: &Value) {
+        if !paced() {
+            return crate::event("browser.frame", params.clone());
+        }
+        change(|out| {
+            if out.frame.replace(params.clone()).is_none() {
+                out.queue.push_back(Item::Frame);
+            }
+        });
+    }
+
+    /// 客户端说的里有没有给这里的：握手带没带 `flow`（还要接着处理），收到多少了
+    pub fn heard(message: &Value) -> bool {
+        match message["method"].as_str() {
+            Some("hello") if message["params"]["features"].as_array().is_some_and(|all| all.iter().any(|feature| feature == "flow")) => {
+                change(|out| out.flow = Some(Flow::new()));
+                false
+            }
+            Some("flow.got") => {
+                change(|out| {
+                    if let (Some(flow), Some(count)) = (&mut out.flow, message["params"]["n"].as_u64()) {
+                        flow.got(count.min(flow.sent), Instant::now());
+                    }
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 要退出了：普通消息写完再走
+    pub fn finish() {
+        let lines = |out: &mut Out| out.writing || out.queue.iter().any(|item| matches!(item, Item::Line(_)));
+        drop(MOVED.wait_while(OUT.lock().unwrap(), lines).unwrap());
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// 一条慢线：每秒 rate 字节、单程 way；那头收到就回。终端一直刷屏，看落后多少、普通消息等多久
+        fn run(rate: f64, way: Duration, flood: usize) -> (Duration, Duration, usize) {
+            let start = Instant::now();
+            let mut out = Out { flow: Some(Flow::new()), ..Default::default() };
+            let (mut free, mut flying) = (start, VecDeque::<(Instant, u64, Option<Instant>)>::new());
+            let mut backs = VecDeque::<(Instant, u64)>::new();
+            let (mut late, mut wait, mut seen) = (Duration::ZERO, Duration::ZERO, 0);
+            for step in 0..10_000u32 {
+                let now = start + Duration::from_millis(step as u64);
+                let settled = step > 4000;
+                if step % 12 == 0 {
+                    // 每行写着是什么时候的
+                    let line = format!("{step:07}{}\n", "x".repeat(72));
+                    if !out.terms.contains_key("T") {
+                        out.queue.push_back(Item::Term("T".into()));
+                    }
+                    out.terms.entry("T".into()).or_default().push(line.repeat(flood / 80).into_bytes(), now);
+                }
+                if step % 500 == 0 {
+                    out.bytes += 100;
+                    out.queue.push_back(Item::Line(format!("{:99}\n", step)));
+                }
+                while let Some((at, count)) = backs.front().copied().filter(|(at, _)| *at <= now) {
+                    backs.pop_front();
+                    out.flow.as_mut().unwrap().got(count, at);
+                }
+                // 管道里最多积 2 MB
+                while free < now + Duration::from_secs_f64(2e6 / rate)
+                    && let Some(line) = out.next(now)
+                {
+                    free = free.max(now) + Duration::from_secs_f64(line.len() as f64 / rate);
+                    let there = free + way;
+                    match serde_json::from_str::<Value>(&line) {
+                        Ok(message) if message["method"] == "term.output" => {
+                            let data =
+                                base64::engine::general_purpose::STANDARD.decode(message["params"]["data"].as_str().unwrap()).unwrap();
+                            let text = String::from_utf8(data).unwrap();
+                            let made = text.lines().rev().find(|line| line.len() == 79).and_then(|line| line[..7].parse::<u64>().ok());
+                            if let (true, Some(made)) = (settled, made) {
+                                late = late.max(there - (start + Duration::from_millis(made)));
+                            }
+                            seen += text.lines().count();
+                            flying.push_back((there + way, message["params"]["n"].as_u64().unwrap(), None));
+                        }
+                        _ if settled => wait = wait.max(there - now),
+                        _ => {}
+                    }
+                }
+                while let Some((at, count, _)) = flying.front().copied().filter(|(at, ..)| *at <= now) {
+                    flying.pop_front();
+                    backs.push_back((at, count));
+                }
+            }
+            (late, wait, seen)
+        }
+
+        #[test]
+        fn a_slow_line_stays_current() {
+            // 250 KB/s、来回 200 毫秒，刷屏每秒约 5 MB
+            let (late, wait, _) = run(250e3, Duration::from_millis(100), 64 * 1024);
+            assert!(late < Duration::from_millis(2000) && wait < Duration::from_millis(500), "落后 {late:?}，别的消息等 {wait:?}");
+            // 快的：一行不跳
+            let (late, wait, seen) = run(200e6, Duration::from_millis(5), 64 * 1024);
+            assert!(late < Duration::from_millis(200) && wait < Duration::from_millis(100), "落后 {late:?}，别的消息等 {wait:?}");
+            assert!(seen >= 10_000 / 12 * (64 * 1024 / 80), "{seen}");
+        }
+    }
 }
 
 /// EDITH_FRIDAY_TRACE=1：每个请求、每个事件都记一行（标准错误；出错的请求总是记）
@@ -2986,10 +3347,13 @@ fn terminal_request(method: &str, params: &Value) -> Reply {
         other => return Err((-32601, format!("这一版的 EDITH 网关没有 {other}"))),
     };
     let mut request = json!({ "id": id });
-    for key in ["data", "cols", "rows"] {
+    for key in ["data", "cols", "rows", "most"] {
         if !params[key].is_null() {
             request[key] = params[key].clone();
         }
+    }
+    if matches!(method, "term.attach" | "term.detach") {
+        outbox::forget(&id);
     }
     let reply = forward(target, request)?;
     Ok(if method == "term.attach" { reply } else { json!({}) })
@@ -6180,7 +6544,7 @@ fn serve_request(client: &str, method: &str, params: &Value) -> Reply {
                     let command = params.get("command").and_then(Value::as_str);
                     pty::open(id, session, &cwd, size("cols", 80), size("rows", 24), command, client)
                 }
-                "terminals.attach" => pty::attach(id, client),
+                "terminals.attach" => pty::attach(id, client, params["most"].as_u64().map(|most| most as usize)),
                 "terminals.detach" => pty::detach(id, client),
                 "terminals.write" => {
                     let data = params.get("data").and_then(Value::as_str).unwrap_or("");
@@ -6661,13 +7025,14 @@ fn on_hub_message(hub: &Arc<Brain>, message: Value) {
     let method = message.get("method").and_then(Value::as_str);
     match method {
         // 终端：接着的有输出（原样转）、开了关了（全部终端）
-        Some("terminal.output") => event("term.output", message["params"].clone()),
+        Some("terminal.output") => outbox::terminal(&message["params"]),
         Some("terminals") => {
             STATE.lock().unwrap().terminals = message["params"]["terminals"].as_array().cloned().unwrap_or_default();
             event("terminals", terminals_state());
         }
         // 浏览器：看着的标签的画面、下载（原样转）、标签变了（全部标签）
-        Some("browser.frame" | "browser.download") => event(method.unwrap_or(""), message["params"].clone()),
+        Some("browser.frame") => outbox::frame(&message["params"]),
+        Some("browser.download") => event("browser.download", message["params"].clone()),
         // 智能体请用户在浏览器里做件事：客户端弹出那张卡片（会话 id 换成 Friday 的大写）
         Some("browser.handOver") => {
             let mut params = message["params"].clone();
@@ -42440,10 +42805,15 @@ mod pty {
     }
 
     /// 接上：之后的输出推给它；回最近的输出和现在的大小
-    pub fn attach(id: &str, watcher: &str) -> Result<Value, String> {
+    /// most：最多回多少（线路慢的客户端给，从一行的开头起）
+    pub fn attach(id: &str, watcher: &str, most: Option<usize>) -> Result<Value, String> {
         let terminal = find(id)?;
         terminal.watchers.lock().unwrap().insert(watcher.to_string());
-        let data: Vec<u8> = terminal.output.lock().unwrap().iter().copied().collect();
+        let mut data: Vec<u8> = terminal.output.lock().unwrap().iter().copied().collect();
+        if let Some(cut) = most.and_then(|most| data.len().checked_sub(most)).filter(|cut| *cut > 0) {
+            let line = data[cut..].iter().position(|byte| *byte == b'\n').map_or(0, |at| at + 1);
+            data.drain(..cut + line);
+        }
         let (cols, rows) = *terminal.size.lock().unwrap();
         Ok(json!({ "data": base64(&data), "cols": cols, "rows": rows }))
     }
@@ -42805,7 +43175,7 @@ mod pty {
             open(&id, "s1", &dir, 80, 24, Some("echo edith-$((40+2))"), "nobody").unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let replay = loop {
-                let replay = attach(&id, "nobody").unwrap();
+                let replay = attach(&id, "nobody", None).unwrap();
                 let data = {
                     use base64::Engine;
                     base64::engine::general_purpose::STANDARD.decode(replay["data"].as_str().unwrap()).unwrap()
@@ -42826,7 +43196,7 @@ mod pty {
         fn output_until(id: &str, needle: &str, seconds: u64) -> String {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
             loop {
-                let replay = attach(id, "nobody").unwrap();
+                let replay = attach(id, "nobody", None).unwrap();
                 let data = {
                     use base64::Engine;
                     base64::engine::general_purpose::STANDARD.decode(replay["data"].as_str().unwrap()).unwrap()
@@ -46069,7 +46439,7 @@ fn main() {
         }
         match serde_json::from_str::<Value>(&line) {
             // 客户端设备：反向请求的回复、device.* 通知直接转给常驻那份
-            Ok(message) if devices_message(&message) => {}
+            Ok(message) if outbox::heard(&message) || devices_message(&message) => {}
             Ok(message) => {
                 let _ = sender.send(message);
             }
@@ -46079,6 +46449,7 @@ fn main() {
     // 输入完了：还没回的回完再走。客户端走了网关就退出，大脑照常干活（在等的批准它会等下一个连上来的）
     drop(sender);
     let _ = worker.join();
+    outbox::finish();
 }
 
 #[cfg(test)]
