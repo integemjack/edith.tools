@@ -1395,7 +1395,12 @@ fn storage_moves_there_and_back() {
             use std::io::Write;
             let mut lines = 0;
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let Ok(mut file) = std::fs::File::options().create(lines == 0).append(true).open(&log) else { break };
+                let mut file = match std::fs::File::options().create(lines == 0).append(true).open(&log) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                    // Windows 上正被复制着时打不开：过一会儿再写
+                    Err(_) => continue,
+                };
                 file.write_all(b"x\n").unwrap();
                 lines += 1;
             }

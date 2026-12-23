@@ -32923,15 +32923,18 @@ mod assistant {
             let channel = channel_of(source);
             let chat = crate::channels::last_chat(channel);
             let mut current = REPLY.lock().unwrap();
-            if current.turn == turn {
+            let begun = current.turn == turn;
+            if begun {
                 current.source = source.to_string();
             }
             // 正在回这个渠道的另一句：那句还回它那边，到这句开始时再换
-            if current.turn == turn || channel_of(&current.source) != channel {
+            if begun || channel_of(&current.source) != channel {
                 crate::channels::reply_to(channel, &chat);
             }
-            drop(current);
-            SOURCES.lock().unwrap().insert(turn.clone(), (source.to_string(), chat));
+            // 还拿着 REPLY 时就记：不然这一轮正好在这当口开始，查不到从哪来，当成电脑上说的，聊天里收不到回复
+            if !begun {
+                SOURCES.lock().unwrap().insert(turn.clone(), (source.to_string(), chat));
+            }
         }
         // 聊天工具里的语音消息引起的这一轮：回完再发一条语音（设置「语音消息用语音回」）
         if spoken && !turn.is_empty() && disposition != "noted" {
@@ -33025,9 +33028,9 @@ mod assistant {
     fn on_own_event(turn: &str, kind: &str, data: &Value) {
         match kind {
             "turn.started" => {
+                let mut reply = REPLY.lock().unwrap();
                 let (source, chat) = SOURCES.lock().unwrap().remove(turn).unwrap_or_else(|| ("desktop".into(), String::new()));
                 crate::channels::reply_to(channel_of(&source), &chat);
-                let mut reply = REPLY.lock().unwrap();
                 reply.turn = turn.to_string();
                 reply.source = source;
                 reply.entry = None;

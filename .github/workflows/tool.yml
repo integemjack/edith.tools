@@ -138,7 +138,7 @@ jobs:
       - name: Test
         if: matrix.test
         run: |
-          if [ -n "${{ matrix.zig }}" ]; then cargo test --locked --release $FEATURES; else cargo test --locked --release --target "$TARGET" $FEATURES; fi
+          if [ -n "${{ matrix.zig }}" ]; then cargo test --locked --release --no-fail-fast $FEATURES; else cargo test --locked --release --no-fail-fast --target "$TARGET" $FEATURES; fi
 
       - name: Build
         run: $BUILD --locked --release --target "$BUILD_TARGET" $FEATURES
