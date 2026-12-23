@@ -4259,6 +4259,66 @@ fn starts_after_a_reboot() {
     assert_eq!(std::fs::read_to_string(&table).unwrap(), "0 3 * * * backup\n");
 }
 
+/// 别的客户端（桌面端）改了会话：大脑推 changed，Friday 这边跟着变；Friday 改的（网关自己写进存档、friday.json）说给大脑，别的客户端好跟着变
+#[test]
+fn changes_made_elsewhere_reach_friday_and_back() {
+    let home = scratch("friday-elsewhere");
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    write_session(&home, &work);
+    let file = home.join("projects").join("work-12345678").join("sessions").join(format!("{SESSION}.jsonl"));
+    let brain = FakeBrain::new();
+    register(&home, &brain, &work);
+    let mut client = Client::start(&home, &work);
+    let hello = client.send("hello", json!({ "protocol": 1 }));
+    let mut link = brain.accept(15).unwrap();
+    let answer = link.handshake(json!({ "name": "EDITH", "version": "test" }));
+    assert_eq!(answer["receives"], json!(["*", "changed"]), "{answer}");
+    let answer = |link: &mut Link, method: &str, result: Value| {
+        let request = link.wait_for(10, |message| message["method"] == method).unwrap_or_else(|| panic!("没来问 {method}"));
+        reply(link, &request, result);
+        request["params"].clone()
+    };
+    answer(&mut link, "sessions.list", json!([]));
+    answer(&mut link, "agents.list", json!([]));
+    client.reply(hello);
+    client.request("conversation.subscribe", json!({ "id": SESSION }));
+
+    // 改名
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    text.push_str(&format!("{}\n", json!({ "type": "title", "title": "桌面端改的" })));
+    std::fs::write(&file, text).unwrap();
+    client.backlog.clear();
+    push(&mut link, SESSION, "", "changed", json!({ "what": "list", "by": "desktop" }));
+    answer(&mut link, "sessions.list", json!([{ "id": SESSION }]));
+    client.event("conversation", |params| params["conversation"]["title"] == "桌面端改的");
+    // 排着的：加上，拿掉
+    push(&mut link, SESSION, "", "changed", json!({ "what": "list", "by": "desktop" }));
+    answer(&mut link, "sessions.list", json!([{ "id": SESSION, "queue": [{ "turn": "q1", "text": "桌面端排的" }] }]));
+    let runtime = client.event("runtime", |params| params["runtime"]["queue"][0]["text"] == "桌面端排的");
+    assert_eq!(runtime["params"]["runtime"]["generating"], false, "没在干活：{runtime}");
+    push(&mut link, SESSION, "", "changed", json!({ "what": "list", "by": "desktop" }));
+    answer(&mut link, "sessions.list", json!([{ "id": SESSION }]));
+    client.event("runtime", |params| params["runtime"]["queue"] == json!([]));
+
+    // Friday 改的
+    for (method, params, what) in [
+        ("conversation.rename", json!({ "id": SESSION, "title": "Friday 改的" }), "list"),
+        ("conversation.setPinned", json!({ "id": SESSION, "pinned": true }), "list"),
+        ("runner.setPermissionMode", json!({ "conversationID": SESSION, "mode": "plan" }), "prefs"),
+    ] {
+        let sent = client.send(method, params);
+        assert_eq!(answer(&mut link, "sessions.touch", json!({})), json!({ "id": SESSION, "what": what }), "{method}");
+        client.reply(sent);
+    }
+
+    // 删了
+    std::fs::remove_file(&file).unwrap();
+    client.backlog.clear();
+    push(&mut link, SESSION, "", "changed", json!({ "what": "gone", "by": "desktop" }));
+    client.event("summaries", |params| params["summaries"] == json!([]));
+}
+
 /// 大脑中途没了：做到一半的那一轮在存档旁边的 .going 里，要新大脑读这段会话才接进去。断了、打开这段会话时网关都去叫一声，
 /// 不然用户刚说的那句在 Friday 里看着像没了；派出去的子智能体也算停了，不一直转圈
 #[test]

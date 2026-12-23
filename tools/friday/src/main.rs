@@ -4191,12 +4191,17 @@ fn handle_brain_message(brain: &Arc<Brain>, message: Value) {
                 "capability": { "title": "Friday 客户端", "version": VERSION, "description": "经 edith-friday 连进来的 Friday（Qt / Swift）" },
                 "senses": [{ "kind": "user", "description": "Friday 里打的字" }],
                 "actions": [],
-                "receives": ["*"],
+                "receives": ["*", "changed"],
                 "sessions": "all",
                 "approves": true,
                 "asks": true,
                 "secrets": true,
             }}));
+        }
+        (Some("event"), None) if message["params"]["type"] == "changed" => {
+            // 要回头问大脑，不能占着读的线程
+            let brain = brain.clone();
+            std::thread::spawn(move || on_changed_elsewhere(&brain, &message["params"]));
         }
         (Some("event"), None) => on_brain_event(&message["params"]),
         (Some("approve.cancel" | "question.cancel" | "secret.cancel"), None) => on_approve_cancel(&message["params"]),
@@ -4328,6 +4333,61 @@ fn disconnected(brain: &Arc<Brain>) {
     }
 }
 
+/// 大脑那边排着的话（sessions.list 的一行）和手里的对上：别的客户端排的加上，拿掉了的去掉
+fn take_queue(row: &Value) {
+    let id = row["id"].as_str().unwrap_or("").to_string();
+    let entries: Vec<&Value> = row["queue"].as_array().into_iter().flatten().collect();
+    let mut state = STATE.lock().unwrap();
+    let state = &mut *state;
+    if entries.is_empty() && !state.queued.contains_key(&id) {
+        return;
+    }
+    let queue = state.queued.entry(id).or_default();
+    let turns = &mut state.queued_turns;
+    let before = queue.len();
+    queue.retain(|item| {
+        let known = item["id"].as_str().and_then(|item| turns.get(item));
+        known.is_none_or(|turn| entries.iter().any(|entry| entry["turn"] == turn.as_str()))
+    });
+    let mut moved = queue.len() != before;
+    for entry in entries {
+        let turn = entry["turn"].as_str().unwrap_or("").to_string();
+        if turn.is_empty() || turns.values().any(|known| *known == turn) {
+            continue;
+        }
+        let item = uuid::Uuid::new_v4().to_string().to_uppercase();
+        queue.push(json!({ "id": item, "text": entry["text"], "attachments": [], "createdAt": iso(SystemTime::now()) }));
+        turns.insert(item, turn);
+        moved = true;
+    }
+    if moved {
+        state.queue_revision += 1;
+    }
+}
+
+/// 别的客户端（桌面端、另一个 Friday）改了会话：改名、置顶、排着的、换分支、删掉
+fn on_changed_elsewhere(brain: &Brain, params: &Value) {
+    let id = params["session"].as_str().unwrap_or("").to_string();
+    if params["data"]["what"] == "gone" {
+        let mut state = STATE.lock().unwrap();
+        state.subscribed.remove(&id);
+        state.queued.remove(&id);
+        state.agents.retain(|_, agent| agent.session() != id);
+    } else if let Ok(rows) = brain.request("sessions.list", json!({}), Duration::from_secs(10))
+        && let Some(row) = rows.as_array().and_then(|rows| rows.iter().find(|row| row["id"] == json!(id)))
+    {
+        take_queue(row);
+    }
+    changed(&id, true);
+}
+
+/// 网关自己写进存档、friday.json 的（EDITH 不知道）：连着那段会话的大脑就说一声，别的客户端好跟着变。旧版的 EDITH 不认，不管它
+fn tell_others(session: &Stored, what: &str) {
+    if let Some(brain) = connected_brain(session) {
+        let _ = brain.request("sessions.touch", json!({ "id": session.id, "what": what }), Duration::from_secs(5));
+    }
+}
+
 /// 连上并记下一个大脑，再看它有哪些会话在干活（后连上来的接着显示）
 fn attach_brain(entry: &Value, wait: Duration) -> Result<Arc<Brain>, String> {
     let brain = connect_brain(entry, wait)?;
@@ -4354,23 +4414,8 @@ fn attach_brain(entry: &Value, wait: Duration) -> Result<Arc<Brain>, String> {
         state.live.entry(id.clone()).or_insert(fresh);
         state.generating.insert(id.clone());
     }
-    // 排着的（别的客户端排的、连上之前排的）
-    {
-        let mut state = STATE.lock().unwrap();
-        for session in listed.as_array().into_iter().flatten() {
-            let id = session["id"].as_str().unwrap_or("").to_string();
-            for entry in session["queue"].as_array().into_iter().flatten() {
-                let turn = entry["turn"].as_str().unwrap_or("").to_string();
-                if turn.is_empty() || state.queued_turns.values().any(|known| *known == turn) {
-                    continue;
-                }
-                let item_id = uuid::Uuid::new_v4().to_string().to_uppercase();
-                let item = json!({ "id": item_id, "text": entry["text"], "attachments": [], "createdAt": iso(SystemTime::now()) });
-                state.queued.entry(id.clone()).or_default().push(item);
-                state.queued_turns.insert(item_id, turn);
-                state.queue_revision += 1;
-            }
-        }
+    for session in listed.as_array().into_iter().flatten() {
+        take_queue(session);
     }
     // 它的子智能体（在跑的、这个进程里跑过的）：Agent 树、卡片里的运行记录接着显示；旧版的 EDITH 没有 agents.list
     let agents = brain.request("agents.list", json!({}), Duration::from_secs(10)).unwrap_or_default();
@@ -5123,6 +5168,7 @@ fn branch_off(brain: &Brain, session: &Stored, replacing: &str) -> Result<(), (i
     paths.push((archive.clone(), main));
     META.set_branches(&session.id, next, &paths);
     META.move_with_branch(&session.id, &archive, None);
+    tell_others(session, "history");
     Ok(())
 }
 
@@ -5148,6 +5194,7 @@ fn select_branch(session: &Stored, child: &str) -> Reply {
         paths.into_iter().map(|(id, rank)| if id == picked.archive.id { (archive.clone(), main) } else { (id, rank) }).collect();
     META.set_branches(&session.id, picked.rank, &paths);
     META.move_with_branch(&session.id, &archive, Some(&picked.archive.id));
+    tell_others(session, "history");
     changed(&session.id, true);
     Ok(json!({}))
 }
@@ -5215,6 +5262,7 @@ fn fork(params: &Value) -> Reply {
     if let Some(path) = stored_session(&id).and_then(|stored| stored.path) {
         append_title(&path, &title);
     }
+    tell_others(&Stored { id: id.clone(), ..session.clone() }, "list");
     for key in ["permissionMode", "thinking", "teamMode"] {
         if let Some(value) = META.setting(&session.id, key) {
             META.set_setting(&id, key, &value);
@@ -5359,12 +5407,14 @@ fn handle(method: &str, params: &Value) -> Reply {
                 Some(path) => append_title(path, &title),
                 None => META.set_blank(&session.id, &session.cwd, &title),
             }
+            tell_others(&session, "list");
             changed(&session.id, true);
             Ok(json!({}))
         }
         "conversation.setPinned" => {
             let session = session_param(params, "id")?;
             META.set_pinned(&session.id, params["pinned"].as_bool().unwrap_or(false));
+            tell_others(&session, "list");
             changed(&session.id, true);
             Ok(json!({}))
         }
@@ -5554,6 +5604,9 @@ fn handle(method: &str, params: &Value) -> Reply {
             };
             if let Some(value) = value {
                 META.set_setting(&id, key, value);
+                if let Some(session) = find_session(&id) {
+                    tell_others(&session, "prefs");
+                }
             }
             changed(&id, true);
             Ok(json!({}))
