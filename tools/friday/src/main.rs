@@ -29943,6 +29943,18 @@ mod assistant {
         unreported: bool,
     }
 
+    impl Track {
+        /// 这一轮还没完：在跑、等确认、等额度、做到一半停下来问用户（一轮做完了、最后在问的有简报，不算）
+        fn busy(&self) -> bool {
+            matches!(self.status.as_str(), "running" | "approval" | "quota") || self.asking()
+        }
+
+        /// 做到一半停下来问用户、要密钥
+        fn asking(&self) -> bool {
+            self.status == "question" && self.brief.is_none()
+        }
+    }
+
     struct Board {
         tracks: HashMap<String, Track>,
         /// 客户端前台正在看的会话：它们的事件只上状态板
@@ -30057,10 +30069,8 @@ mod assistant {
     }
 
     fn line_of(track: &Track) -> String {
-        if track.status == "running"
-            && let Some((title, summary)) = &track.tool
-        {
-            return format!("{title} {summary}");
+        if let Some((title, summary)) = track.tool.as_ref().filter(|_| track.status == "running" || track.asking()) {
+            return if track.asking() { summary.clone() } else { format!("{title} {summary}") };
         }
         if let Some(approval) = track.approvals.first().filter(|_| track.status == "approval") {
             return format!("{} {}", text(approval, "title"), text(approval, "summary"));
@@ -30820,7 +30830,7 @@ mod assistant {
                 return Some(format!("没发：{label} 在等额度，恢复后它会自己接着做，不用发"));
             }
             let last = track.brief.as_ref().map(|brief| text(brief, "finishedAt")).unwrap_or("");
-            if matches!(track.status.as_str(), "running" | "approval" | "quota") || last != finished.finished_at {
+            if track.busy() || last != finished.finished_at {
                 return Some(format!("没发：{label} 已经又开了一轮（用户自己接着说了，或者有了新的结果）。等它这一轮的回执再看"));
             }
         }
@@ -31043,7 +31053,7 @@ mod assistant {
             settle_question(&mut item, "closed", "那段会话不在了");
             return Err("那段会话不在了".into());
         };
-        if matches!(track.status.as_str(), "running" | "approval" | "quota") {
+        if track.busy() {
             settle_question(&mut item, "closed", "它已经接着做别的了");
             return Err("它已经接着做别的了".into());
         }
@@ -31301,7 +31311,15 @@ mod assistant {
                 with_track(session, |track| {
                     track.last_event = Some(Instant::now());
                     resume_from_quota(track);
-                    let summary = ["path", "command", "url", "query", "task"].iter().find_map(|key| arguments[*key].as_str()).unwrap_or("");
+                    let mut summary =
+                        ["path", "command", "url", "query", "task"].iter().find_map(|key| arguments[*key].as_str()).unwrap_or("");
+                    if asks_user(&name) {
+                        track.status = "question".into();
+                        summary = ["name", "question"]
+                            .iter()
+                            .find_map(|key| arguments[*key].as_str())
+                            .unwrap_or(text(&arguments["questions"][0], "question"));
+                    }
                     match name.as_str() {
                         "write_file" | "edit_file" => {
                             track.files.insert(summary.to_string());
@@ -31322,6 +31340,10 @@ mod assistant {
                 with_track(session, |track| {
                     track.last_event = Some(Instant::now());
                     resume_from_quota(track);
+                    // 答了（或者跳过、不等了）：接着跑
+                    if asks_user(text(data, "name")) && track.asking() {
+                        track.status = "running".into();
+                    }
                     track.tool = None;
                     if failed {
                         track.failed += 1;
@@ -31415,7 +31437,11 @@ mod assistant {
         }
     }
 
-    /// 在跑的好一阵没动静（ASSISTANT.md §4.1：300 秒；有工具在跑时 15 分钟）：报一次「卡住了」
+    /// 停下来等用户答的工具：几个选项的提问、要一个密钥
+    fn asks_user(tool: &str) -> bool {
+        matches!(tool, "ask_user" | "request_secret")
+    }
+
     /// 等额度的会话又有了动静（额度恢复、接着做了）：回到在跑
     fn resume_from_quota(track: &mut Track) {
         if track.status == "quota" {
@@ -31423,6 +31449,7 @@ mod assistant {
         }
     }
 
+    /// 在跑的好一阵没动静（ASSISTANT.md §4.1：300 秒；有工具在跑时 15 分钟）：报一次「卡住了」
     fn check_stalled() {
         let stalled: Vec<(String, Track)> = {
             let mut board = BOARD.lock().unwrap();
@@ -32193,7 +32220,7 @@ mod assistant {
                     mention(&session);
                     return (true, offer_continue(&session, &label, &words, extra, &source));
                 }
-                let busy = track.status == "running" || track.status == "approval";
+                let busy = track.busy();
                 let urgency = if argument("urgency") == "interject" { "interject" } else { "queue" };
                 let directory = if track.cwd.is_empty() { crate::default_directory() } else { track.cwd.clone() };
                 // 先记（它那一轮的「开始」可能比 sense 的回话先到），没发成再改回去
@@ -32311,7 +32338,7 @@ mod assistant {
                         }
                         mention(&session);
                         set_permission_mode(&session, &mode);
-                        let running = track.status == "running" || track.status == "approval";
+                        let running = track.busy();
                         (true, format!("{short} 的权限改成了 {mode}{}", if running { "（它这一轮做完后生效）" } else { "" }))
                     }
                     "delete" => {
@@ -32491,7 +32518,10 @@ mod assistant {
         let mut saved = crate::read_json_file(&path).as_object().cloned().unwrap_or_default();
         let known = defaults();
         for (key, value) in changes {
-            if known.get(key).is_some() || ["brainEngineID", "writerEngineID", "textEngineID", "sessionEngineID", "sessionTeamMode", "sessionThinking"].contains(&key.as_str()) {
+            if known.get(key).is_some()
+                || ["brainEngineID", "writerEngineID", "textEngineID", "sessionEngineID", "sessionTeamMode", "sessionThinking"]
+                    .contains(&key.as_str())
+            {
                 saved.insert(key.clone(), value.clone());
             }
         }
@@ -32559,7 +32589,7 @@ mod assistant {
             })
             .cloned()
             .collect();
-        let mut message = words.to_string();
+        let mut message = crate::channels::for_brain(words);
         if !attachments.is_empty() {
             message += &format!("\n\n[附件]\n{}", attachments.iter().map(|path| format!("- {path}")).collect::<Vec<_>>().join("\n"));
         }
@@ -32740,8 +32770,10 @@ mod assistant {
             (title, model) if title.is_empty() || title == model => model.to_string(),
             (title, model) => format!("{model} · {title}"),
         };
-        let names: Vec<Vec<String>> =
-            all.iter().map(|engine| vec![text(engine, "model").into(), text(engine, "title").into(), named(engine), text(engine, "id").into()]).collect();
+        let names: Vec<Vec<String>> = all
+            .iter()
+            .map(|engine| vec![text(engine, "model").into(), text(engine, "title").into(), named(engine), text(engine, "id").into()])
+            .collect();
         let unknown = |wanted: &str| format!("没认出「{wanted}」：发 /model 看能选的，编号、名字都行。");
         if argument.starts_with('#') {
             let (tag, wanted) = argument.split_once(char::is_whitespace).map_or((argument, ""), |(tag, wanted)| (tag, wanted.trim()));
@@ -32776,8 +32808,10 @@ mod assistant {
 
     /// /mode：派不派子智能体（EDITH 只有这两种）
     pub fn mode_command(argument: &str) -> String {
-        const MODES: [(&str, &str, &str); 2] =
-            [("delegatesHeavy", "需要时派", "自己做，活大、能分头做时派子智能体"), ("ultra", "工作流", "先定好流程交给子智能体，做完验收，不合格打回")];
+        const MODES: [(&str, &str, &str); 2] = [
+            ("delegatesHeavy", "需要时派", "自己做，活大、能分头做时派子智能体"),
+            ("ultra", "工作流", "先定好流程交给子智能体，做完验收，不合格打回"),
+        ];
         let saved = text(&config(), "sessionTeamMode").to_string();
         let now = crate::team_mode(&saved).unwrap_or_else(crate::default_team_mode);
         match argument {
@@ -32790,7 +32824,12 @@ mod assistant {
                 remember("sessionTeamMode", "");
                 "好了：以后替你开的会话跟新对话一样。".into()
             }
-            wanted => match choice(wanted, &MODES.map(|(raw, name, _)| vec![name.into(), raw.into(), if raw == "ultra" { "workflow".into() } else { "delegate".into() }])) {
+            wanted => match choice(
+                wanted,
+                &MODES.map(|(raw, name, _)| {
+                    vec![name.into(), raw.into(), if raw == "ultra" { "workflow".into() } else { "delegate".into() }]
+                }),
+            ) {
                 Some(i) => {
                     remember("sessionTeamMode", MODES[i].0);
                     format!("好了：以后替你开的会话用「{}」，已经开着的不变。", MODES[i].1)
@@ -32828,12 +32867,18 @@ mod assistant {
                 remember("sessionThinking", "");
                 "好了：以后替你开的会话跟新对话一样。".into()
             }
-            wanted => match choice(wanted.trim_end_matches(['闭', '启']), &levels.iter().map(|level| vec![name(level).to_string(), level.to_string()]).collect::<Vec<_>>()) {
+            wanted => match choice(
+                wanted.trim_end_matches(['闭', '启']),
+                &levels.iter().map(|level| vec![name(level).to_string(), level.to_string()]).collect::<Vec<_>>(),
+            ) {
                 Some(i) => {
                     remember("sessionThinking", levels[i]);
                     format!("好了：以后替你开的会话思考用「{}」，已经开着的不变。", name(levels[i]))
                 }
-                None => format!("没认出「{wanted}」：{model} 能调的是 {}。", levels.iter().map(|level| name(level)).collect::<Vec<_>>().join(" / ")),
+                None => format!(
+                    "没认出「{wanted}」：{model} 能调的是 {}。",
+                    levels.iter().map(|level| name(level)).collect::<Vec<_>>().join(" / ")
+                ),
             },
         }
     }
@@ -32865,17 +32910,13 @@ mod assistant {
                     params["attachments"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
                 let (words, source) = (params["text"].as_str().unwrap_or(""), params["source"].as_str().unwrap_or("desktop"));
                 // 打的是命令：不经过大脑直接答（助手关着也行），问的、答的都记在这页
-                let words = match crate::channels::page_command(words) {
-                    Ok(words) => words,
-                    Err(answer) => {
-                        let item = command_input(words, source);
-                        let source = source.to_string();
-                        std::thread::spawn(move || command_reply(&answer(), &source));
-                        return Ok(json!({ "entry": item }));
-                    }
-                };
-                say(&words, source, &attachments)
-                    .map(|entry| json!({ "entry": entry }))
+                if let Some(answer) = crate::channels::page_command(words) {
+                    let item = command_input(words, source);
+                    let source = source.to_string();
+                    std::thread::spawn(move || command_reply(&answer(), &source));
+                    return Ok(json!({ "entry": item }));
+                }
+                say(words, source, &attachments).map(|entry| json!({ "entry": entry }))
             }
             "assistant.stop" => {
                 if let Some(id) = session_id()
@@ -32929,7 +32970,9 @@ mod assistant {
             method if method.starts_with("assistant.channels.") => crate::channels::request(method, params),
             "assistant.commands" => {
                 let all = crate::channels::page_commands();
-                Ok(json!({ "commands": all.iter().map(|(name, about)| json!({ "name": name, "description": about, "source": "assistant" })).collect::<Vec<_>>() }))
+                Ok(
+                    json!({ "commands": all.iter().map(|(name, about)| json!({ "name": name, "description": about, "source": "assistant" })).collect::<Vec<_>>() }),
+                )
             }
             "assistant.memory.list" => {
                 let items: Vec<Value> = crate::memory_items()
@@ -34742,7 +34785,9 @@ mod channels {
     /// 上面这些，加上默认工作目录里能用的命令文件（同名的算上面的）
     fn commands() -> Vec<(String, String)> {
         let own = COMMANDS.iter().map(|(name, about)| (name.to_string(), about.to_string()));
-        let files = crate::commands::all(&crate::default_directory()).into_iter().filter(|file| !COMMANDS.iter().any(|(name, _)| file.name == *name));
+        let files = crate::commands::all(&crate::default_directory())
+            .into_iter()
+            .filter(|file| !COMMANDS.iter().any(|(name, _)| file.name == *name));
         own.chain(files.map(|file| (file.name, file.description.chars().take(100).collect()))).collect()
     }
 
@@ -34759,7 +34804,9 @@ mod channels {
     }
 
     fn is_command(name: &str) -> bool {
-        name == "start" || COMMANDS.iter().any(|(known, _)| *known == name) || crate::commands::find(name, &crate::default_directory()).is_some()
+        name == "start"
+            || COMMANDS.iter().any(|(known, _)| *known == name)
+            || crate::commands::find(name, &crate::default_directory()).is_some()
     }
 
     /// 不用问助手、直接答得了的命令：答什么；要交给助手的、不认得的是 None。chat：聊天工具里发来的
@@ -34768,7 +34815,14 @@ mod channels {
             "help" | "start" => {
                 let mut lines = vec!["直接说话就是跟 Friday 的助手说：派活、问进度都行。".to_string()];
                 lines.extend(all.iter().map(|(command, description)| format!("/{command}  {description}")));
-                lines.push(if chat { "回复某条回执、或发「#短号 内容」，就直接发给那个会话。" } else { "发「#短号 内容」，就直接发给那个会话。" }.into());
+                lines.push(
+                    if chat {
+                        "回复某条回执、或发「#短号 内容」，就直接发给那个会话。"
+                    } else {
+                        "发「#短号 内容」，就直接发给那个会话。"
+                    }
+                    .into(),
+                );
                 lines.join("\n")
             }
             "status" => crate::assistant::status_summary(),
@@ -34792,22 +34846,24 @@ mod channels {
         })
     }
 
-    fn new_task(argument: &str) -> String {
-        format!("新开一个会话去做：{argument}")
+    /// 交给大脑的那句：「/new 要做的事」说成要它做什么，别的原样；记在助手页上的还是打的（同 Friday）
+    pub fn for_brain(words: &str) -> String {
+        let task = words.trim().strip_prefix('/').and_then(|body| body.split_once(char::is_whitespace));
+        match task.filter(|(name, _)| name.split('@').next() == Some("new")) {
+            Some((_, task)) => format!("新开一个会话去做：{}", task.trim()),
+            None => words.to_string(),
+        }
     }
 
-    /// 助手页里打的「/…」：直接答的回 Err(答什么，在后台线程里算)，要换句话交给助手的回 Ok；不是命令的原样
-    pub fn page_command(words: &str) -> Result<String, impl FnOnce() -> String + Send + 'static> {
+    /// 助手页里打的「/…」能直接答的：答什么（在后台线程里算）；要交给助手的、不是命令的是 None
+    pub fn page_command(words: &str) -> Option<impl FnOnce() -> String + Send + 'static> {
         let body = words.trim().strip_prefix('/').unwrap_or("");
         let (name, argument) = body.split_once(char::is_whitespace).map(|(name, rest)| (name, rest.trim())).unwrap_or((body, ""));
-        if name == "voiceprint" || !is_command(name) {
-            return Ok(words.to_string());
-        }
-        if name == "new" && !argument.is_empty() {
-            return Ok(new_task(argument));
+        if name == "voiceprint" || !is_command(name) || name == "new" && !argument.is_empty() {
+            return None;
         }
         let (name, argument) = (name.to_string(), argument.to_string());
-        Err(move || answer(&name, &argument, &page_commands(), false).unwrap_or_default())
+        Some(move || answer(&name, &argument, &page_commands(), false).unwrap_or_default())
     }
 
     /// 渠道层自己回的话（命令、绑定、收不了的消息、按钮取回的内容…）：发过去，也记成助手的一条、发没发成记回去
@@ -35297,7 +35353,7 @@ mod channels {
             "new" => {
                 LAST_CHAT.lock().unwrap().insert(id.to_string(), chat.to_string());
                 typing(id);
-                let _ = crate::assistant::say_from(&new_task(argument), id, &[]);
+                let _ = crate::assistant::say_from(words, id, &[]);
             }
             _ => return false,
         }

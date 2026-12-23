@@ -3116,13 +3116,22 @@ fn assistant_permission_switches() {
     std::fs::write(home.join("commands/看看.md"), "看看 $ARGUMENTS").unwrap();
     let names = client.request("assistant.commands", json!({}))["commands"].clone();
     let names: Vec<&str> = names.as_array().unwrap().iter().filter_map(|command| command["name"].as_str()).collect();
-    assert!(names.starts_with(&["help", "status", "sessions", "stop", "new", "model", "mode", "thinking"]) && names.contains(&"看看"), "{names:?}");
+    assert!(
+        names.starts_with(&["help", "status", "sessions", "stop", "new", "model", "mode", "thinking"]) && names.contains(&"看看"),
+        "{names:?}"
+    );
     let asked = client.request("assistant.say", json!({ "text": "/sessions" }))["entry"].clone();
     assert_eq!((asked["text"].as_str(), asked["data"]["command"].as_bool()), (Some("/sessions"), Some(true)));
     std::thread::sleep(Duration::from_millis(300));
     let entries = client.request("assistant.subscribe", json!({ "count": 1 }))["entries"].clone();
     assert!(entries[0]["kind"] == "assistant" && entries[0]["text"].as_str().unwrap_or("").contains("#5d0c"), "{entries}");
     assert!(resident.wait_for(1, |message| message["method"] == "sense").is_none(), "命令交给了大脑");
+    // 「/new 要做的事」交给大脑说成要它做什么，记的是打的
+    let said = say(&mut client, "/new 跑一遍单测", "desktop");
+    let sense = take_turn(&mut resident, "n0", "user");
+    assert!(sense["text"].as_str().unwrap_or("").starts_with("新开一个会话去做：跑一遍单测\n"), "{sense}");
+    assert_eq!(client.reply(said)["result"]["entry"]["text"], "/new 跑一遍单测");
+    finish(&mut resident, "n0");
     // 换替你开的会话怎么做；认不出的不改
     let mut told = |words: &str| {
         client.request("assistant.say", json!({ "text": words }));
@@ -3137,7 +3146,8 @@ fn assistant_permission_switches() {
     let created = resident.wait_for(10, |message| message["method"] == "sessions.create").expect("没开会话");
     let opened = created["params"]["id"].as_str().unwrap().to_string();
     reply(&mut resident, &created, json!({}));
-    let sense = resident.wait_for(10, |message| message["method"] == "sense" && message["params"]["session"] == opened.as_str()).expect("没交任务");
+    let sense =
+        resident.wait_for(10, |message| message["method"] == "sense" && message["params"]["session"] == opened.as_str()).expect("没交任务");
     let got = ["text", "team", "from"].map(|key| sense["params"][key].as_str().unwrap_or(""));
     assert_eq!((got, sense["params"]["commands"].as_bool()), (["/看看 日志", "workflow", "助手 · 原话"], Some(true)));
     reply(&mut resident, &sense, json!({ "session": opened, "disposition": "started", "turn": "n2" }));
@@ -3244,6 +3254,18 @@ fn approval_receipts_follow_the_buttons() {
     };
     let handed = |resident: &mut Link| resident.wait_for(10, |message| message["method"] == "approvals.resolve").expect("没交给大脑");
     push(&mut resident, SESSION, "t1", "turn.started", json!({ "text": "清理一下构建目录", "origin": { "kind": "user" } }));
+
+    // 0. 做到一半停下来问用户：状态板上是「在问你」（以前是「在跑 · ask_user」），答了回到在跑
+    let on_board = |client: &mut Client, status: &str| -> Value {
+        let row = |params: &Value| params["board"]["machines"][0]["entries"][0].clone();
+        row(&client.event("assistant.board", |params| row(params)["status"] == status)["params"])
+    };
+    let question = json!({ "questions": [{ "question": "哪种样式", "options": ["卡片", "列表"] }] });
+    push(&mut resident, SESSION, "t1", "tool", json!({ "id": "c0", "name": "ask_user", "arguments": question }));
+    let asking = on_board(&mut client, "question");
+    assert_eq!((asking["statusText"].as_str(), asking["line"].as_str()), (Some("在问你"), Some("哪种样式")));
+    push(&mut resident, SESSION, "t1", "result", json!({ "id": "c0", "name": "ask_user", "ok": true, "text": "用户的回答：卡片" }));
+    on_board(&mut client, "running");
 
     // 1. 助手页上点「批准」：先转圈，交给大脑答上了是「已批准」，写进日志；大脑随后报这件不等了，结局不变
     let first = ask(&mut resident, &mut client, "call_1", "跑命令：rm -rf build");
