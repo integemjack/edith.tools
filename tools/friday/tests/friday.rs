@@ -49,7 +49,12 @@ fn stop_resident(home: &Path) {
     if edith_tools_support::wait_until(10, || !registry.exists()) {
         return;
     }
-    let Some(pid) = entry["pid"].as_u64() else { return };
+    if let Some(pid) = entry["pid"].as_u64() {
+        kill_resident(pid);
+    }
+}
+
+fn kill_resident(pid: u64) {
     if cfg!(windows) {
         let _ = Command::new("taskkill")
             .args(["/F", "/PID", &pid.to_string(), "/FI", "IMAGENAME eq edith-friday.exe"])
@@ -3312,6 +3317,262 @@ fn approval_receipts_follow_the_buttons() {
     push(&mut resident, SESSION, "t1", "done", json!({ "answer": "停在安装那一步", "stopped": true, "error": null }));
     assert_eq!(changed(&mut client, &fifth, "closed")["text"], "会话已经不在等确认了");
     assert_eq!(saved(&mut client, &fifth)["state"], "closed");
+}
+
+type ChatLog = std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+
+/// 假的 Telegram 和 SChat 服务器（/bot<token>/<方法>、/bot/v1/<方法>）：收到的请求都记下，消息 id 从 101 起；
+/// SChat 的按钮照它服务端的 validateReplyMarkup 查，不对整条不收。updates：等着机器人来取的
+fn fake_chat() -> (String, ChatLog, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (log, updates) = (ChatLog::default(), std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new())));
+    let (seen, waiting) = (log.clone(), updates.clone());
+    let ids = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(100));
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().map_while(Result::ok) {
+            let (seen, waiting, ids) = (seen.clone(), waiting.clone(), ids.clone());
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut first, mut length) = (String::new(), 0);
+                let _ = reader.read_line(&mut first);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; length];
+                let _ = reader.read_exact(&mut body);
+                let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+                let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+                let schat = path.starts_with("/bot/v1/");
+                let method = path.rsplit('/').next().unwrap_or("").to_string();
+                let markup = &body["replyMarkup"];
+                let rows = markup["inline"].as_array().cloned().unwrap_or_default();
+                let bad = |row: &Value| {
+                    let row = row.as_array().unwrap();
+                    row.is_empty() || row.len() > 4 || row.iter().any(|button| button["text"].as_str().unwrap().chars().count() > 32)
+                };
+                let refused = schat && !markup.is_null() && (markup["inline"].is_null() || rows.len() > 10 || rows.iter().any(bad));
+                let id = if method == "sendMessage" { ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 } else { 0 };
+                let taken = if method == "getUpdates" { std::mem::take(&mut *waiting.lock().unwrap()) } else { Vec::new() };
+                if method == "getUpdates" && taken.is_empty() {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let answer = match (schat, method.as_str()) {
+                    (true, _) if refused => json!({ "error": "bad_reply_markup" }),
+                    (true, "me") => json!({ "success": true, "bot": { "id": 9, "nickname": "助手" } }),
+                    (true, "getUpdates") => json!({ "updates": taken }),
+                    (true, _) => json!({ "success": true, "messageId": id }),
+                    (_, "getMe") => json!({ "ok": true, "result": { "first_name": "助手" } }),
+                    (_, "getUpdates") => json!({ "ok": true, "result": taken }),
+                    _ => json!({ "ok": true, "result": { "message_id": id } }),
+                };
+                if !refused {
+                    let mut body = body;
+                    body["_id"] = json!(id);
+                    seen.lock().unwrap().push((method, body));
+                }
+                let status = if refused { "400 Bad Request" } else { "200 OK" };
+                let answer = answer.to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+            });
+        }
+    });
+    (base, log, updates)
+}
+
+/// 聊天工具里带按钮的那条（会话问用户的、要确认的回执）：在哪答的都改成后面写着结局、没有按钮（同 Friday 的 syncCards）。
+/// 常驻那份重启过：发过的还认得（回复那条照样算回答），大脑那边还在等的接着标、不出第二张卡片，不等了的收掉
+fn sent_messages_follow_the_outcome(kind: &str) {
+    let home = scratch(&format!("friday-sent-{kind}"));
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    write_session(&home, &work);
+    let brain = FakeBrain::new();
+    register(&home, &brain, &work);
+    let (base, log, updates) = fake_chat();
+    let env = [("EDITH_FRIDAY_HUB_IDLE", "60"), ("EDITH_FRIDAY_TELEGRAM_API", base.as_str()), ("EDITH_FRIDAY_CHANNEL_POLL", "1")];
+    let mut client = Client::start_with(&home, &work, &env);
+    let hello = client.send("hello", json!({ "protocol": 1 }));
+    // 常驻那份刚连上时问会话怎样了：照 waiting 答
+    let resident_link = |link: &mut Link, waiting: Value| {
+        let asked = link.wait_for(10, |message| message["method"] == "sessions.list").expect("没问会话怎样了");
+        let working = waiting.as_array().is_some_and(|list| !list.is_empty());
+        let one =
+            json!({ "id": SESSION, "cwd": work, "working": working, "turn": { "id": "t1", "text": "做个登录页" }, "waiting": waiting });
+        reply(link, &asked, json!([one]));
+    };
+    let mut resident = None;
+    for _ in 0..2 {
+        let mut link = brain.accept(15).expect("少了一条连接");
+        let hello = link.handshake(json!({ "name": "EDITH", "version": "test" }));
+        if hello["name"] == "friday" {
+            resident_link(&mut link, json!([]));
+            resident = Some(link);
+        } else {
+            let list = link.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+            reply(&mut link, &list, json!([]));
+            let agents = link.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+            reply(&mut link, &agents, json!([]));
+            std::mem::forget(link);
+        }
+    }
+    let mut resident = resident.unwrap();
+    assert!(client.reply(hello).get("error").is_none());
+    let settings = json!({ "enabled": true, "autoWakesPerHour": 0, "approveFromChannels": true, "pushRule": "all" });
+    client.request("assistant.settings.update", settings);
+    client.request("assistant.subscribe", json!({ "count": 1 }));
+    let chat = if kind == "schat" { "user:7" } else { "7" };
+    client.request(
+        "assistant.channels.add",
+        json!({ "kind": kind, "name": "测试", "token": "test-token", "options": { "server": base, "calls": false },
+            "owners": [{ "senderID": "7", "chatKey": chat, "name": "小王" }] }),
+    );
+
+    let find = |method: &str, wanted: &dyn Fn(&Value) -> bool| -> Option<Value> {
+        log.lock().unwrap().iter().rev().find(|(name, body)| name == method && wanted(body)).map(|(_, body)| body.clone())
+    };
+    let words = |body: &Value| body["content"].as_str().or(body["text"].as_str()).unwrap_or("").to_string();
+    let keys = |body: &Value| -> Vec<Value> {
+        let rows = body["replyMarkup"]["inline"].as_array().or(body["reply_markup"]["inline_keyboard"].as_array()).cloned();
+        rows.unwrap_or_default().iter().flat_map(|row| row.as_array().unwrap().clone()).collect()
+    };
+    let data = |key: &Value| key["data"].as_str().or(key["callback_data"].as_str()).unwrap_or("").to_string();
+    // 发出去的那条（说到 what 的）
+    let posted = |what: &str| -> Value {
+        assert!(
+            edith_tools_support::wait_until(10, || find("sendMessage", &|body| words(body).contains(what)).is_some()),
+            "没发到 {kind}：{what}；{:?}",
+            log.lock().unwrap()
+        );
+        find("sendMessage", &|body| words(body).contains(what)).unwrap()
+    };
+    // 那条后来改成的样子
+    let editing = if kind == "schat" { ("editMessage", "messageId") } else { ("editMessageText", "message_id") };
+    let edited = |post: &Value, outcome: &str| {
+        let wanted = |body: &Value| body[editing.1] == post["_id"] && words(body) == format!("{}\n——{outcome}", words(post));
+        assert!(
+            edith_tools_support::wait_until(10, || find(editing.0, &wanted).is_some()),
+            "没改成「{outcome}」：{:?}",
+            log.lock().unwrap().iter().filter(|(name, _)| name == editing.0).collect::<Vec<_>>()
+        );
+        assert!(keys(&find(editing.0, &wanted).unwrap()).is_empty(), "按钮还在");
+    };
+    let press = |post: &Value, data: &str| {
+        updates.lock().unwrap().push(if kind == "schat" {
+            json!({ "updateId": 1, "type": "callback",
+                "callback": { "id": "k1", "data": data, "fromUserId": 7, "chatKey": "user:9", "messageId": post["_id"] } })
+        } else {
+            json!({ "update_id": 1, "callback_query": { "id": "k1", "data": data, "from": { "id": 7 },
+                "message": { "message_id": post["_id"], "chat": { "id": 7, "type": "private" } } } })
+        });
+    };
+    let question = |call: &str, ask: &str, options: Vec<&str>| -> Value {
+        let options: Vec<Value> = options.iter().map(|label| json!({ "label": label, "detail": "" })).collect();
+        json!({ "call": call, "waiting": true, "questions": [{ "question": ask, "multiple": false, "options": options }] })
+    };
+    push(&mut resident, SESSION, "t1", "turn.started", json!({ "text": "做个登录页", "origin": { "kind": "user" } }));
+
+    // 1. 点一个选项：交给大脑，那条改成结局；不另外回一句。选项多的一行一个
+    push(&mut resident, SESSION, "t1", "question", question("q1", "用哪种样式", vec!["卡片", "列表", "表格", "时间线", "看板"]));
+    let first = posted("用哪种样式");
+    assert_eq!(keys(&first).len(), 5, "{first}");
+    press(&first, &data(&keys(&first)[1]));
+    let handed = resident.wait_for(10, |message| message["method"] == "questions.answer").expect("没交给大脑");
+    assert_eq!((&handed["params"]["call"], &handed["params"]["answers"]), (&json!("q1"), &json!(["列表"])));
+    reply(&mut resident, &handed, json!({ "resolved": true }));
+    edited(&first, "已选：列表（小王）");
+    assert!(find("sendMessage", &|body| words(body).contains("告诉 #")).is_none(), "改了那条就不用再回一句");
+
+    // 2. 在会话里答掉的：也改
+    push(&mut resident, SESSION, "t1", "question", question("q2", "要不要记住登录", vec!["要", "不要"]));
+    let second = posted("要不要记住登录");
+    push(&mut resident, SESSION, "t1", "question", json!({ "call": "q2", "waiting": false, "answer": "要" }));
+    edited(&second, "已在会话里：要");
+
+    // 3. 要确认的：点「批准」，改成「已批准（小王）」；在会话里批的也改
+    let approval =
+        |call: &str, summary: &str| json!({ "call": call, "tool": "run_shell", "summary": summary, "agent": null, "waiting": true });
+    push(&mut resident, SESSION, "t1", "approval", approval("a1", "跑命令：rm -rf build"));
+    let third = posted("rm -rf build");
+    press(&third, &data(&keys(&third)[0]));
+    let handed = resident.wait_for(10, |message| message["method"] == "approvals.resolve").expect("没交给大脑");
+    assert_eq!((&handed["params"]["call"], &handed["params"]["decision"]), (&json!("a1"), &json!("allow")));
+    reply(&mut resident, &handed, json!({ "resolved": true }));
+    push(
+        &mut resident,
+        SESSION,
+        "t1",
+        "approval",
+        json!({ "call": "a1", "tool": "run_shell", "agent": null, "waiting": false, "approved": true }),
+    );
+    edited(&third, "已批准（小王）");
+
+    // 4. 挂着三件时常驻那份重启：大脑说还在等 q3，a2、q4 已经不等了
+    push(&mut resident, SESSION, "t1", "approval", approval("a2", "跑命令：cargo clean"));
+    let fourth = posted("cargo clean");
+    push(&mut resident, SESSION, "t1", "question", question("q4", "按钮放哪边", vec!["左", "右"]));
+    let fifth = posted("按钮放哪边");
+    let third_question = question("q3", "用什么颜色", vec!["蓝", "绿"]);
+    push(&mut resident, SESSION, "t1", "question", third_question.clone());
+    let sixth = posted("用什么颜色");
+    // 记的时候只到秒：过了这一秒再重启
+    std::thread::sleep(Duration::from_millis(1100));
+    // 自己收尾退的：有人要用时才再起；意外退的（崩了、被杀了）：不等人要，马上再起
+    let again = if kind == "schat" {
+        let entry: Value = serde_json::from_slice(&std::fs::read(home.join("friday").join("serve.json")).unwrap()).unwrap();
+        kill_resident(entry["pid"].as_u64().unwrap());
+        None
+    } else {
+        stop_resident(&home);
+        Some(client.send("assistant.subscribe", json!({ "count": 1 })))
+    };
+    let mut resident = brain.accept(20).expect("常驻的那份没重新连上");
+    assert_eq!(resident.handshake(json!({ "name": "EDITH", "version": "test" }))["name"], "friday");
+    resident_link(&mut resident, json!([{ "type": "question", "data": third_question }]));
+    if let Some(again) = again {
+        client.reply(again);
+    }
+    edited(&fourth, "会话已经不在等确认了");
+    edited(&fifth, "它已经不等这个回答了");
+    let board = client.request("assistant.subscribe", json!({ "count": 50 }));
+    let row = &board["board"]["machines"][0]["entries"][0];
+    assert_eq!((row["statusText"].as_str(), row["line"].as_str()), (Some("在问你"), Some("用什么颜色")), "{board}");
+    let cards = board["entries"].as_array().unwrap().iter().filter(|entry| entry["data"]["call"] == "q3").count();
+    assert_eq!(cards, 1, "不出第二张卡片");
+    // 重启前发的那条还认得：回复它就是回答
+    let quoted = if kind == "schat" {
+        json!({ "updateId": 2, "type": "message", "sender": { "id": 7, "nickname": "小王" },
+            "message": { "type": "text", "from": "user", "senderId": 7, "content": "要一点紫", "replyToMsgId": sixth["_id"] } })
+    } else {
+        json!({ "update_id": 2, "message": { "message_id": 900, "chat": { "id": 7, "type": "private" }, "from": { "id": 7, "first_name": "小王" },
+            "text": "要一点紫", "reply_to_message": { "message_id": sixth["_id"] } } })
+    };
+    updates.lock().unwrap().push(quoted);
+    let handed = resident.wait_for(10, |message| message["method"] == "questions.answer").expect("没交给大脑");
+    assert_eq!((&handed["params"]["call"], &handed["params"]["reply"]), (&json!("q3"), &json!("要一点紫")));
+    reply(&mut resident, &handed, json!({ "resolved": true }));
+    edited(&sixth, "回答：要一点紫（小王）");
+}
+
+#[test]
+fn telegram_messages_follow_the_outcome() {
+    sent_messages_follow_the_outcome("telegram");
+}
+
+#[test]
+fn schat_messages_follow_the_outcome() {
+    sent_messages_follow_the_outcome("schat");
 }
 
 /// 2026-11-26 会话额度用完 / 余额不足在等恢复（大脑的 notice 带 quota）：状态板标「等额度」，不算卡住；又有动静（恢复了、接着做）回到在跑。

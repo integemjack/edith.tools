@@ -3627,6 +3627,8 @@ fn memory_request(method: &str, params: &Value) -> Reply {
 /// 连着的一个 EDITH 大脑（一个工作目录）
 struct Brain {
     workspace: String,
+    /// 什么时候连上的
+    since: String,
     writer: Mutex<TcpStream>,
     pending: Mutex<HashMap<u64, Sender<Result<Value, Value>>>>,
     next: AtomicU64,
@@ -3729,6 +3731,7 @@ fn connect_brain(entry: &Value, wait: Duration) -> Result<Arc<Brain>, String> {
         .map_err(|error| error.to_string())?;
     let reading = stream.try_clone().map_err(|error| error.to_string())?;
     let brain = Arc::new(Brain {
+        since: String::new(),
         workspace: entry["workspace"].as_str().unwrap_or("").to_string(),
         writer: Mutex::new(stream),
         pending: Mutex::new(HashMap::new()),
@@ -5763,6 +5766,9 @@ fn serve_act(params: &Value, brain: &Brain) -> Value {
     }
 }
 
+/// 刚连上时问「会话现在怎样」的那个请求
+const CATCH_UP: &str = "catch-up";
+
 fn serve_brain_message(brain: &Arc<Brain>, message: Value, ready: &mut Option<Sender<()>>) {
     let method = message.get("method").and_then(Value::as_str);
     let id = message.get("id").filter(|id| !id.is_null()).cloned();
@@ -5774,6 +5780,17 @@ fn serve_brain_message(brain: &Arc<Brain>, message: Value, ready: &mut Option<Se
             if let Some(sender) = ready.take() {
                 let _ = sender.send(());
             }
+            // 它的会话现在怎样（这边重启过、它重起过）。回话在这个线程里照先后处理，和事件不会倒过来
+            brain.write(&json!({ "jsonrpc": "2.0", "id": CATCH_UP, "method": "sessions.list", "params": {} }));
+        }
+        (None, Some(id)) if id == CATCH_UP => {
+            // 每个大脑只知道自己目录里的在不在干活
+            let mine = |one: &&Value| workspace_key(one["cwd"].as_str().unwrap_or("")) == brain.workspace;
+            let sessions: Vec<Value> = message["result"].as_array().into_iter().flatten().filter(mine).cloned().collect();
+            for one in sessions.iter().filter(|one| one["working"] == json!(true)) {
+                TURNS.lock().unwrap().insert((brain.workspace.clone(), one["id"].as_str().unwrap_or("").to_string()));
+            }
+            assistant::catch_up(&sessions, &brain.since);
         }
         (Some("act"), Some(id)) => {
             let brain = brain.clone();
@@ -5898,6 +5915,7 @@ fn serve_attach(entry: &Value, wait: Duration) -> Result<(), String> {
         let reading = stream.try_clone().map_err(|error| error.to_string())?;
         let brain = Arc::new(Brain {
             workspace: workspace.clone(),
+            since: iso(SystemTime::now()),
             writer: Mutex::new(stream),
             pending: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
@@ -6555,6 +6573,7 @@ fn hub() -> Result<Arc<Brain>, String> {
         .map_err(|error| error.to_string())?;
     let reading = stream.try_clone().map_err(|error| error.to_string())?;
     let hub = Arc::new(Brain {
+        since: String::new(),
         workspace: String::new(),
         writer: Mutex::new(stream),
         pending: Mutex::new(HashMap::new()),
@@ -6573,6 +6592,15 @@ fn hub() -> Result<Arc<Brain>, String> {
             if current.as_ref().is_some_and(|current| Arc::ptr_eq(current, &hub)) {
                 *current = None;
             }
+            drop(current);
+            // 不是自己收尾退的（登记还在：崩了、被杀了）：马上再起一份，不然助手没人叫醒就不盯会话了。一分钟里又退的不再试（一起来就崩）
+            static REVIVED: Mutex<Option<Instant>> = Mutex::new(None);
+            if serve_registry().exists()
+                && !REVIVED.lock().unwrap().replace(Instant::now()).is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+            {
+                std::thread::sleep(Duration::from_secs(1));
+                revive_hub();
+            }
         });
     }
     let terminals = hub.request("terminals.list", json!({}), Duration::from_secs(10)).unwrap_or_default();
@@ -6584,6 +6612,23 @@ fn hub() -> Result<Arc<Brain>, String> {
     }
     *HUB.lock().unwrap() = Some(hub.clone());
     Ok(hub)
+}
+
+/// 常驻那份意外退了：再起一份、连上，看着助手的客户端把状态板换成新的
+fn revive_hub() {
+    let revived = hub().and_then(|hub| {
+        if !STATE.lock().unwrap().assistant {
+            return Ok(Value::Null);
+        }
+        // 等它连上各个大脑、问过会话怎样了
+        std::thread::sleep(Duration::from_secs(1));
+        hub.request("assistant.subscribe", json!({ "count": 1 }), Duration::from_secs(10))
+    });
+    match revived {
+        Ok(seen) if seen["board"].is_object() => event("assistant.board", json!({ "board": seen["board"] })),
+        Ok(_) => {}
+        Err(error) => log(&format!("常驻的那份意外退了，没重起来：{error}")),
+    }
 }
 
 /// 要等外面的网站、和前后的消息没有先后关系的：不排队，免得终端、听写跟着等
@@ -30336,6 +30381,9 @@ mod assistant {
             item
         };
         crate::notify_all_clients("assistant.entry", json!({ "entry": item }));
+        if persist {
+            crate::channels::sync(text(&item["data"], "approvalEventID"));
+        }
     }
 
     /// 会话那边已经不等这件了：结局按它在会话里怎么结束的写（同 Friday 的 settledText）
@@ -30361,6 +30409,26 @@ mod assistant {
         }
         let (state, words) = settled_text(approvals, event);
         mark_receipt(approvals, event, json!({ "state": state, "text": words }), true);
+    }
+
+    /// 聊天工具里那条说的卡片 / 等确认的那件怎么结束的（写在它后面）；还在等是空的
+    pub fn outcome(post: &Value) -> String {
+        if let Some(card) = post["card"].as_str() {
+            let Some(question) = question(card) else { return "已经过去了".into() };
+            return match (text(&question, "state"), text(&question, "answer")) {
+                ("pending", _) => String::new(),
+                (_, "") => "已经回答过了".into(),
+                (_, answer) => truncate(answer, 200),
+            };
+        }
+        let event = text(post, "event").to_uppercase();
+        let approvals = approvals();
+        if approvals.receipts.contains_key(&event) {
+            return String::new();
+        }
+        let written = recent(300).into_iter().rev().find(|item| text(&item["data"], "approvalEventID").to_uppercase() == event);
+        let written = written.map(|item| text(&item["data"]["approval"], "text").to_string()).filter(|words| !words.is_empty());
+        written.unwrap_or_else(|| settled_text(&approvals, &event).1)
     }
 
     /// 记下是谁去批的，回原来记的（没答上时还原：别人先在聊天工具里批的「已批准（Jack）」不被这次盖掉）
@@ -30909,7 +30977,11 @@ mod assistant {
         let track = BOARD.lock().unwrap().tracks.get(session).cloned().unwrap_or_default();
         let (tag, call) = (short_id(session, &all), text(data, "call"));
         let conversation = crate::upper(session);
-        let mut payload = json!({ "machineID": "local", "conversationID": conversation, "level": "immediate", "status": "question", "event": "question" });
+        // 卡片已经出过了（常驻那份重启过、又连上来时补的）
+        if recent(300).iter().any(|item| item["data"]["call"] == call && item["data"]["conversationID"] == conversation) {
+            return;
+        }
+        let mut payload = json!({ "call": call, "machineID": "local", "conversationID": conversation, "level": "immediate", "status": "question", "event": "question" });
         let secret = text(data, "secret");
         let asked = if secret.is_empty() {
             payload["question"] = json!({
@@ -30976,6 +31048,7 @@ mod assistant {
             question["answer"] = json!(answer);
         }
         record(item);
+        crate::channels::sync(text(&item["data"]["question"], "id"));
     }
 
     /// 聊天工具里那条卡片的字（同 Friday 的 ChannelHub::questionText）：
@@ -31324,6 +31397,65 @@ mod assistant {
         }
     }
 
+    /// 刚连上一个大脑（常驻那份重启过、大脑重起了）：它的会话现在怎样（sessions.list 的 working、waiting）。在干活的上状态板，
+    /// 停下来等着用户的接着标；这边还挂着、那边已经不等了的卡片和回执收掉。since：连上的时候，之后来的不算
+    pub fn catch_up(sessions: &[Value], since: &str) {
+        let pending: Vec<Value> = recent(300)
+            .into_iter()
+            .filter(|item| {
+                let question = &item["data"]["question"];
+                question["state"] == "pending" && !text(question, "call").is_empty() && text(item, "at") < since
+            })
+            .collect();
+        for one in sessions {
+            let session = text(one, "id");
+            if Some(session.to_string()) == session_id() {
+                continue;
+            }
+            let waiting = one["waiting"].as_array().cloned().unwrap_or_default();
+            let waits = |kind: &str, call: &str| waiting.iter().any(|item| item["type"] == kind && item["data"]["call"] == call);
+            let conversation = json!(crate::upper(session));
+            // 在干活、没说在等什么的是旧的大脑：不知道还等不等，不动
+            let told = one["working"] != json!(true) || one["waiting"].is_array();
+            for item in pending.iter().filter(|item| told && item["data"]["conversationID"] == conversation) {
+                if !waits("question", text(&item["data"]["question"], "call")) {
+                    settle_question(&mut item.clone(), "closed", "它已经不等这个回答了");
+                }
+            }
+            {
+                let mut approvals = approvals();
+                let gone = |item: &&Value| {
+                    told && item["data"]["conversationID"] == conversation
+                        && text(item, "at") < since
+                        && !waits("approval", text(&item["data"], "approvalCall"))
+                };
+                let gone: Vec<String> = approvals.receipts.iter().filter(|(_, item)| gone(item)).map(|(event, _)| event.clone()).collect();
+                for event in gone {
+                    settle_receipt(&mut approvals, &event);
+                }
+            }
+            let known = BOARD.lock().unwrap().tracks.get(session).is_some_and(Track::busy);
+            if one["working"] != json!(true) || known || crate::stored_session(session).is_none() {
+                continue;
+            }
+            let words = text(&one["turn"], "text").to_string();
+            with_track(session, |track| {
+                track.status = "running".into();
+                track.brief = None;
+                track.by = "user".into();
+                track.started = Some(Instant::now());
+                track.last_event = Some(Instant::now());
+                track.request = truncate(&words, 600);
+                if track.title.is_empty() {
+                    track.title = truncate(&one_line(&words), 40);
+                }
+            });
+            for item in &waiting {
+                on_event(session, text(&one["turn"], "id"), text(item, "type"), &item["data"]);
+            }
+        }
+    }
+
     /// 大脑那边的事件（常驻那份收着全部会话的）
     pub fn on_event(session: &str, turn: &str, kind: &str, data: &Value) {
         if session.is_empty() {
@@ -31486,7 +31618,15 @@ mod assistant {
                     with_track(session, resume_from_quota);
                 }
             }
-            "question" if data["waiting"] == json!(true) => session_asks(session, data),
+            "question" if data["waiting"] == json!(true) => {
+                let asked = Some(text(data, "secret")).filter(|name| !name.is_empty()).unwrap_or(text(&data["questions"][0], "question"));
+                with_track(session, |track| {
+                    track.last_event = Some(Instant::now());
+                    track.status = "question".into();
+                    track.tool = Some((String::new(), truncate(&one_line(asked), 80)));
+                });
+                session_asks(session, data);
+            }
             "approval" => {
                 let waiting = data["waiting"] == json!(true);
                 let call = text(data, "call").to_string();
@@ -31506,7 +31646,9 @@ mod assistant {
                         track.status = "running".into();
                     }
                 });
-                if waiting {
+                // 回执已经出过了（常驻那份重启过、又连上来时补的）：不出第二条
+                let told = approvals().receipts.contains_key(&text(&approval, "eventID").to_uppercase());
+                if waiting && !told {
                     let all: Vec<String> = rows().iter().map(|(id, _)| hex(id)).collect();
                     let track = BOARD.lock().unwrap().tracks.get(session).cloned().unwrap_or_default();
                     let words = format!(
@@ -34049,6 +34191,9 @@ mod channels {
         };
         if changed {
             changed_event();
+            if status == "online" {
+                sync("");
+            }
         }
     }
 
@@ -34134,6 +34279,10 @@ mod channels {
         fn send(&self, chat: &str, words: &str, reply_to: &str, buttons: &Buttons) -> Result<String, String>;
         fn typing(&self, _chat: &str) {}
         fn answer_callback(&self, _id: &str, _words: &str) {}
+        /// 改一条发过的：字和按钮都换掉（buttons 空 = 去掉按钮）。能加按钮的平台都要能改
+        fn edit(&self, _chat: &str, _message: &str, _words: &str, _buttons: &Buttons) -> Result<(), String> {
+            Err("这个聊天工具改不了发过的消息".into())
+        }
         /// 一条最多多少字（0 = 不切）
         fn max_length(&self) -> usize;
         fn buttons(&self) -> bool;
@@ -34226,10 +34375,20 @@ mod channels {
     }
 
     impl SChat {
-        /// 发一条 /bot/v1/sendMessage（调用的人拿着 sending 锁）：限流时按 retryAfter 等一下再发同一条（clientMsgId 不变，最多 5 次）
-        fn send_body(&self, body: &Value) -> Result<String, String> {
+        /// 消息下面的按钮（replyMarkup，同 Friday 的 SChatChannel.markup）：最多 10 行、每行 4 个、每个 32 字，不照这个来服务端整条不收
+        fn markup(buttons: &Buttons) -> Value {
+            if buttons.is_empty() {
+                return Value::Null;
+            }
+            let button = |(label, data): &(String, String)| json!({ "text": label.chars().take(32).collect::<String>(), "data": data });
+            let rows: Vec<Vec<Value>> = buttons.iter().take(10).map(|row| row.iter().take(4).map(button).collect()).collect();
+            json!({ "inline": rows })
+        }
+
+        /// 发一条（调用的人拿着 sending 锁）：限流时按 retryAfter 等一下再发同一条（clientMsgId 不变，最多 5 次）
+        fn send_body(&self, path: &str, body: &Value) -> Result<String, String> {
             for _ in 0..5 {
-                let (status, reply) = self.post("/bot/v1/sendMessage", body, 30)?;
+                let (status, reply) = self.post(path, body, 30)?;
                 if status == 429 {
                     std::thread::sleep(Duration::from_secs(reply["retryAfter"].as_u64().unwrap_or(1).clamp(1, 30)));
                     continue;
@@ -34282,13 +34441,16 @@ mod channels {
                 body["replyToMsgId"] = json!(reply);
             }
             if !buttons.is_empty() {
-                let rows: Vec<Value> = buttons
-                    .iter()
-                    .map(|row| Value::Array(row.iter().map(|(label, data)| json!({ "text": label, "data": data })).collect()))
-                    .collect();
-                body["replyMarkup"] = json!({ "inlineKeyboard": rows });
+                body["replyMarkup"] = Self::markup(buttons);
             }
-            self.send_body(&body)
+            self.send_body("/bot/v1/sendMessage", &body)
+        }
+
+        fn edit(&self, _chat: &str, message: &str, words: &str, buttons: &Buttons) -> Result<(), String> {
+            let _order = self.sending.lock().unwrap();
+            let id = message.parse::<i64>().map_err(|_| "没有消息 id".to_string())?;
+            let body = json!({ "messageId": id, "content": words, "replyMarkup": Self::markup(buttons) });
+            self.send_body("/bot/v1/editMessage", &body).map(|_| ())
         }
 
         /// 先传 /upload/audio，再按 content 注册表发 audio {url, duration, wave}（同 Friday 的 SChatChannel.sendPending）
@@ -34301,7 +34463,7 @@ mod channels {
             let _order = self.sending.lock().unwrap();
             let body =
                 json!({ "to": chat, "type": "audio", "content": content.to_string(), "clientMsgId": uuid::Uuid::new_v4().to_string() });
-            self.send_body(&body)
+            self.send_body("/bot/v1/sendMessage", &body)
         }
 
         fn audio(&self) -> bool {
@@ -34606,6 +34768,15 @@ mod channels {
         }
     }
 
+    impl Telegram {
+        fn keyboard(buttons: &Buttons) -> Value {
+            let row = |row: &Vec<(String, String)>| -> Vec<Value> {
+                row.iter().map(|(label, data)| json!({ "text": label, "callback_data": data })).collect()
+            };
+            json!({ "inline_keyboard": buttons.iter().map(row).collect::<Vec<_>>() })
+        }
+    }
+
     impl Platform for Telegram {
         fn send(&self, chat: &str, words: &str, reply_to: &str, buttons: &Buttons) -> Result<String, String> {
             let mut body = json!({ "chat_id": chat, "text": words });
@@ -34613,13 +34784,19 @@ mod channels {
                 body["reply_to_message_id"] = json!(reply);
             }
             if !buttons.is_empty() {
-                let rows: Vec<Value> = buttons
-                    .iter()
-                    .map(|row| Value::Array(row.iter().map(|(label, data)| json!({ "text": label, "callback_data": data })).collect()))
-                    .collect();
-                body["reply_markup"] = json!({ "inline_keyboard": rows });
+                body["reply_markup"] = Self::keyboard(buttons);
             }
             self.call("sendMessage", &body, 30).map(|message| message["message_id"].as_i64().map(|id| id.to_string()).unwrap_or_default())
+        }
+
+        fn edit(&self, chat: &str, message: &str, words: &str, buttons: &Buttons) -> Result<(), String> {
+            let id = message.parse::<i64>().map_err(|_| "没有消息 id".to_string())?;
+            let body = json!({ "chat_id": chat, "message_id": id, "text": words, "reply_markup": Self::keyboard(buttons) });
+            match self.call("editMessageText", &body, 30) {
+                // 已经是这个样子了
+                Err(error) if error.contains("not modified") => Ok(()),
+                sent => sent.map(|_| ()),
+            }
         }
 
         fn typing(&self, chat: &str) {
@@ -34889,13 +35066,101 @@ mod channels {
     static BIND: LazyLock<Mutex<HashMap<String, (String, Instant)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
     /// 最近跟它说话的会话（回复回到这）
     static LAST_CHAT: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-    /// 发出去的回执（渠道/消息 id → #短号）：引用回复它 = 直接发给那段会话
-    static SENT: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    /// 发出去、以后还认得的（渠道/消息 id → 那条，存在 assistant/posts.json，网关重启后照样认）：
+    /// {at, chat, words, buttons, tag?, card?, event?, shown?}。tag：回执的 #短号，引用回复它 = 直接发给那段会话；card：卡片 id，引用回复它、
+    /// 或这个聊天只有它在等时回编号 / 选项名 = 回答这张卡片；event：等确认的那件。shown：已经在后面写上的结局（空 = 还在等，按钮还在）
+    static POSTS: LazyLock<Mutex<Map<String, Value>>> =
+        LazyLock::new(|| Mutex::new(crate::read_json_file(&posts_path()).as_object().cloned().unwrap_or_default()));
+
+    fn posts_path() -> PathBuf {
+        path().with_file_name("posts.json")
+    }
+
+    fn post(id: &str, message: &str) -> Value {
+        POSTS.lock().unwrap().get(&format!("{id}/{message}")).cloned().unwrap_or_default()
+    }
+
+    /// 改记着的，写进文件（最多记 500 条，旧的先丢）
+    fn with_posts(change: impl FnOnce(&mut Map<String, Value>)) {
+        let mut posts = POSTS.lock().unwrap();
+        change(&mut posts);
+        while posts.len() > 500 {
+            let Some(oldest) = posts.iter().min_by_key(|(_, post)| text(post, "at").to_string()).map(|(key, _)| key.clone()) else { break };
+            posts.remove(&oldest);
+        }
+        let _ = crate::write_json_file(&posts_path(), &Value::Object(posts.clone()));
+    }
+
+    /// 记着发出去的这条（link：tag、card、event）；发的这会儿它可能已经有结局了，核对一遍
+    fn keep(id: &str, chat: &str, (message, words): &(String, String), buttons: &Buttons, link: Value) {
+        let mut post = json!({ "at": crate::iso(chrono::Local::now().into()), "chat": chat, "words": words, "buttons": buttons });
+        for key in ["tag", "card", "event"].into_iter().filter(|key| link[*key].is_string()) {
+            post[key] = link[key].clone();
+        }
+        with_posts(|posts| drop(posts.insert(format!("{id}/{message}"), post)));
+        if let Some(subject) = link["card"].as_str().or(link["event"].as_str()) {
+            sync(subject);
+        }
+    }
+
+    /// 卡片答了、不等了，等确认的有结局了（不管在哪答的）：发出去的那几条后面写上结局、去掉按钮（同 Friday 的 syncCards）；
+    /// 没答成、放回去的改回原样。subject：卡片 id、事件 id（空 = 渠道刚连上，看全部还在等的）。没改成的 2、4、8…秒后再试，渠道没连上的等连上
+    pub fn sync(subject: &str) {
+        let about = |post: &Value| match subject {
+            "" => (post["card"].is_string() || post["event"].is_string()) && text(post, "shown").is_empty(),
+            subject => post["card"] == subject || post["event"] == subject,
+        };
+        let keys: Vec<String> = POSTS.lock().unwrap().iter().filter(|(_, post)| about(post)).map(|(key, _)| key.clone()).collect();
+        if keys.is_empty() {
+            return;
+        }
+        std::thread::spawn(move || {
+            /// 一次改一批：先后改同一条的不会倒过来
+            static EDITING: Mutex<()> = Mutex::new(());
+            for attempt in 1..=6 {
+                let mut failed = false;
+                {
+                    let _one = EDITING.lock().unwrap();
+                    for key in &keys {
+                        let Some((id, message)) = key.split_once('/') else { continue };
+                        let post = post(id, message);
+                        let online = STATUS.lock().unwrap().get(id).is_some_and(|status| status.status == "online");
+                        let Some(platform) = platform(id).filter(|platform| online && platform.buttons()) else { continue };
+                        if post.is_null() {
+                            continue;
+                        }
+                        let outcome = crate::assistant::outcome(&post);
+                        if outcome == text(&post, "shown") {
+                            continue;
+                        }
+                        let (words, buttons) = if outcome.is_empty() {
+                            (text(&post, "words").to_string(), serde_json::from_value(post["buttons"].clone()).unwrap_or_default())
+                        } else {
+                            (format!("{}\n——{outcome}", text(&post, "words")), Buttons::new())
+                        };
+                        match platform.edit(text(&post, "chat"), message, &words, &buttons) {
+                            Ok(()) => with_posts(|posts| {
+                                if let Some(post) = posts.get_mut(key) {
+                                    post["shown"] = json!(outcome);
+                                }
+                            }),
+                            Err(error) => {
+                                crate::serve_log("channels", &format!("{id} 改不了发过的消息：{error}"));
+                                failed = true;
+                            }
+                        }
+                    }
+                }
+                if !failed {
+                    return;
+                }
+                std::thread::sleep(Duration::from_secs(1 << attempt));
+            }
+        });
+    }
+
     /// 点了「接着做」：这个会话里下一句直接发给那段会话（5 分钟内）
     static PENDING_DIRECT: LazyLock<Mutex<HashMap<String, (String, Instant)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-    /// 发出去的卡片（渠道/消息 id → 卡片 id、发到的聊天）：引用回复它、或这个聊天只有它在等时回编号 / 选项名 = 回答这张卡片
-    static CARDS: LazyLock<Mutex<HashMap<String, (String, String)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
     /// 渠道里能用的命令
     const COMMANDS: [(&str, &str); 9] = [
         ("help", "看能做什么"),
@@ -35032,7 +35297,7 @@ mod channels {
     }
 
     /// 发一段（纯文本、超长切条）：回最后一条的消息 id；发不出去回原因（切的几条有一条没发出去就停）
-    fn send_split(id: &str, chat: &str, words: &str, reply_to: &str, buttons: &Buttons) -> Result<String, String> {
+    fn send_split(id: &str, chat: &str, words: &str, reply_to: &str, buttons: &Buttons) -> Result<(String, String), String> {
         let platform = platform(id).ok_or_else(|| "渠道没连上".to_string())?;
         let plain = plain_text(words);
         let parts = split(&plain, platform.max_length());
@@ -35040,7 +35305,7 @@ mod channels {
         for (index, part) in parts.iter().enumerate() {
             let buttons = if index + 1 == parts.len() && platform.buttons() { buttons.clone() } else { Vec::new() };
             match platform.send(chat, part, if index == 0 { reply_to } else { "" }, &buttons) {
-                Ok(message) => last = Ok(message),
+                Ok(message) => last = Ok((message, part.to_string())),
                 Err(error) => {
                     crate::serve_log("channels", &format!("{id} 发不出去：{error}"));
                     return Err(error);
@@ -35259,21 +35524,17 @@ mod channels {
     /// 自己写的都算），或者这个聊天只有一张在等、回的是编号 / 选项名。是的话交给助手的卡片、在聊天里回一句结果
     fn answer_card(id: &str, message: &Inbound, words: &str) -> bool {
         let open = |card: &str| crate::assistant::question(card).filter(|question| question["state"] == json!("pending"));
-        let quoted = if message.reply_to.is_empty() {
-            None
-        } else {
-            CARDS.lock().unwrap().get(&format!("{id}/{}", message.reply_to)).map(|(card, _)| card.clone())
-        };
+        let quoted = if message.reply_to.is_empty() { None } else { post(id, &message.reply_to)["card"].as_str().map(str::to_string) };
         let card = match &quoted {
             Some(card) => card.clone(),
             None => {
                 let prefix = format!("{id}/");
-                let mut waiting: Vec<String> = CARDS
+                let mut waiting: Vec<String> = POSTS
                     .lock()
                     .unwrap()
                     .iter()
-                    .filter(|(key, (_, chat))| key.starts_with(&prefix) && *chat == message.chat_key)
-                    .map(|(_, (card, _))| card.clone())
+                    .filter(|(key, post)| key.starts_with(&prefix) && post["chat"] == json!(message.chat_key))
+                    .filter_map(|(_, post)| post["card"].as_str().map(str::to_string))
                     .collect();
                 waiting.sort();
                 waiting.dedup();
@@ -35320,8 +35581,7 @@ mod channels {
         let chat = format!("{id}|{}", message.chat_key);
         let mut input = words.to_string();
         if !input.is_empty() && !input.starts_with('#') {
-            let mut tag =
-                if message.reply_to.is_empty() { None } else { SENT.lock().unwrap().get(&format!("{id}/{}", message.reply_to)).cloned() };
+            let mut tag = if message.reply_to.is_empty() { None } else { post(id, &message.reply_to)["tag"].as_str().map(str::to_string) };
             if tag.is_none() {
                 tag = PENDING_DIRECT
                     .lock()
@@ -35421,7 +35681,7 @@ mod channels {
             });
             return;
         }
-        // 卡片上的按钮（qa:卡片:题:选项，同 Friday）：「是 / 否」「开始」。那条消息改不了（按钮还在），在聊天里回一句结果
+        // 卡片上的按钮（qa:卡片:题:选项，同 Friday）：「是 / 否」「开始」。答成了那条消息会改成结局（sync），没成、不认得那条的在聊天里回一句
         if let Some(rest) = message.callback_data.strip_prefix("qa:") {
             let parts: Vec<&str> = rest.split(':').collect();
             let card = parts.first().copied().unwrap_or("").to_string();
@@ -35432,11 +35692,12 @@ mod channels {
             let Some(label) = label else { return platform.answer_callback(&message.callback_id, "找不到这个问题了") };
             platform.answer_callback(&message.callback_id, &format!("已选：{label}"));
             let who = owner_name(id, &message.sender_id);
+            let known = post(id, &message.reply_to)["card"] == json!(card);
             let (id, chat) = (id.to_string(), message.chat_key.clone());
             // 发给会话要等大脑回话：别卡着收消息的线程
-            std::thread::spawn(move || {
-                let outcome = crate::assistant::answer_question(&card, &[label], "", &id, &who);
-                reply(&id, &chat, &outcome.unwrap_or_else(|error| error));
+            std::thread::spawn(move || match crate::assistant::answer_question(&card, &[label], "", &id, &who) {
+                Ok(_) if known => {}
+                Ok(words) | Err(words) => reply(&id, &chat, &words),
             });
             return;
         }
@@ -35692,20 +35953,20 @@ mod channels {
     }
 
     /// 等确认的回执上的按钮：开了「在聊天工具里批准」挂「批准 / 拒绝」；没开补一句去哪确认（同 Friday 的 receiptButtons）
-    fn approval_buttons(tag: &str, words: &mut String) -> Buttons {
+    fn approval_buttons(event: Option<&str>, words: &mut String) -> Buttons {
         if crate::assistant::config()["approveFromChannels"] != json!(true) {
             words.push_str("\n（请到 Friday 里确认；设置 › 助手 里打开「允许在聊天工具里批准」后这里会有按钮）");
             return Vec::new();
         }
-        crate::assistant::pending_approval(tag).map(|event| approve_buttons(&event)).unwrap_or_default()
+        event.map(approve_buttons).unwrap_or_default()
     }
 
-    /// 助手的话说到的会话正等着确认（说到的里只有一段在等）：这条上挂「批准 / 拒绝」（同 Friday 的 mentionedApproval；开了「在聊天工具里批准」才挂）
-    fn mentioned_buttons(words: &str) -> Buttons {
+    /// 助手的话说到的会话正等着确认（说到的里只有一段在等）：是哪件，这条上挂「批准 / 拒绝」（同 Friday 的 mentionedApproval；开了「在聊天工具里批准」才挂）
+    fn mentioned_event(words: &str) -> Option<String> {
         if crate::assistant::config()["approveFromChannels"] != json!(true) {
-            return Vec::new();
+            return None;
         }
-        crate::assistant::mentioned_approval(&plain_text(words)).map(|event| approve_buttons(&event)).unwrap_or_default()
+        crate::assistant::mentioned_approval(&plain_text(words))
     }
 
     /// 助手回这个渠道的话：回到最近跟它说话的那个会话；entry：助手页上那条，发没发成记回去（2026-12-05，同 Friday）
@@ -35719,9 +35980,12 @@ mod channels {
         if !message.is_empty() {
             let (id, entry) = (id.to_string(), entry.to_string());
             std::thread::spawn(move || {
-                let buttons =
-                    if platform(&id).is_some_and(|platform| platform.buttons()) { mentioned_buttons(&message) } else { Vec::new() };
+                let event = if platform(&id).is_some_and(|platform| platform.buttons()) { mentioned_event(&message) } else { None };
+                let buttons = event.as_deref().map(approve_buttons).unwrap_or_default();
                 let sent = send_split(&id, &chat, &message, "", &buttons);
+                if let (Ok(sent), Some(event)) = (&sent, event) {
+                    keep(&id, &chat, sent, &buttons, json!({ "event": event }));
+                }
                 crate::assistant::mark_delivered(&entry, &id, sent.err().as_deref().unwrap_or(""));
             });
         }
@@ -35774,14 +36038,16 @@ mod channels {
                         (label, format!("qa:{card}:0:{index}"))
                     })
                     .collect();
-                let buttons: Buttons = if platform.buttons() && !row.is_empty() { vec![row] } else { Vec::new() };
+                // 短的排一行，多的、长的一行一个（SChat 一行最多 4 个）
+                let wide = row.len() > 4 || row.iter().map(|(label, _)| label.chars().count()).sum::<usize>() > 24;
+                let buttons: Buttons = match (platform.buttons() && !row.is_empty(), wide) {
+                    (false, _) => Vec::new(),
+                    (_, true) => row.into_iter().take(10).map(|button| vec![button]).collect(),
+                    _ => vec![row],
+                };
                 let words = crate::assistant::question_card(&question, platform.buttons());
-                if let Ok(message) = send_split(&id, &chat, &words, "", &buttons) {
-                    let mut cards = CARDS.lock().unwrap();
-                    if cards.len() > 500 {
-                        cards.clear();
-                    }
-                    cards.insert(format!("{id}/{message}"), (card.clone(), chat));
+                if let Ok(sent) = send_split(&id, &chat, &words, "", &buttons) {
+                    keep(&id, &chat, &sent, &buttons, json!({ "card": card }));
                 }
             }
         });
@@ -35802,26 +36068,30 @@ mod channels {
             for (id, chat) in targets {
                 let Some(platform) = platform(&id) else { continue };
                 let mut words = words.clone();
+                // 说的是等确认的哪一件（结局出来时改这条）
+                let event = match &tag {
+                    Some(tag) if words.starts_with("等确认") => crate::assistant::pending_approval(tag),
+                    None if platform.buttons() => mentioned_event(&words),
+                    _ => None,
+                };
                 let buttons: Buttons = match (&tag, kind.as_str()) {
                     // 等确认的：批准 / 拒绝（开了「在聊天工具里批准」才有；同 Friday 的 receiptButtons）
-                    (Some(tag), "receipt") if words.starts_with("等确认") && platform.buttons() => approval_buttons(tag, &mut words),
+                    (Some(_), "receipt") if words.starts_with("等确认") && platform.buttons() => {
+                        approval_buttons(event.as_deref(), &mut words)
+                    }
                     (Some(tag), "receipt") => {
                         vec![vec![("接着做…".to_string(), format!("direct:{tag}")), ("看看现在".to_string(), format!("status:{tag}"))]]
                     }
                     // 助手说的话说到了正等着确认的会话：这条上挂「批准 / 拒绝」
-                    (None, _) if platform.buttons() => mentioned_buttons(&words),
+                    (None, _) => event.as_deref().map(approve_buttons).unwrap_or_default(),
                     _ => Vec::new(),
                 };
                 let sent = send_split(&id, &chat, &words, "", &buttons);
                 crate::assistant::mark_delivered(&entry, &id, sent.as_ref().err().map(String::as_str).unwrap_or(""));
-                if let Ok(message) = sent
-                    && let Some(tag) = &tag
+                if let Ok(sent) = sent
+                    && (tag.is_some() || event.is_some())
                 {
-                    let mut sent = SENT.lock().unwrap();
-                    if sent.len() > 500 {
-                        sent.clear();
-                    }
-                    sent.insert(format!("{id}/{message}"), tag.clone());
+                    keep(&id, &chat, &sent, &buttons, json!({ "tag": tag, "event": event }));
                 }
             }
         });

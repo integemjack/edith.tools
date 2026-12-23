@@ -265,13 +265,17 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
       这种不受上限和「没进展」限制，其余几条照拦。那段会话又开了一轮，还挂着的卡片关掉（「它已经接着做别的了」）。还挂着的卡片附在交给助手的
       每句话后面（`[等用户点头的卡片]`）。
     - 聊天工具里卡片单独一条：「#3f2a 登录页 做完了一轮：/ 是否按下面的继续做？/ … / 1. 是 / 2. 否」，能加按钮的带一行「是 / 否」或「开始」
-      （回调 `qa:<卡片>:0:<选项>`，同 Friday）；点了在聊天里回一句结果（那条消息改不了，按钮还在，再点回「已经回答过了」）。不点也行：引用回复那条
+      （回调 `qa:<卡片>:0:<选项>`，同 Friday）；点了那条消息后面写上结局、去掉按钮（同 Friday 的 syncCards；没答成、
+      不认得那条时在聊天里回一句）。在哪答的都改，等确认的回执也一样（「——已批准（Jack）」）；发过的存在 `assistant/posts.json`，常驻那份重启后照样认、照样改。不点也行：引用回复那条
       （编号、选项名，或者自己写一句——交给助手），或者这个聊天只有一张在等时回编号 / 选项名。不是聊天工具里引起的，推到开了「通知」的渠道，
       客户端收一条 `assistant.push`。
     - 测试：单元 `assistant::tests::{same_answers_mean_no_progress, continue_note_says_which_round, own_continues_are_gated,
       question_cards_read_like_fridays}`、`channels::tests::replies_pick_an_option`、`shown_text_tests::relayed_note_is_hidden_and_gives_the_sender`，
       集成 `finished_turns_are_reviewed_and_continued`（假大脑：做完 → 核对 → 接着做 → 没进展拦下 → 关开关出卡片 → 点「是」→ 又开一轮关掉另一张）。
-      聊天工具里的按钮只编过、没用真的 SChat 点过。
+      按钮和改消息：`telegram_messages_follow_the_outcome`、`schat_messages_follow_the_outcome`（假服务器；SChat 的 `replyMarkup.inline`
+      照它服务端的规矩查，2026-12-23 以前写成 `inlineKeyboard`，带按钮的整条被退回），没用真的 SChat 点过。
+    - 常驻那份重启、大脑重起：连上时问一次 `sessions.list`，在干活的、停下来等着用户的（`waiting`）重新上状态板，已经不等了的卡片和回执收掉。
+      它意外退了（`serve.json` 还在），连着它的网关 1 秒后再起一份（一分钟里又退就不再试）。
   - **聊天工具渠道**（`assistant.channels.*`，同 Friday 的 ChannelHub）：SChat 机器人（`/bot/v1` 长轮询；服务器是 HTTPS 自签证书时按 SPKI 指纹认，
     第一次连上记下 `options.pin`，之后对不上不连）、Telegram（Bot API 长轮询）、脚本渠道（`options.script`，stdin / stdout 一行一个 JSON：出
     `{type: "send", chatKey, text, replyTo, buttons}`，入 `{type: "message", chatKey, senderID, senderName, text, group, replyTo}`）。配置在
@@ -455,8 +459,8 @@ cp edith ~/.friday-server/bin/                            # 或者 edith 在 PAT
 还不行的（回 `-32601` 没有，或错误 `4` 说明原因；`server.features` 不报，客户端就不显示）：
 
 - 渠道里批准工具调用（`approveFromChannels`）、流式回复（SChat streams、Telegram 草稿）、发文件和语音回复还没有；问题卡片只有等用户点头才让
-  会话接着做的那两种（「是 / 否」「开始」），会话的 `ask_user`、助手自己问的还没有，卡片答完也不改那条消息（按钮还在）、不带 SChat 的问题卡片样式；
-  助手回答会话的 `ask_user` 问题、附件读取还没有。
+  会话接着做的那两种（「是 / 否」「开始」）和会话的 `ask_user`，助手自己问的还没有，不带 SChat 的问题卡片样式；
+  附件读取还没有。
   不带 `calls` 特性的包（Linux 的 x86、armv7、armv6、riscv64、loong64、ppc64le、s390x）不能打电话、不能连工作通道（渠道列表 `calls: false`；
   客户端设备只有 SSH 进来的反向请求）。
 - 任务模式「不派子智能体」：EDITH 上没有这一档，按原来的（需要时派）做。
