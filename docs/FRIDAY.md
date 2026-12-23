@@ -299,7 +299,9 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
     （`assistant::command_input` / `command_reply`，只记日志、不叫醒大脑）；语音没发出去、合成不了这类提示记成说明（`channels::hint`，去掉外面的全角括号）。
     回复、渠道层回的话、推出去的助手主动说的，发没发成记回那条：`data.delivery[渠道 id] = {ok, error}`（`assistant::mark_delivered`；
     一条发几次有一次没发出去就算没发到、后来发成的不盖掉；客户端助手页上标「没发到 X」）。出错的回复聊天里那条末尾写「（出错了：…）」（没说话也发这一句），
-    被打断的（说了话的）写「（被打断）」；P2P 文字同样。EDITH 的渠道不走流式，Friday 的流式对账（收尾时把聊天里那条改成和助手页一样）这里不用。
+    被打断的（说了话的）写「（被打断）」；P2P 文字同样。SChat 上边写边出（同 Friday 的
+    「流式回复」，SChat bot_api.md §5）：有写完的行、或这段说完去用工具了才开流（一句话的照旧整条发），一秒最多四口；说完了 finish（批准按钮挂在这条上），
+    再对账——收下的和助手页上的不一样就 editMessage 改成一样，改不了把缺的另发。开不成流的、别的聊天工具整条发。用工具前后说的两段中间空一行。
   - **通话**（同 Friday 的 AssistantCalls / AssistantTextSession，Friday 仓库 qt/docs/ASSISTANT.md §8；`calls` 特性，见下面「通话内核」）：SChat 渠道
     （`options.calls`，默认开）连上后 `setCallSettings` 声明能打电话，另开一条通话连接（`ws(s)://服务器/ws`，子协议 `schat-ws.v1`，hello 带机器人 token，
     回 self ack 才算连上，渠道列表的 `callsReady`；每 25 秒 ping，断了 3 秒起翻倍重连），`p2p_*` 信令原样进出。只接主人打来的（设置「接电话」`answerCalls`，
@@ -468,7 +470,7 @@ cp edith ~/.friday-server/bin/                            # 或者 edith 在 PAT
 
 还不行的（回 `-32601` 没有，或错误 `4` 说明原因；`server.features` 不报，客户端就不显示）：
 
-- 渠道里流式回复（SChat streams、Telegram 草稿）还没有；发图片、视频不带缩略图；问题卡片不带 SChat 的问题卡片样式；
+- Telegram 不边写边出（草稿）；发图片、视频不带缩略图；问题卡片不带 SChat 的问题卡片样式；
   附件读取还没有。
   不带 `calls` 特性的包（Linux 的 x86、armv7、armv6、riscv64、loong64、ppc64le、s390x）不能打电话、不能连工作通道（渠道列表 `calls: false`；
   客户端设备只有 SSH 进来的反向请求）。

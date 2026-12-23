@@ -3330,9 +3330,11 @@ fn fake_chat() -> (String, ChatLog, std::sync::Arc<std::sync::Mutex<Vec<Value>>>
     let (log, updates) = (ChatLog::default(), std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new())));
     let (seen, waiting) = (log.clone(), updates.clone());
     let ids = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(100));
+    // 边写边出的那条：写到现在的字、下一口是第几口、服务端已经收了尾
+    let writing = std::sync::Arc::new(std::sync::Mutex::new((String::new(), 0u64, false)));
     std::thread::spawn(move || {
         for mut stream in listener.incoming().map_while(Result::ok) {
-            let (seen, waiting, ids) = (seen.clone(), waiting.clone(), ids.clone());
+            let (seen, waiting, ids, writing) = (seen.clone(), waiting.clone(), ids.clone(), writing.clone());
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let (mut first, mut length) = (String::new(), 0);
@@ -3361,13 +3363,42 @@ fn fake_chat() -> (String, ChatLog, std::sync::Arc<std::sync::Mutex<Vec<Value>>>
                     row.is_empty() || row.len() > 4 || row.iter().any(|button| button["text"].as_str().unwrap().chars().count() > 32)
                 };
                 let refused = schat && !markup.is_null() && (markup["inline"].is_null() || rows.len() > 10 || rows.iter().any(bad));
-                let id = if method == "sendMessage" { ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 } else { 0 };
+                let id = if matches!(method.as_str(), "sendMessage" | "streams") {
+                    ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+                } else {
+                    0
+                };
                 let taken = if method == "getUpdates" { std::mem::take(&mut *waiting.lock().unwrap()) } else { Vec::new() };
                 if method == "getUpdates" && taken.is_empty() {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 let answer = match (schat, method.as_str()) {
                     _ if uploading => json!({ "url": format!("/media/{method}") }),
+                    (true, "streams") => {
+                        *writing.lock().unwrap() = Default::default();
+                        json!({ "success": true, "messageId": id, "streamId": "s1" })
+                    }
+                    (true, "append") => {
+                        let mut now = writing.lock().unwrap();
+                        let delta = body["delta"].as_str().unwrap();
+                        // 「【丢】」：收下了，回话却没到（第一次）；「【停】」：服务端闲久了已经收了尾
+                        now.2 |= delta.contains("【停】");
+                        match body["index"].as_u64().unwrap() {
+                            _ if now.2 => json!({ "error": "not_found", "status": "404 Not Found" }),
+                            index if index != now.1 => json!({ "error": "bad_index", "expected": now.1, "status": "409 Conflict" }),
+                            _ => {
+                                now.0 += delta;
+                                now.1 += 1;
+                                if delta.contains("【丢】") {
+                                    json!({ "error": "busy", "status": "502 Bad Gateway" })
+                                } else {
+                                    json!({ "success": true })
+                                }
+                            }
+                        }
+                    }
+                    (true, "finish") if writing.lock().unwrap().2 => json!({ "error": "not_found", "status": "404 Not Found" }),
+                    (true, "finish") => json!({ "success": true, "content": writing.lock().unwrap().0 }),
                     (true, _) if refused => json!({ "error": "bad_reply_markup" }),
                     (true, "me") => json!({ "success": true, "bot": { "id": 9, "nickname": "助手" } }),
                     (true, "getUpdates") => json!({ "updates": taken }),
@@ -3381,7 +3412,7 @@ fn fake_chat() -> (String, ChatLog, std::sync::Arc<std::sync::Mutex<Vec<Value>>>
                     body["_id"] = json!(id);
                     seen.lock().unwrap().push((method, body));
                 }
-                let status = if refused { "400 Bad Request" } else { "200 OK" };
+                let status = answer["status"].as_str().unwrap_or(if refused { "400 Bad Request" } else { "200 OK" });
                 let answer = answer.to_string();
                 let _ = write!(
                     stream,
@@ -4099,191 +4130,297 @@ fn channel_replies_show_on_the_assistant_page() {
     assert_eq!(kept["data"]["delivery"][&id]["ok"], false, "{kept}");
 }
 
+/// 助手在一台假的大脑上、接着假的聊天工具
+struct Rig {
+    home: PathBuf,
+    work: PathBuf,
+    client: Client,
+    resident: Link,
+    /// 助手自己那段会话
+    session: String,
+    base: String,
+    log: ChatLog,
+    updates: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    _brain: FakeBrain,
+}
+
+impl Rig {
+    fn new(name: &str) -> Rig {
+        let home = scratch(name);
+        let work = home.join("work");
+        std::fs::create_dir_all(work.join(".git")).unwrap();
+        write_session(&home, &work);
+        let brain = FakeBrain::new();
+        register(&home, &brain, &work);
+        let (base, log, updates) = fake_chat();
+        let env = [("EDITH_FRIDAY_HUB_IDLE", "60"), ("EDITH_FRIDAY_TELEGRAM_API", base.as_str()), ("EDITH_FRIDAY_CHANNEL_POLL", "1")];
+        let mut client = Client::start_with(&home, &work, &env);
+        let hello = client.send("hello", json!({ "protocol": 1 }));
+        let mut resident = None;
+        for _ in 0..2 {
+            let mut link = brain.accept(15).expect("少了一条连接");
+            let name = link.handshake(json!({ "name": "EDITH", "version": "test" }))["name"].clone();
+            let list = link.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+            reply(&mut link, &list, json!([]));
+            if name == "friday" {
+                resident = Some(link);
+            } else {
+                let agents = link.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+                reply(&mut link, &agents, json!([]));
+                std::mem::forget(link);
+            }
+        }
+        assert!(client.reply(hello).get("error").is_none());
+        client.request("assistant.settings.update", json!({ "enabled": true, "autoWakesPerHour": 0 }));
+        client.request("assistant.subscribe", json!({ "count": 1 }));
+        Rig { home, work, client, resident: resident.unwrap(), session: String::new(), base, log, updates, _brain: brain }
+    }
+
+    /// 接一个聊天工具，主人是小王（7）
+    fn add(&mut self, kind: &str, chat: &str) {
+        self.client.request(
+            "assistant.channels.add",
+            json!({ "kind": kind, "name": "测试", "token": "test-token", "options": { "server": self.base, "calls": false },
+                "owners": [{ "senderID": "7", "chatKey": chat, "name": "小王" }] }),
+        );
+    }
+
+    /// 等一句话交给助手，这一轮叫 turn；回交过去的字
+    fn take_turn(&mut self, turn: &str) -> String {
+        loop {
+            let message = self
+                .resident
+                .wait_for(15, |message| message["method"] == "sessions.create" || message["method"] == "sense")
+                .unwrap_or_else(|| panic!("{turn} 没交给助手"));
+            if message["method"] == "sessions.create" {
+                self.session = message["params"]["id"].as_str().unwrap().to_string();
+                let meta = json!({ "type": "meta", "id": self.session, "cwd": self.work, "owner": "#assistant",
+                    "created": "2026-12-23T10:00:00+08:00" });
+                std::fs::write(sessions_dir(&self.home).join(format!("{}.jsonl", self.session)), format!("{meta}\n")).unwrap();
+                reply(&mut self.resident, &message, json!({}));
+                continue;
+            }
+            reply(&mut self.resident, &message, json!({ "session": self.session, "disposition": "started", "turn": turn }));
+            self.push(turn, "turn.started", json!({ "text": "", "origin": { "kind": "user" } }));
+            std::thread::sleep(Duration::from_millis(300));
+            return message["params"]["text"].as_str().unwrap_or("").to_string();
+        }
+    }
+
+    fn push(&mut self, turn: &str, kind: &str, data: Value) {
+        push(&mut self.resident, &self.session, turn, kind, data);
+    }
+
+    fn act(&mut self, turn: &str, action: &str, arguments: Value) -> u64 {
+        self.resident.start("act", json!({ "call": "c", "action": action, "arguments": arguments, "session": self.session, "turn": turn }))
+    }
+
+    fn result(&mut self, call: u64) -> (bool, String) {
+        let done = self.resident.reply_to(call, 10);
+        (done["result"]["ok"].as_bool().unwrap_or(false), done["result"]["text"].as_str().unwrap_or("").to_string())
+    }
+
+    fn finish(&mut self, turn: &str, answer: &str) {
+        self.push(turn, "done", json!({ "answer": answer, "stopped": false, "error": null }));
+    }
+}
+
+/// 发到聊天工具的这一种请求
+fn sent(log: &ChatLog, method: &str) -> Vec<Value> {
+    log.lock().unwrap().iter().filter(|(name, _)| name == method).map(|(_, body)| body.clone()).collect()
+}
+
 /// 助手发文件给用户（send_file）：在聊天工具里说的发回那个聊天，桌面端说的带 to_chat 才发；挂在那条回复上。
 /// 用户给的附件转给会话（send_to_session 的 attachments）：写在话后面，图片直接给模型看
 #[test]
 fn assistant_sends_files_and_passes_them_on() {
-    let home = scratch("friday-files");
-    let work = home.join("work");
-    std::fs::create_dir_all(work.join(".git")).unwrap();
-    write_session(&home, &work);
-    let brain = FakeBrain::new();
-    register(&home, &brain, &work);
-    let (base, log, updates) = fake_chat();
-    let env = [("EDITH_FRIDAY_HUB_IDLE", "60"), ("EDITH_FRIDAY_TELEGRAM_API", base.as_str()), ("EDITH_FRIDAY_CHANNEL_POLL", "1")];
-    let mut client = Client::start_with(&home, &work, &env);
-    let hello = client.send("hello", json!({ "protocol": 1 }));
-    let mut resident = None;
-    for _ in 0..2 {
-        let mut link = brain.accept(15).expect("少了一条连接");
-        let name = link.handshake(json!({ "name": "EDITH", "version": "test" }))["name"].clone();
-        let list = link.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
-        reply(&mut link, &list, json!([]));
-        if name == "friday" {
-            resident = Some(link);
-        } else {
-            let agents = link.wait_for(10, |message| message["method"] == "agents.list").unwrap();
-            reply(&mut link, &agents, json!([]));
-            std::mem::forget(link);
-        }
-    }
-    let mut resident = resident.unwrap();
-    assert!(client.reply(hello).get("error").is_none());
-    client.request("assistant.settings.update", json!({ "enabled": true, "autoWakesPerHour": 0 }));
-    client.request("assistant.subscribe", json!({ "count": 1 }));
-    let add = |client: &mut Client, kind: &str, chat: &str| {
-        client.request(
-            "assistant.channels.add",
-            json!({ "kind": kind, "name": "测试", "token": "test-token", "options": { "server": base, "calls": false },
-                "owners": [{ "senderID": "7", "chatKey": chat, "name": "小王" }] }),
-        );
-    };
+    let mut rig = Rig::new("friday-files");
     // 两个共用一个假服务器的收件箱：SChat 等 Telegram 那句收到了再接
-    add(&mut client, "telegram", "7");
-    let picture = work.join("图 一.png");
+    rig.add("telegram", "7");
+    let picture = rig.work.join("图 一.png");
     let png = [b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".as_slice(), &[0, 0, 2, 0, 0, 0, 1, 0, 8]].concat();
     std::fs::write(&picture, png).unwrap();
-    let report = work.join("报告.md");
+    let report = rig.work.join("报告.md");
     std::fs::write(&report, "# 报告").unwrap();
 
-    let assistant = std::cell::RefCell::new(String::new());
-    let take_turn = |resident: &mut Link, turn: &str| -> String {
-        loop {
-            let message = resident
-                .wait_for(15, |message| message["method"] == "sessions.create" || message["method"] == "sense")
-                .unwrap_or_else(|| panic!("{turn} 没交给助手"));
-            if message["method"] == "sessions.create" {
-                let id = message["params"]["id"].as_str().unwrap().to_string();
-                let meta = json!({ "type": "meta", "id": id, "cwd": work, "owner": "#assistant", "created": "2026-12-23T10:00:00+08:00" });
-                std::fs::write(sessions_dir(&home).join(format!("{id}.jsonl")), format!("{meta}\n")).unwrap();
-                *assistant.borrow_mut() = id;
-                reply(resident, &message, json!({}));
-                continue;
-            }
-            let session = assistant.borrow().clone();
-            reply(resident, &message, json!({ "session": session, "disposition": "started", "turn": turn }));
-            push(resident, &session, turn, "turn.started", json!({ "text": "", "origin": { "kind": "user" } }));
-            std::thread::sleep(Duration::from_millis(300));
-            return message["params"]["text"].as_str().unwrap_or("").to_string();
-        }
-    };
-    let act = |resident: &mut Link, turn: &str, action: &str, arguments: Value| -> u64 {
-        let session = assistant.borrow().clone();
-        resident.start("act", json!({ "call": "c", "action": action, "arguments": arguments, "session": session, "turn": turn }))
-    };
-    let result = |resident: &mut Link, call: u64| -> (bool, String) {
-        let done = resident.reply_to(call, 10);
-        (done["result"]["ok"].as_bool().unwrap_or(false), done["result"]["text"].as_str().unwrap_or("").to_string())
-    };
-    let finish = |resident: &mut Link, turn: &str, answer: &str| {
-        let session = assistant.borrow().clone();
-        push(resident, &session, turn, "done", json!({ "answer": answer, "stopped": false, "error": null }));
-    };
-    let sent = |method: &str| -> Vec<Value> {
-        log.lock().unwrap().iter().filter(|(name, _)| name == method).map(|(_, body)| body.clone()).collect()
-    };
+    let log = rig.log.clone();
     let wait = |what: &str, seen: &dyn Fn() -> bool| {
         assert!(edith_tools_support::wait_until(10, seen), "{what}：{:?}", log.lock().unwrap());
     };
     let media = |body: &Value| body["type"] != "text" && !body["content"].is_null();
 
     // 1. Telegram 里说的：图发成图片、报告发成文件，回到那个聊天；话先到。SChat 那边没有
-    updates.lock().unwrap().push(json!({ "update_id": 1, "message": { "message_id": 5, "chat": { "id": 7, "type": "private" },
+    rig.updates.lock().unwrap().push(json!({ "update_id": 1, "message": { "message_id": 5, "chat": { "id": 7, "type": "private" },
         "from": { "id": 7, "first_name": "小王" }, "text": "把图和报告发我" } }));
-    take_turn(&mut resident, "f1");
-    let call = act(&mut resident, "f1", "send_file", json!({ "path": work.join("没有.png") }));
-    assert!(result(&mut resident, call).1.starts_with("没发：这台机器上没有这个文件"));
+    rig.take_turn("f1");
+    let call = rig.act("f1", "send_file", json!({ "path": rig.work.join("没有.png") }));
+    assert!(rig.result(call).1.starts_with("没发：这台机器上没有这个文件"));
     for path in [&picture, &report] {
-        let call = act(&mut resident, "f1", "send_file", json!({ "path": path }));
-        let (ok, told) = result(&mut resident, call);
+        let call = rig.act("f1", "send_file", json!({ "path": path }));
+        let (ok, told) = rig.result(call);
         assert!(ok && told.contains("发到聊天里"), "{told}");
     }
-    finish(&mut resident, "f1", "给你");
-    wait("文件没发到 Telegram", &|| !sent("sendPhoto").is_empty() && !sent("sendDocument").is_empty());
-    let form = sent("sendPhoto")[0]["form"].as_str().unwrap().to_string();
+    rig.finish("f1", "给你");
+    wait("文件没发到 Telegram", &|| !sent(&rig.log, "sendPhoto").is_empty() && !sent(&rig.log, "sendDocument").is_empty());
+    let form = sent(&rig.log, "sendPhoto")[0]["form"].as_str().unwrap().to_string();
     assert!(
         form.contains("name=\"chat_id\"\r\n\r\n7\r\n")
             && form.contains("name=\"photo\"; filename=\"图 一.png\"")
             && form.contains("image/png")
     );
-    assert!(sent("sendDocument")[0]["form"].as_str().unwrap().contains("filename=\"报告.md\""));
+    assert!(sent(&rig.log, "sendDocument")[0]["form"].as_str().unwrap().contains("filename=\"报告.md\""));
     let order: Vec<String> = log.lock().unwrap().iter().map(|(name, _)| name.clone()).filter(|name| name.starts_with("send")).collect();
     let at = |name: &str| order.iter().position(|one| one == name).unwrap();
     assert!(at("sendMessage") < at("sendPhoto") && at("sendPhoto") < at("sendDocument"), "{order:?}");
-    let answered = client.event("assistant.entry", |params| params["entry"]["kind"] == "assistant" && params["entry"]["text"] == "给你");
+    let answered =
+        rig.client.event("assistant.entry", |params| params["entry"]["kind"] == "assistant" && params["entry"]["text"] == "给你");
     let files = answered["params"]["entry"]["data"]["attachments"].clone();
     assert_eq!(files, json!([{ "path": picture, "name": "图 一.png" }, { "path": report, "name": "报告.md" }]));
 
     // 2. 桌面端说的：不带 to_chat 只在助手页；带了两边都发
-    add(&mut client, "schat", "user:7");
-    let saying = client.send("assistant.say", json!({ "text": "给我看看那张图" }));
-    take_turn(&mut resident, "f2");
-    client.reply(saying);
-    let call = act(&mut resident, "f2", "send_file", json!({ "path": picture }));
-    let (_, told) = result(&mut resident, call);
+    rig.add("schat", "user:7");
+    let saying = rig.client.send("assistant.say", json!({ "text": "给我看看那张图" }));
+    rig.take_turn("f2");
+    rig.client.reply(saying);
+    let call = rig.act("f2", "send_file", json!({ "path": picture }));
+    let (_, told) = rig.result(call);
     assert!(told.contains("不会发到聊天工具里"), "{told}");
-    finish(&mut resident, "f2", "在这");
-    client.event("assistant.entry", |params| params["entry"]["text"] == "在这" && params["entry"]["data"]["attachments"].is_array());
+    rig.finish("f2", "在这");
+    rig.client.event("assistant.entry", |params| params["entry"]["text"] == "在这" && params["entry"]["data"]["attachments"].is_array());
     std::thread::sleep(Duration::from_millis(500));
-    assert_eq!((sent("sendPhoto").len(), sent("image").len()), (1, 0), "没说发到手机上");
-    let saying = client.send("assistant.say", json!({ "text": "发到我手机上" }));
-    take_turn(&mut resident, "f3");
-    client.reply(saying);
-    let call = act(&mut resident, "f3", "send_file", json!({ "path": picture, "to_chat": true }));
-    let (_, told) = result(&mut resident, call);
+    assert_eq!((sent(&rig.log, "sendPhoto").len(), sent(&rig.log, "image").len()), (1, 0), "没说发到手机上");
+    let saying = rig.client.send("assistant.say", json!({ "text": "发到我手机上" }));
+    rig.take_turn("f3");
+    rig.client.reply(saying);
+    let call = rig.act("f3", "send_file", json!({ "path": picture, "to_chat": true }));
+    let (_, told) = rig.result(call);
     assert!(told.contains("测试") && told.contains("、"), "两个聊天工具都说到：{told}");
-    let call = act(&mut resident, "f3", "send_voice", json!({ "text": "你好" }));
-    let (ok, told) = result(&mut resident, call);
+    let call = rig.act("f3", "send_voice", json!({ "text": "你好" }));
+    let (ok, told) = rig.result(call);
     assert!(!ok && told.contains("没有能「说话」的服务"), "{told}");
-    finish(&mut resident, "f3", "发了");
-    wait("没发到 SChat", &|| sent("sendPhoto").len() == 2 && sent("sendMessage").iter().any(media));
-    let upload = sent("image")[0]["form"].as_str().unwrap().to_string();
+    rig.finish("f3", "发了");
+    wait("没发到 SChat", &|| sent(&rig.log, "sendPhoto").len() == 2 && sent(&rig.log, "sendMessage").iter().any(media));
+    let upload = sent(&rig.log, "image")[0]["form"].as_str().unwrap().to_string();
     assert!(upload.contains("name=\"width\"\r\n\r\n512") && upload.contains("name=\"height\"\r\n\r\n256"), "{upload}");
-    let body = sent("sendMessage").into_iter().find(media).unwrap();
+    let body = sent(&rig.log, "sendMessage").into_iter().find(media).unwrap();
     let content: Value = serde_json::from_str(body["content"].as_str().unwrap()).unwrap();
     assert_eq!((body["to"].as_str(), body["type"].as_str()), (Some("user:7"), Some("image")));
     assert_eq!(content, json!({ "url": "/media/image", "width": 512, "height": 256 }));
 
     // 3. 带着附件来的：转给会话
-    let saying = client.send("assistant.say", json!({ "text": "照这张图改首页", "attachments": [picture] }));
-    let said = take_turn(&mut resident, "f4");
-    client.reply(saying);
+    let saying = rig.client.send("assistant.say", json!({ "text": "照这张图改首页", "attachments": [picture] }));
+    let said = rig.take_turn("f4");
+    rig.client.reply(saying);
     assert!(said.contains(&format!("[附件]\n- {}", picture.display())), "{said}");
-    let call = act(
-        &mut resident,
-        "f4",
-        "send_to_session",
-        json!({ "session": "#5d0c", "text": "「照这张图改首页」", "attachments": ["/没有/这张.png"] }),
-    );
-    assert!(result(&mut resident, call).1.starts_with("没发：这台机器上没有这个附件"));
     let call =
-        act(&mut resident, "f4", "send_to_session", json!({ "session": "#5d0c", "text": "「照这张图改首页」", "attachments": [picture] }));
-    let sense = resident.wait_for(10, |message| message["method"] == "sense").expect("没转给会话");
+        rig.act("f4", "send_to_session", json!({ "session": "#5d0c", "text": "「照这张图改首页」", "attachments": ["/没有/这张.png"] }));
+    assert!(rig.result(call).1.starts_with("没发：这台机器上没有这个附件"));
+    let call = rig.act("f4", "send_to_session", json!({ "session": "#5d0c", "text": "「照这张图改首页」", "attachments": [picture] }));
+    let sense = rig.resident.wait_for(10, |message| message["method"] == "sense").expect("没转给会话");
     assert_eq!(sense["params"]["text"], format!("「照这张图改首页」\n\n（附件，在这台机器上：{}）", picture.display()));
     assert_eq!((&sense["params"]["session"], &sense["params"]["images"]), (&json!(SESSION), &json!([picture])));
-    reply(&mut resident, &sense, json!({ "disposition": "started", "turn": "t1" }));
-    assert!(result(&mut resident, call).0);
-    finish(&mut resident, "f4", "转给它了");
+    reply(&mut rig.resident, &sense, json!({ "disposition": "started", "turn": "t1" }));
+    assert!(rig.result(call).0);
+    rig.finish("f4", "转给它了");
 
     // 4. 有能念话的服务了：说完那句再发一条语音，念的话写在那条回复上
     let (voice, _) = fake_service();
     let voice =
         json!({ "id": "丁", "title": "丁", "baseURL": voice.replace("/v1", "/voice/v1"), "model": "m", "apiKeySecret": "VOICE_KEY" });
-    std::fs::write(home.join("config.json"), json!({ "engines": [voice], "defaultEngine": "丁" }).to_string()).unwrap();
-    std::fs::write(home.join("secrets.json"), json!({ "VOICE_KEY": "k" }).to_string()).unwrap();
+    std::fs::write(rig.home.join("config.json"), json!({ "engines": [voice], "defaultEngine": "丁" }).to_string()).unwrap();
+    std::fs::write(rig.home.join("secrets.json"), json!({ "VOICE_KEY": "k" }).to_string()).unwrap();
     let mut ready = || {
-        let all = client.request("capabilities.state", json!({}))["toolModels"].clone();
+        let all = rig.client.request("capabilities.state", json!({}))["toolModels"].clone();
         all.as_array().unwrap().iter().any(|item| item["kind"] == "speech" && !item["current"].is_null())
     };
     assert!(edith_tools_support::wait_until(20, &mut ready), "没认出能念话的服务");
-    let saying = client.send("assistant.say", json!({ "text": "发条语音跟我说做完了" }));
-    take_turn(&mut resident, "f5");
-    client.reply(saying);
-    let call = act(&mut resident, "f5", "send_voice", json!({ "text": "都做完了，放心" }));
-    let (ok, told) = result(&mut resident, call);
+    let saying = rig.client.send("assistant.say", json!({ "text": "发条语音跟我说做完了" }));
+    rig.take_turn("f5");
+    rig.client.reply(saying);
+    let call = rig.act("f5", "send_voice", json!({ "text": "都做完了，放心" }));
+    let (ok, told) = rig.result(call);
     assert!(ok && told.contains("7 个字") && !told.contains('、'), "只有 SChat 发得了语音：{told}");
-    finish(&mut resident, "f5", "（不说）");
-    wait("语音没发到 SChat", &|| sent("sendMessage").iter().any(|body| body["type"] == "audio"));
-    assert!(sent("audio")[0]["form"].as_str().unwrap().contains("RIFF"));
-    client.event("assistant.entry", |params| params["entry"]["data"]["voices"] == json!(["都做完了，放心"]));
+    rig.finish("f5", "（不说）");
+    wait("语音没发到 SChat", &|| sent(&rig.log, "sendMessage").iter().any(|body| body["type"] == "audio"));
+    assert!(sent(&rig.log, "audio")[0]["form"].as_str().unwrap().contains("RIFF"));
+    rig.client.event("assistant.entry", |params| params["entry"]["data"]["voices"] == json!(["都做完了，放心"]));
+}
+
+/// SChat 里说的：回复边写边出（写完的行、去用工具前的那句），说完了那条和助手页上一样；一句话的照旧整条发
+#[test]
+fn replies_are_written_out_as_they_come_in_schat() {
+    let mut rig = Rig::new("friday-streams");
+    rig.add("schat", "user:7");
+    let log = rig.log.clone();
+    let mut count = 0;
+    let mut ask = |rig: &mut Rig, turn: &str| {
+        count += 1;
+        rig.updates.lock().unwrap().push(json!({ "updateId": count, "type": "message", "sender": { "id": 7, "nickname": "小王" },
+            "message": { "type": "text", "from": "user", "senderId": 7, "content": format!("问 {turn}") } }));
+        rig.take_turn(turn);
+    };
+    let wait = |what: &str, seen: &dyn Fn() -> bool| {
+        assert!(edith_tools_support::wait_until(10, seen), "{what}：{:?}", log.lock().unwrap());
+    };
+    let deltas = || -> Vec<String> { sent(&log, "append").iter().map(|body| body["delta"].as_str().unwrap().to_string()).collect() };
+    let said = |words: &str| sent(&log, "sendMessage").iter().any(|body| body["content"] == words);
+    let edited = |words: &str| sent(&log, "editMessage").iter().any(|body| body["content"] == words);
+    // 助手页上那条：全文、发到了
+    let settled = |rig: &mut Rig, words: &str| {
+        rig.client.event("assistant.entry", |params| params["entry"]["text"] == words && params["entry"]["data"]["delivery"].is_object());
+    };
+
+    // 1. 一句话的：整条发，不开流
+    ask(&mut rig, "s1");
+    rig.push("s1", "text", json!({ "text": "好的" }));
+    rig.finish("s1", "好的");
+    wait("没发", &|| said("好的"));
+    assert!(sent(&log, "streams").is_empty());
+
+    // 2. 写完一行出一行，没换行的等着；去用工具了就都出；再说的另起一段
+    ask(&mut rig, "s2");
+    rig.push("s2", "text", json!({ "text": "## 先看日志\n再看" }));
+    wait("第一行没出", &|| deltas() == ["先看日志"]);
+    std::thread::sleep(Duration::from_millis(100));
+    rig.push("s2", "text", json!({ "text": "**配置**。" }));
+    rig.push("s2", "tool", json!({ "id": "c1", "name": "read_file", "arguments": {} }));
+    wait("去用工具前的那句没出", &|| deltas().concat() == "先看日志\n再看配置。");
+    assert_eq!(sent(&log, "streams")[0]["to"], "user:7");
+    assert!(sent(&log, "finish").is_empty());
+    rig.push("s2", "text", json!({ "text": "找到了" }));
+    rig.finish("s2", "找到了");
+    wait("没收尾", &|| sent(&log, "finish").len() == 1);
+    assert_eq!(deltas().concat(), "先看日志\n再看配置。\n\n找到了");
+    settled(&mut rig, "## 先看日志\n再看**配置**。\n\n找到了");
+
+    // 3. 收下了、回话没到的那口重发一次，不写重
+    let before = deltas().len();
+    ask(&mut rig, "s3");
+    rig.push("s3", "text", json!({ "text": "【丢】一\n" }));
+    wait("没重发", &|| deltas()[before..] == ["【丢】一", "【丢】一"]);
+    std::thread::sleep(Duration::from_millis(100));
+    rig.push("s3", "text", json!({ "text": "二\n三" }));
+    rig.finish("s3", "三");
+    wait("没收尾", &|| sent(&log, "finish").len() == 2);
+    let indexes: Vec<u64> = sent(&log, "append")[before..].iter().map(|body| body["index"].as_u64().unwrap()).collect();
+    assert_eq!(indexes[..3], [0, 0, 1], "{:?}", &deltas()[before..]);
+
+    // 4. 写到一半服务端先收了尾：把那条改成全文，不另发
+    ask(&mut rig, "s4");
+    rig.push("s4", "text", json!({ "text": "开头\n" }));
+    let before = deltas().len();
+    wait("没出", &|| deltas().last().is_some_and(|delta| delta == "开头") && deltas().len() >= before);
+    std::thread::sleep(Duration::from_millis(100));
+    rig.push("s4", "text", json!({ "text": "【停】中间\n结尾" }));
+    rig.finish("s4", "结尾");
+    wait("没改成全文", &|| edited("开头\n【停】中间\n结尾"));
+    let messages = sent(&log, "sendMessage").len();
+
+    // 5. 被打断：那条后面写上
+    ask(&mut rig, "s5");
+    rig.push("s5", "text", json!({ "text": "正在写\n" }));
+    wait("没出", &|| deltas().last().is_some_and(|delta| delta == "正在写"));
+    rig.push("s5", "done", json!({ "answer": "", "stopped": true, "error": null }));
+    wait("没写上被打断", &|| deltas().last().is_some_and(|delta| delta == "\n\n（被打断）"));
+    assert_eq!(sent(&log, "sendMessage").len(), messages, "都在各自那条里，没有另发的");
 }

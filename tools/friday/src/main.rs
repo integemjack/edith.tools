@@ -32315,6 +32315,8 @@ mod assistant {
         /// 这一轮用 ask_user 问的（挂在这条回复上，一轮最多一张）
         question: Option<Value>,
         /// 说完要发的文件、要念的话（send_file / send_voice）；chats 是不在聊天工具里说的时发到哪几个渠道
+        /// 这段说完、去用工具了：再说的另起一段
+        paused: bool,
         files: Vec<String>,
         voices: Vec<String>,
         file_chats: Vec<String>,
@@ -32357,6 +32359,7 @@ mod assistant {
                 reply.entry = None;
                 reply.details.clear();
                 reply.question = None;
+                reply.paused = false;
                 reply.files.clear();
                 reply.voices.clear();
                 reply.file_chats.clear();
@@ -32371,13 +32374,20 @@ mod assistant {
                 let piece = text(data, "text").to_string();
                 let snapshot = {
                     let mut reply = REPLY.lock().unwrap();
-                    let source = reply.source.clone();
+                    let (source, paused) = (reply.source.clone(), reply.paused);
                     let entry = reply.entry.get_or_insert_with(|| {
                         let mut item = entry("assistant", if source == "receipt" { "" } else { &source }, "", json!({}));
                         item["streaming"] = json!(true);
                         item
                     });
-                    entry["text"] = json!(format!("{}{piece}", text(entry, "text")));
+                    let before = text(entry, "text");
+                    let after_tool = paused && !before.trim().is_empty() && !piece.trim().is_empty();
+                    let whole =
+                        if after_tool { format!("{}\n\n{}", before.trim_end(), piece.trim_start()) } else { format!("{before}{piece}") };
+                    entry["text"] = json!(whole);
+                    if !piece.trim().is_empty() {
+                        reply.paused = false;
+                    }
                     let due = reply.last_emit.is_none_or(|at| at.elapsed() >= Duration::from_millis(80));
                     if due {
                         reply.last_emit = Some(Instant::now());
@@ -32388,7 +32398,19 @@ mod assistant {
                     // 看着像「（不说）」的先不给看
                     if !is_silent(text(&entry, "text")) {
                         crate::notify_all_clients("assistant.entry", json!({ "entry": entry }));
+                        crate::channels::writing(text(&entry, "source"), text(&entry, "id"), text(&entry, "text"), false);
                     }
+                }
+            }
+            "tool" => {
+                // 这段说完了：在聊天工具里说的，没换行的最后一句也写过去（用工具要好一阵）
+                let said = {
+                    let mut reply = REPLY.lock().unwrap();
+                    reply.paused = true;
+                    reply.entry.clone().filter(|entry| !is_silent(text(entry, "text")))
+                };
+                if let Some(entry) = said {
+                    crate::channels::writing(text(&entry, "source"), text(&entry, "id"), text(&entry, "text"), true);
                 }
             }
             "result" => {
@@ -34734,6 +34756,17 @@ mod channels {
 
     type Buttons = Vec<Vec<(String, String)>>;
 
+    /// 聊天工具里正写着的一条
+    #[derive(Default)]
+    struct Stream {
+        id: String,
+        message: String,
+        /// 下一口是第几口
+        index: u64,
+        /// 服务端收下了的全文
+        landed: String,
+    }
+
     /// 要发的一个文件，量好的（量不出来的留空，文件照发；同 Friday 的 ChannelMedia，缩略图不做，收的那边拉原图）
     #[derive(Default)]
     struct Media {
@@ -34815,6 +34848,21 @@ mod channels {
         /// 一条最多多少字（0 = 不切）
         fn max_length(&self) -> usize;
         fn buttons(&self) -> bool;
+        /// 开一条边写边出的消息（同 Friday 渠道的 capabilities.stream）。不会的平台（默认）回 Err，整条发
+        fn open_stream(&self, _chat: &str) -> Result<Stream, String> {
+            Err("这个聊天工具不能边写边出".into())
+        }
+        fn streams(&self) -> bool {
+            false
+        }
+        /// 接着写一口。回 Err 就是不能再写了（超长、服务端已经结束了它、一直发不出去）
+        fn append(&self, _stream: &mut Stream, _delta: &str) -> Result<(), String> {
+            Err(String::new())
+        }
+        /// 写完了（挂上按钮）：没写进东西的撤回、收的那边没有这条（message 清空）；没收成尾的回 false
+        fn finish_stream(&self, _stream: &mut Stream, _buttons: &Buttons) -> bool {
+            false
+        }
         /// 发一个文件（图片、视频、语音、别的）：回平台的消息 id。发不了的平台（默认）回 Err
         fn send_media(&self, _chat: &str, _media: &Media) -> Result<String, String> {
             Err("这个聊天工具发不了文件".into())
@@ -34884,7 +34932,7 @@ mod channels {
             let json = response.json();
             if !(200..300).contains(&response.status) {
                 let error = json["error"].as_str().map(str::to_string).unwrap_or_else(|| format!("HTTP {}", response.status));
-                return Ok((response.status, json!({ "error": error, "retryAfter": json["retryAfter"] })));
+                return Ok((response.status, json!({ "error": error, "retryAfter": json["retryAfter"], "expected": json["expected"] })));
             }
             Ok((response.status, json))
         }
@@ -34983,6 +35031,69 @@ mod channels {
             let id = message.parse::<i64>().map_err(|_| "没有消息 id".to_string())?;
             let body = json!({ "messageId": id, "content": words, "replyMarkup": Self::markup(buttons) });
             self.send_body("/bot/v1/editMessage", &body).map(|_| ())
+        }
+
+        fn streams(&self) -> bool {
+            true
+        }
+
+        /// 流式（SChat bot_api.md §5，同 Friday 的 SChatChannel）：开一条，逐口追加（index 连续），finish 时才发推送
+        fn open_stream(&self, chat: &str) -> Result<Stream, String> {
+            let _order = self.sending.lock().unwrap();
+            let (_, reply) = self.post("/bot/v1/streams", &json!({ "to": chat, "clientMsgId": uuid::Uuid::new_v4().to_string() }), 30)?;
+            match (reply["error"].as_str(), reply["streamId"].as_str()) {
+                (Some(error), _) => Err(error.to_string()),
+                (_, Some(id)) => Ok(Stream {
+                    id: id.to_string(),
+                    message: reply["messageId"].as_i64().map(|id| id.to_string()).unwrap_or_default(),
+                    ..Stream::default()
+                }),
+                _ => Err("没开成流".into()),
+            }
+        }
+
+        fn append(&self, stream: &mut Stream, delta: &str) -> Result<(), String> {
+            let path = format!("/bot/v1/streams/{}/append", stream.id);
+            let mut failures = 0;
+            for _ in 0..20 {
+                let sent = self.post(&path, &json!({ "index": stream.index, "delta": delta }), 30);
+                let (status, reply) = sent.unwrap_or_else(|error| (0, json!({ "error": error })));
+                let expected = reply["expected"].as_u64();
+                match status {
+                    // 409 说下一口该是 index + 1：上次没等到回话的那口其实收下了
+                    _ if reply["error"].is_null() || (status == 409 && expected == Some(stream.index + 1)) => {
+                        stream.index += 1;
+                        stream.landed.push_str(delta);
+                        return Ok(());
+                    }
+                    409 if expected.is_some() => stream.index = expected.unwrap(),
+                    429 => std::thread::sleep(Duration::from_secs(reply["retryAfter"].as_u64().unwrap_or(1).clamp(1, 30))),
+                    // 断网、服务端出错：同一口原样再发，服务端按 index 去重
+                    0 | 500.. if failures < 3 => {
+                        failures += 1;
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                    _ => return Err(text(&reply, "error").to_string()),
+                }
+            }
+            Err("一直没写进去".into())
+        }
+
+        fn finish_stream(&self, stream: &mut Stream, buttons: &Buttons) -> bool {
+            let wrote = stream.index > 0;
+            let body = if wrote && !buttons.is_empty() { json!({ "replyMarkup": Self::markup(buttons) }) } else { json!({}) };
+            let (status, reply) = self
+                .post(&format!("/bot/v1/streams/{}/{}", stream.id, if wrote { "finish" } else { "abort" }), &body, 30)
+                .unwrap_or_else(|error| (0, json!({ "error": error })));
+            let done = reply["error"].is_null();
+            if done && let Some(content) = reply["content"].as_str() {
+                stream.landed = content.to_string();
+            }
+            // 没写进东西的撤回了；404 是服务端已经替它收了尾（闲了 120 秒），那条还在
+            if !wrote && (reply["recalled"] == json!(true) || status != 404) {
+                stream.message.clear();
+            }
+            done
         }
 
         /// 先传 /upload/<kind>，再按 content 注册表发：image / video / audio {url, thumb?, width?, height?, duration?, wave?}、file {url, name}
@@ -35871,9 +35982,12 @@ mod channels {
 
     /// 发一段（纯文本、超长切条）：回最后一条的消息 id；发不出去回原因（切的几条有一条没发出去就停）
     fn send_split(id: &str, chat: &str, words: &str, reply_to: &str, buttons: &Buttons) -> Result<(String, String), String> {
+        send_plain(id, chat, &plain_text(words), reply_to, buttons)
+    }
+
+    fn send_plain(id: &str, chat: &str, plain: &str, reply_to: &str, buttons: &Buttons) -> Result<(String, String), String> {
         let platform = platform(id).ok_or_else(|| "渠道没连上".to_string())?;
-        let plain = plain_text(words);
-        let parts = split(&plain, platform.max_length());
+        let parts = split(plain, platform.max_length());
         let mut last = Err("没有要发的".to_string());
         for (index, part) in parts.iter().enumerate() {
             let buttons = if index + 1 == parts.len() && platform.buttons() { buttons.clone() } else { Vec::new() };
@@ -36549,23 +36663,167 @@ mod channels {
     /// 助手回这个渠道的话：回到最近跟它说话的那个会话；entry：助手页上那条，发没发成记回去（2026-12-05，同 Friday）
     pub fn deliver_reply(id: &str, words: &str, details: &str, entry: &str) -> Option<std::thread::JoinHandle<()>> {
         TYPING.lock().unwrap().remove(id);
+        let live = LIVE.lock().unwrap().remove(&format!("{id}/{entry}"));
         let chat = reply_chat(id)?;
         let mut message = words.trim().to_string();
         if !details.trim().is_empty() {
             message = if message.is_empty() { details.trim().to_string() } else { format!("{message}\n\n{}", details.trim()) };
         }
-        (!message.is_empty()).then(|| {
-            let (id, entry) = (id.to_string(), entry.to_string());
-            std::thread::spawn(move || {
-                let event = if platform(&id).is_some_and(|platform| platform.buttons()) { mentioned_event(&message) } else { None };
-                let buttons = event.as_deref().map(approve_buttons).unwrap_or_default();
-                let sent = send_split(&id, &chat, &message, "", &buttons);
-                if let (Ok(sent), Some(event)) = (&sent, event) {
-                    keep(&id, &chat, sent, &buttons, json!({ "event": event }));
+        if message.is_empty() {
+            return None;
+        }
+        // 正边写边出的：那条接着写完
+        if let Some(live) = live {
+            let _ = live.steps.send(Step::End(message));
+            return Some(live.writer);
+        }
+        let (id, entry) = (id.to_string(), entry.to_string());
+        Some(std::thread::spawn(move || {
+            settle(&id, &chat, &entry, &message, |buttons| send_split(&id, &chat, &message, "", buttons));
+        }))
+    }
+
+    /// 说完的一条回复发出去：说到了正等确认的会话就挂上按钮，发没发成记回助手页上那条
+    fn settle(id: &str, chat: &str, entry: &str, message: &str, send: impl FnOnce(&Buttons) -> Result<(String, String), String>) {
+        let event = if platform(id).is_some_and(|platform| platform.buttons()) { mentioned_event(message) } else { None };
+        let buttons = event.as_deref().map(approve_buttons).unwrap_or_default();
+        let sent = send(&buttons);
+        if let (Ok(sent), Some(event)) = (&sent, event) {
+            keep(id, chat, sent, &buttons, json!({ "event": event }));
+        }
+        crate::assistant::mark_delivered(entry, id, sent.err().as_deref().unwrap_or(""));
+    }
+
+    // MARK: - 边写边出（同 Friday 的 ChannelHub「流式回复」）
+
+    /// 正往聊天工具里写着的回复：`渠道/助手页上那条`
+    static LIVE: LazyLock<Mutex<HashMap<String, Live>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    struct Live {
+        steps: std::sync::mpsc::Sender<Step>,
+        writer: std::thread::JoinHandle<()>,
+    }
+
+    enum Step {
+        /// 到现在为止的全文；true 是这段说完了（去用工具了）
+        Text(String, bool),
+        /// 说完了：最后是这样的
+        End(String),
+    }
+
+    /// 一条流里最多写多少字（服务端按 64 KiB 截；同 Friday）
+    const STREAM_LENGTH: usize = 20000;
+
+    /// 能写出去的部分：写完的行（渲染成纯文本后不会再变），这段说完了就是全部
+    fn settled_lines(words: &str, paused: bool) -> String {
+        plain_text(if paused { words } else { words.rsplit_once('\n').map_or("", |(lines, _)| lines) })
+    }
+
+    /// 助手的回复又多写了些。第一次有整行了才开流：一句话的回答照旧整条发
+    pub fn writing(id: &str, entry: &str, words: &str, paused: bool) {
+        let key = format!("{id}/{entry}");
+        let mut all = LIVE.lock().unwrap();
+        if let Some(live) = all.get(&key) {
+            let _ = live.steps.send(Step::Text(words.to_string(), paused));
+            return;
+        }
+        if settled_lines(words, paused).is_empty() {
+            return;
+        }
+        let Some(platform) = platform(id).filter(|platform| platform.streams()) else { return };
+        let Some(chat) = reply_chat(id) else { return };
+        // 上一条没说完就没下文了（大脑退了）：放手，写它的线程自己收尾
+        all.retain(|other, _| !other.starts_with(&format!("{id}/")));
+        let (steps, inbox) = std::sync::mpsc::channel();
+        let _ = steps.send(Step::Text(words.to_string(), paused));
+        let (id, entry) = (id.to_string(), entry.to_string());
+        let writer = std::thread::spawn(move || write_live(&*platform, &id, &chat, &entry, &inbox));
+        all.insert(key, Live { steps, writer });
+    }
+
+    fn write_live(platform: &dyn Platform, id: &str, chat: &str, entry: &str, inbox: &std::sync::mpsc::Receiver<Step>) {
+        // 开不成的（那个聊天里已经有一条在写……）：说完了整条发
+        let mut stream = platform.open_stream(chat).map_err(|error| crate::serve_log("channels", &format!("{id} 没开成流：{error}"))).ok();
+        if stream.is_some() {
+            TYPING.lock().unwrap().remove(id);
+        }
+        // 写不进去了就不再写，收尾时对账
+        let mut open = stream.is_some();
+        let mut end = None;
+        while end.is_none() {
+            let Ok(mut step) = inbox.recv() else { break };
+            // 攒着的只看最后一步
+            while let (Step::Text(..), Ok(next)) = (&step, inbox.try_recv()) {
+                step = next;
+            }
+            let (words, paused) = match step {
+                Step::End(message) => {
+                    end = Some(message);
+                    continue;
                 }
-                crate::assistant::mark_delivered(&entry, &id, sent.err().as_deref().unwrap_or(""));
-            })
-        })
+                Step::Text(words, paused) => (words, paused),
+            };
+            let ready = settled_lines(&words, paused);
+            if let Some(stream) = stream.as_mut().filter(|_| open && ready.chars().count() <= STREAM_LENGTH)
+                && let Some(more) = ready.strip_prefix(&stream.landed).filter(|more| !more.is_empty())
+            {
+                open = platform.append(stream, more).is_ok();
+            }
+            // 一秒最多四口
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let Some(message) = end else {
+            if let Some(stream) = &mut stream {
+                platform.finish_stream(stream, &Vec::new());
+            }
+            return;
+        };
+        settle(id, chat, entry, &message, |buttons| match &mut stream {
+            None => send_split(id, chat, &message, "", buttons),
+            Some(stream) => end_live(platform, id, chat, stream, &plain_text(&message), open, buttons),
+        });
+    }
+
+    /// 流收尾，再对账：聊天里那条和助手页上的不一样（没写进去、服务端先收了尾、前面的变了）就改成一样，改不了把缺的另发
+    fn end_live(
+        platform: &dyn Platform,
+        id: &str,
+        chat: &str,
+        stream: &mut Stream,
+        whole: &str,
+        open: bool,
+        buttons: &Buttons,
+    ) -> Result<(String, String), String> {
+        // 太长写不下的：流里留写到的，剩下的收尾后另发
+        let fits = whole.chars().count() <= STREAM_LENGTH;
+        let target = match whole.starts_with(&stream.landed) && !stream.landed.is_empty() {
+            _ if fits => whole.to_string(),
+            true => stream.landed.clone(),
+            false => split(whole, STREAM_LENGTH).swap_remove(0),
+        };
+        let rest = whole[target.len()..].trim();
+        if open && let Some(more) = target.strip_prefix(&stream.landed).filter(|more| !more.is_empty()).map(str::to_string) {
+            let _ = platform.append(stream, &more);
+        }
+        let closed = platform.finish_stream(stream, buttons);
+        let sent = if stream.message.is_empty() {
+            send_plain(id, chat, &target, "", buttons)
+        } else if stream.landed == target && (closed || buttons.is_empty()) {
+            Ok((stream.message.clone(), target))
+        } else {
+            match platform.edit(chat, &stream.message, &target, buttons) {
+                Ok(()) => Ok((stream.message.clone(), target)),
+                Err(_) => {
+                    let missing = target.strip_prefix(&stream.landed).unwrap_or(&target).trim();
+                    if missing.is_empty() { Ok((stream.message.clone(), target)) } else { send_plain(id, chat, missing, "", buttons) }
+                }
+            }
+        };
+        if !rest.is_empty() {
+            sent.as_ref().map_err(String::clone)?;
+            send_plain(id, chat, rest, "", &Vec::new())?;
+        }
+        sent
     }
 
     /// 回到哪个聊天：最近说话的那个，没有就是第一个主人
