@@ -1894,6 +1894,41 @@ fn browser_tabs_live_in_the_resident_part() {
     input(&mut client, json!({ "kind": "text", "text": "secret" }));
     input(&mut client, all);
     assert!(picked(&mut client, ""), "密码框里的字不该给");
+    // 下拉选单：点开的那一层要在画面里，点得着
+    let page = "data:text/html,<title>pick</title><body style=margin:0><select style=width:200px;height:40px onchange=document.title=this.value>\
+                <option>one<option>two</select>";
+    client.request("browser.navigate", json!({ "tab": tab, "url": page }));
+    let titled = |client: &mut Client, title: &str| {
+        client.event("browser", |params| {
+            params["tabs"].as_array().unwrap().iter().any(|item| item["id"] == json!(tab) && item["title"] == title)
+        });
+    };
+    titled(&mut client, "pick");
+    for (x, y) in [(100, 20), (100, 80)] {
+        for kind in ["press", "release"] {
+            input(&mut client, json!({ "kind": "mouse", "type": kind, "x": x, "y": y, "button": "left", "clicks": 1 }));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    titled(&mut client, "two");
+    // 另一台也看着、网卡住了一直不收：不拖住别人
+    let entry: Value = serde_json::from_slice(&std::fs::read(home.join("friday").join("serve.json")).unwrap()).unwrap();
+    let mut stuck = TcpStream::connect(entry["address"].as_str().unwrap()).unwrap();
+    writeln!(stuck, "{}", json!({ "jsonrpc": "2.0", "method": "auth", "params": { "token": entry["token"] } })).unwrap();
+    let watch = json!({ "tab": tab, "width": 1280, "height": 960, "sharp": true });
+    writeln!(stuck, "{}", json!({ "jsonrpc": "2.0", "id": 1, "method": "browser.watch", "params": watch })).unwrap();
+    let page = "data:text/html,<canvas id=c width=640 height=480></canvas><script>const g=c.getContext('2d'),f=()=>{for(let i=0;i<3000;i++)\
+                {g.fillStyle='hsl('+Math.random()*360+' 80%25 50%25)';g.fillRect(Math.random()*640,Math.random()*480,9,9)}requestAnimationFrame(f)};f()</script>";
+    client.request("browser.navigate", json!({ "tab": tab, "url": page }));
+    std::thread::sleep(Duration::from_secs(3));
+    client.drain();
+    let (from, mut frames) = (Instant::now(), 0);
+    while from.elapsed() < Duration::from_secs(2) {
+        client.event("browser.frame", |_| true);
+        frames += 1;
+    }
+    assert!((4..75).contains(&frames), "两秒收了 {frames} 张");
+    drop(stuck);
     let close = client.send("browser.close", json!({ "tab": tab }));
     assert!(client.reply(close).get("error").is_none());
     client.event("browser", |params| params["tabs"].as_array().unwrap().iter().all(|item| item["id"] != json!(tab)));

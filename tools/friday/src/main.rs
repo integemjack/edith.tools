@@ -24,13 +24,13 @@
 //! 智能体的浏览器工具、会话的动静。
 //! 别的方法回 -32601（没有）或错误 4（这一版的 EDITH 还不支持）；server.features 只报做了的，客户端就不去用别的。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
@@ -5397,15 +5397,83 @@ fn serve_mode() -> String {
     std::env::var("EDITH_FRIDAY_HUB").unwrap_or_default()
 }
 
-/// 连着常驻那份的网关
+/// 连着常驻那份的网关。要发的先排着、由它自己的线程发：哪台收得慢、卡住了（远程的网断了），不拖住浏览器、终端和别的客户端
 struct ServeClient {
-    writer: Mutex<TcpStream>,
+    stream: TcpStream,
+    out: Mutex<Outgoing>,
+    /// 排着的变了：有新的要发，或者发掉了一条
+    moved: Condvar,
+}
+
+#[derive(Default)]
+struct Outgoing {
+    lines: VecDeque<String>,
+    bytes: usize,
+    /// 网页的画面只留最新的一张：收得慢的少看几张，不是越落越后
+    frame: Option<String>,
+    closed: bool,
 }
 
 impl ServeClient {
-    fn write(&self, message: &Value) -> bool {
-        let mut writer = self.writer.lock().unwrap();
-        writeln!(writer, "{message}").and_then(|_| writer.flush()).is_ok()
+    /// 排着这么多还没收走：等它收
+    const FULL: usize = 4 << 20;
+    /// 等这么久一条都没收走：断开它
+    const STUCK: Duration = Duration::from_secs(10);
+
+    fn new(stream: TcpStream) -> std::io::Result<Arc<ServeClient>> {
+        let mut writer = stream.try_clone()?;
+        let client = Arc::new(ServeClient { stream, out: Mutex::default(), moved: Condvar::new() });
+        let mine = client.clone();
+        std::thread::spawn(move || {
+            while let Some(line) = mine.next() {
+                if writer.write_all(line.as_bytes()).is_err() {
+                    mine.close();
+                }
+            }
+        });
+        Ok(client)
+    }
+
+    /// 下一条要发的，没有就等着；断了是 None
+    fn next(&self) -> Option<String> {
+        let mut out =
+            self.moved.wait_while(self.out.lock().unwrap(), |out| !out.closed && out.lines.is_empty() && out.frame.is_none()).unwrap();
+        if out.closed {
+            return None;
+        }
+        let line = out.lines.pop_front();
+        out.bytes -= line.as_ref().map_or(0, String::len);
+        let line = line.or_else(|| out.frame.take());
+        self.moved.notify_all();
+        line
+    }
+
+    fn write(&self, message: &Value) {
+        let line = format!("{message}\n");
+        let mut out = self.out.lock().unwrap();
+        while out.bytes > Self::FULL && !out.closed {
+            let before = out.bytes;
+            let (now, waited) = self.moved.wait_timeout(out, Self::STUCK).unwrap();
+            out = now;
+            if waited.timed_out() && out.bytes >= before {
+                drop(out);
+                return self.close();
+            }
+        }
+        out.bytes += line.len();
+        out.lines.push_back(line);
+        self.moved.notify_all();
+    }
+
+    fn show(&self, frame: &Value) {
+        self.out.lock().unwrap().frame = Some(format!("{frame}\n"));
+        self.moved.notify_all();
+    }
+
+    fn close(&self) {
+        *self.out.lock().unwrap() = Outgoing { closed: true, ..Default::default() };
+        self.moved.notify_all();
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -5429,7 +5497,7 @@ fn notify_clients(names: &[String], method: &str, params: Value) {
     let clients: Vec<Arc<ServeClient>> =
         CLIENTS.lock().unwrap().iter().filter(|(name, _)| names.contains(name)).map(|(_, client)| client.clone()).collect();
     for client in clients {
-        client.write(&message);
+        if method == "browser.frame" { client.show(&message) } else { client.write(&message) }
     }
 }
 
@@ -6222,7 +6290,7 @@ fn serve_client(stream: TcpStream, token: &str) {
         return;
     }
     let name = format!("g{}", NEXT_CLIENT.fetch_add(1, Ordering::Relaxed));
-    let client = Arc::new(ServeClient { writer: Mutex::new(stream) });
+    let Ok(client) = ServeClient::new(stream) else { return };
     CLIENTS.lock().unwrap().insert(name.clone(), client.clone());
     for line in reader.lines().map_while(Result::ok) {
         let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
@@ -6271,6 +6339,7 @@ fn serve_client(stream: TcpStream, token: &str) {
         }
     }
     CLIENTS.lock().unwrap().remove(&name);
+    client.close();
     pty::forget(&name);
     browser::forget(&name);
     voice::forget(&name);
@@ -42758,6 +42827,19 @@ mod browser {
     use serde_json::{Value, json};
 
     const DEFAULT_VIEWPORT: (u32, u32) = (1280, 800);
+    /// 网页一直在动时多久播一张：Chrome 等回了「收到了」才画下一张，晚点回它就画得少（放大的窗口里每秒 60 张要占三四个核）。
+    /// 停了一会儿再动的那一张不等
+    const FRAME_EVERY: Duration = Duration::from_millis(33);
+    static ACKS: LazyLock<Sender<(std::time::Instant, String, Value)>> = LazyLock::new(|| {
+        let (sender, receiver) = mpsc::channel::<(std::time::Instant, String, Value)>();
+        std::thread::spawn(move || {
+            for (due, cdp, session) in receiver {
+                std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
+                post("Page.screencastFrameAck", json!({ "sessionId": session }), &cdp);
+            }
+        });
+        sender
+    });
     /// 等浏览器回话最多多久
     const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -42788,6 +42870,8 @@ mod browser {
         hand_over: Option<String>,
         /// 播出来第几张画面了
         frames: u64,
+        /// 上一张画面什么时候回的「收到了」
+        acked: Option<std::time::Instant>,
         /// 下载完、还没告诉智能体的文件
         downloads: Vec<String>,
         /// 用户最近一次在卡片里动（智能体让开）
@@ -43365,10 +43449,13 @@ mod browser {
             }
             "Page.screencastFrame" => {
                 tab.frames += 1;
+                let now = std::time::Instant::now();
+                let due = tab.acked.map_or(now, |last| now.max(last + FRAME_EVERY));
+                tab.acked = Some(due);
                 let (id, viewport, watchers) = (tab.id.clone(), tab.viewport(), tab.watchers.keys().cloned().collect::<Vec<_>>());
                 let cdp = tab.cdp.clone();
                 drop(inner);
-                post("Page.screencastFrameAck", json!({ "sessionId": params["sessionId"] }), &cdp);
+                let _ = ACKS.send((due, cdp, params["sessionId"].clone()));
                 if !watchers.is_empty() {
                     crate::notify_clients(
                         &watchers,
@@ -43414,6 +43501,40 @@ mod browser {
   const send = () => { const title = document.title; if (title === last) return; last = title; try { __edithTitle(title); } catch (e) {} };
   const watch = () => { send(); new MutationObserver(send).observe(document.documentElement || document, { subtree: true, childList: true, characterData: true }); };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', watch, { once: true }); else watch();
+})()"#;
+
+    /// 下拉选单：没有窗口的浏览器里它弹的那一层不在画面上，用户点开看不见。点开之前换成 Chrome 画在网页里的那种
+    /// （`appearance: base-select`，135 起有；没有的照旧），焦点离开再换回来
+    const SELECT_IN_PAGE: &str = r#"(() => {
+  if (!CSS.supports('appearance', 'base-select')) return;
+  const KEYS = [' ', 'Enter', 'ArrowUp', 'ArrowDown'], MARK = 'data-edith-open', sheets = new WeakMap(), was = new WeakMap();
+  const open = event => {
+    const select = event.composedPath()[0];
+    if (!(select instanceof HTMLSelectElement) || select.multiple || select.size > 1 || select.disabled || was.has(select)) return;
+    if (event.type === 'keydown' && !KEYS.includes(event.key)) return;
+    const root = select.getRootNode();
+    if (!sheets.has(root)) {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(`select[${MARK}], select[${MARK}]::picker(select) { appearance: base-select !important }
+        select[${MARK}]::picker(select) { max-height: 320px; overflow: auto; font: 15px system-ui; color: #000; background: #fff }`);
+      root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
+      sheets.set(root, sheet);
+    }
+    was.set(select, select.style.cssText);
+    const box = select.getBoundingClientRect(), look = getComputedStyle(select);
+    Object.assign(select.style, { boxSizing: 'border-box', width: box.width + 'px', height: box.height + 'px', minHeight: '0', font: look.font,
+      padding: '0 4px', whiteSpace: 'nowrap', overflow: 'hidden', borderRadius: look.borderRadius, backgroundColor: look.backgroundColor });
+    select.setAttribute(MARK, '');
+  };
+  const left = event => {
+    const select = event.composedPath().find(one => was.has(one));
+    if (!select || select.matches(':open') || select.contains(event.relatedTarget)) return; // 到选项上去了
+    select.removeAttribute(MARK);
+    select.style.cssText = was.get(select);
+    was.delete(select);
+  };
+  for (const type of ['pointerdown', 'keydown']) addEventListener(type, open, true);
+  addEventListener('focusout', left, true);
 })()"#;
 
     // MARK: - 标签
@@ -43472,7 +43593,9 @@ mod browser {
         post("Page.enable", json!({}), &cdp);
         post("Runtime.enable", json!({}), &cdp);
         post("Runtime.addBinding", json!({ "name": "__edithTitle", "executionContextName": "edith" }), &cdp);
-        post("Page.addScriptToEvaluateOnNewDocument", json!({ "source": TITLE_WATCH, "worldName": "edith" }), &cdp);
+        for source in [TITLE_WATCH, SELECT_IN_PAGE] {
+            post("Page.addScriptToEvaluateOnNewDocument", json!({ "source": source, "worldName": "edith" }), &cdp);
+        }
         apply_viewport(id);
         let tree = call("Page.getFrameTree", json!({}), &cdp)?;
         let pending = with_tab(id, |tab| {
