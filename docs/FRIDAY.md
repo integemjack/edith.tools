@@ -238,6 +238,11 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
     - **从聊天工具开 Full 权限的会话**（`fullFromChannels`，默认关）：`create_session` 的 `permission_mode`、`manage_session set_permission` 的 `full`
       从聊天工具里说的要它开着。改的权限记在 friday.json（同客户端的 `runner.setPermissionMode`），推 `conversation.changed`，下一次交话带上；
       助手开的会话交任务时也照这段会话的权限模式、工作方式交（`with_prefs`，以前没带）。
+  - **发文件、发语音、转附件**（同 Friday 的 `send_file` / `send_voice` / `attachments`）：`send_file` 把这台机器上的一个文件（≤200 MB）
+    挂在那条回复上（`data.attachments`：`[{path, name}]`），说完话再发出去——聊天工具里说的发回那个聊天，桌面端说的带 `to_chat` 才发，
+    没人问时跟着发到开着通知的渠道。SChat 先传 `/upload/<kind>`（图片带 width / height）再发 image / video / audio / file，
+    Telegram 用 sendPhoto / sendVideo / sendAudio / sendDocument，脚本渠道发不了、在聊天里写明路径。`send_voice` 念出来发成语音（只有 SChat，
+    要有能「说话」的服务），念的话记在 `data.voices`。`create_session` / `send_to_session` 的 `attachments` 写在话后面，图片同时给模型看
   - **助手自己问你、替你转达回答**（同 Friday 的 `AssistantRuntime+Questions`）：`ask_user` 出 1–3 题（每题 2–4 个选项，可多选、可标推荐），一轮最多一张，
     挂在那条回复的 `data.question` 上（`session` 是空的，没有 `call` 也没有 `proposal`），聊天工具里单独一条；点了的当成一句新的话交给它
     （「（回答你问的「…」）用户的回答：…」），又问了一张时旧的收掉。`answer_question` 是你说着话答了一张在等的卡片（「告诉它选第二个」，电话里也行）：
@@ -463,7 +468,7 @@ cp edith ~/.friday-server/bin/                            # 或者 edith 在 PAT
 
 还不行的（回 `-32601` 没有，或错误 `4` 说明原因；`server.features` 不报，客户端就不显示）：
 
-- 渠道里流式回复（SChat streams、Telegram 草稿）、发文件还没有；问题卡片不带 SChat 的问题卡片样式；
+- 渠道里流式回复（SChat streams、Telegram 草稿）还没有；发图片、视频不带缩略图；问题卡片不带 SChat 的问题卡片样式；
   附件读取还没有。
   不带 `calls` 特性的包（Linux 的 x86、armv7、armv6、riscv64、loong64、ppc64le、s390x）不能打电话、不能连工作通道（渠道列表 `calls: false`；
   客户端设备只有 SSH 进来的反向请求）。
