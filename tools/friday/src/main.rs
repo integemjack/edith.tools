@@ -30656,8 +30656,8 @@ mod assistant {
         commands: i64,
         failed: i64,
         agents: i64,
-        /// 正在跑的工具（标题、摘要）
-        tool: Option<(String, String)>,
+        /// 正在跑的工具（标题、摘要、名字；在问用户的没有名字）
+        tool: Option<(String, String, String)>,
         approvals: Vec<Value>,
         brief: Option<Value>,
         changed: Option<SystemTime>,
@@ -30797,7 +30797,7 @@ mod assistant {
     }
 
     fn line_of(track: &Track) -> String {
-        if let Some((title, summary)) = track.tool.as_ref().filter(|_| track.status == "running" || track.asking()) {
+        if let Some((title, summary, _)) = track.tool.as_ref().filter(|_| track.status == "running" || track.asking()) {
             return if track.asking() { summary.clone() } else { format!("{title} {summary}") };
         }
         if let Some(approval) = track.approvals.first().filter(|_| track.status == "approval") {
@@ -30820,6 +30820,8 @@ mod assistant {
                     "directory": directory, "workingDirectory": track.cwd, "status": track.status, "statusText": status_text(track),
                     "line": line_of(track), "progress": "", "awaited": awaited(track), "dispatched": track.dispatched, "watched": track.watched,
                     "approvals": track.approvals,
+                    // 在用哪个工具：界面照它画图标
+                    "tool": track.tool.as_ref().filter(|_| track.busy()).map(|tool| tool.2.as_str()).unwrap_or(""),
                 })
             })
             .collect();
@@ -32441,7 +32443,7 @@ mod assistant {
                         _ => {}
                     }
                     let title = crate::tool_look(&name).map_or(name.as_str(), |look| look.0).to_string();
-                    track.tool = Some((title, truncate(&one_line(summary), 80)));
+                    track.tool = Some((title, truncate(&one_line(summary), 80), name.clone()));
                 });
             }
             "result" => {
@@ -32474,7 +32476,7 @@ mod assistant {
                 with_track(session, |track| {
                     track.last_event = Some(Instant::now());
                     track.status = "question".into();
-                    track.tool = Some((String::new(), truncate(&one_line(asked), 80)));
+                    track.tool = Some((String::new(), truncate(&one_line(asked), 80), String::new()));
                 });
                 session_asks(session, data);
             }
@@ -32589,7 +32591,7 @@ mod assistant {
         };
         for (session, track) in stalled {
             let all: Vec<String> = rows().iter().map(|(id, _)| hex(id)).collect();
-            let at = track.tool.as_ref().map(|(title, summary)| format!("，卡在 {title} {summary}")).unwrap_or_default();
+            let at = track.tool.as_ref().map(|(title, summary, _)| format!("，卡在 {title} {summary}")).unwrap_or_default();
             let words =
                 format!("卡住了｜{}｜{} {}\n好一阵没动静{at}", crate::hostname(), truncate(&track.title, 30), short_id(&session, &all));
             receipt(&session, "stalled", "immediate", words, json!({}));

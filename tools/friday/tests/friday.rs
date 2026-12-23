@@ -3567,8 +3567,10 @@ fn approval_receipts_follow_the_buttons() {
     push(&mut resident, SESSION, "t1", "tool", json!({ "id": "c0", "name": "ask_user", "arguments": question }));
     let asking = on_board(&mut client, "question");
     assert_eq!((asking["statusText"].as_str(), asking["line"].as_str()), (Some("在问你"), Some("哪种样式")));
+    // 在用哪个工具也带着（客户端照它画图标），用完就空了
+    assert_eq!(asking["tool"], "ask_user");
     push(&mut resident, SESSION, "t1", "result", json!({ "id": "c0", "name": "ask_user", "ok": true, "text": "用户的回答：卡片" }));
-    on_board(&mut client, "running");
+    assert_eq!(on_board(&mut client, "running")["tool"], "");
 
     // 1. 助手页上点「批准」：先转圈，交给大脑答上了是「已批准」，写进日志；大脑随后报这件不等了，结局不变
     let first = ask(&mut resident, &mut client, "call_1", "跑命令：rm -rf build");
