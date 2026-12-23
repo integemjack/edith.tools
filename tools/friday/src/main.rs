@@ -4401,19 +4401,21 @@ fn hello(params: &Value) -> Reply {
             log(&format!("客户端设备登记不上：{error}"));
         }
     }
+    // 这几样要问常驻那份、读文件：先问好再上锁。拿着锁问的话，收它回话的线程也等着这把锁，连一次白等 5 秒
+    let (server, engines, secrets, directories) = (server_info(), engines_state(), secret_names(), directories_state());
     let mut state = STATE.lock().unwrap();
     state.greeted = true;
     Ok(json!({
         "protocol": PROTOCOL,
-        "server": server_info(),
+        "server": server,
         "trusted": true,
         "state": {
             "summaries": summaries(&state),
             "runner": runner_state(&state),
             "team": team_state(&state),
-            "engines": engines_state(),
-            "secrets": secret_names(),
-            "directories": directories_state(),
+            "engines": engines,
+            "secrets": secrets,
+            "directories": directories,
             "terminals": terminals_state_of(&state),
             "browser": browser_state_of(&state),
         },
@@ -6011,6 +6013,11 @@ fn serve_attach(entry: &Value, wait: Duration) -> Result<(), String> {
         while Instant::now() < deadline && !SERVED.lock().unwrap().contains_key(&workspace) {
             std::thread::sleep(Duration::from_millis(50));
         }
+        return Ok(());
+    }
+    // 上面看过之后别的线程可能刚连好：再看一眼，不然同一个大脑连着两条
+    if SERVED.lock().unwrap().contains_key(&workspace) {
+        SERVING.lock().unwrap().remove(&workspace);
         return Ok(());
     }
     let connected = (|| {
@@ -42771,8 +42778,10 @@ mod browser {
         container: (u32, u32),
         fixed: Option<(u32, u32)>,
         dialog: Option<Value>,
-        /// 看着它的连接 → 画面最大多大
-        watchers: HashMap<String, (u32, u32)>,
+        /// 看着它的连接 → 画面最大多大、要不要两倍清楚
+        watchers: HashMap<String, (u32, u32, bool)>,
+        /// 正在播的画面最大多大：变了要停下重播，播着的时候再要一遍 Chrome 不理
+        casting: Option<(u32, u32)>,
         /// 智能体用的隔离世界（edith）的执行上下文：0 = 还没有 / 换页了
         world: u64,
         /// 智能体请用户在这里做的事（browser_hand_over）
@@ -42794,7 +42803,12 @@ mod browser {
 
         /// 画面最大多大：看着的里面最大的
         fn frame_size(&self) -> Option<(u32, u32)> {
-            self.watchers.values().copied().reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
+            self.watchers.values().map(|w| (w.0, w.1)).reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
+        }
+
+        /// 一个 CSS 像素画几个点：有人要清楚的才两倍，平时和截给模型看的都是一倍
+        fn ratio(&self) -> u32 {
+            if self.watchers.values().any(|w| w.2) { 2 } else { 1 }
         }
     }
 
@@ -42945,6 +42959,8 @@ mod browser {
             "--no-default-browser-check",
             "--mute-audio",
             "--hide-scrollbars",
+            // 播的画面最多按这个倍数来；每个标签平时仍是一倍（apply_viewport）
+            "--force-device-scale-factor=2",
             // 几个会话的窗口叠在一起（都没有真的显示）：别把压在下面的当成看不见的，不画了
             "--disable-backgrounding-occluded-windows",
             "--disable-renderer-backgrounding",
@@ -43472,13 +43488,13 @@ mod browser {
     }
 
     fn apply_viewport(id: &str) {
-        let Ok((cdp, (width, height))) = with_tab(id, |tab| (tab.cdp.clone(), tab.viewport())) else { return };
+        let Ok((cdp, (width, height), ratio)) = with_tab(id, |tab| (tab.cdp.clone(), tab.viewport(), tab.ratio())) else { return };
         if cdp.is_empty() {
             return;
         }
         post(
             "Emulation.setDeviceMetricsOverride",
-            json!({ "width": width, "height": height, "deviceScaleFactor": 1, "mobile": false }),
+            json!({ "width": width, "height": height, "deviceScaleFactor": ratio, "mobile": false }),
             &cdp,
         );
         screencast(id);
@@ -43486,16 +43502,27 @@ mod browser {
 
     /// 有人看着就推画面（不超过看着的里面最大的那个），没人看就停
     fn screencast(id: &str) {
-        let Ok((cdp, size, viewport)) = with_tab(id, |tab| (tab.cdp.clone(), tab.frame_size(), tab.viewport())) else { return };
+        let Ok((cdp, size, had)) = with_tab(id, |tab| {
+            let (most, ratio) = (tab.viewport(), tab.ratio());
+            let size = tab.frame_size().map(|(w, h)| (w.clamp(64, (most.0 * ratio).max(64)), h.clamp(64, (most.1 * ratio).max(64))));
+            (tab.cdp.clone(), size, std::mem::replace(&mut tab.casting, size))
+        }) else {
+            return;
+        };
         if cdp.is_empty() {
             return;
         }
         match size {
-            Some((width, height)) => post(
-                "Page.startScreencast",
-                json!({ "format": "jpeg", "quality": 70, "maxWidth": width.clamp(64, viewport.0.max(64)), "maxHeight": height.clamp(64, viewport.1.max(64)), "everyNthFrame": 1 }),
-                &cdp,
-            ),
+            Some((width, height)) => {
+                if had.is_some() && had != size {
+                    post("Page.stopScreencast", json!({}), &cdp);
+                }
+                post(
+                    "Page.startScreencast",
+                    json!({ "format": "jpeg", "quality": 70, "maxWidth": width, "maxHeight": height, "everyNthFrame": 1 }),
+                    &cdp,
+                )
+            }
             None => post("Page.stopScreencast", json!({}), &cdp),
         }
     }
@@ -43854,6 +43881,10 @@ mod browser {
             "browser.watch" | "browser.unwatch" => {
                 // 一个连接同时只看一个标签：换标签时别的标签不再推给它
                 let watching = method == "browser.watch";
+                let ratios = || -> Vec<(String, u32)> {
+                    BROWSER.inner.lock().unwrap().tabs.iter().map(|tab| (tab.id.clone(), tab.ratio())).collect()
+                };
+                let before = ratios();
                 {
                     let mut inner = BROWSER.inner.lock().unwrap();
                     for tab in inner.tabs.iter_mut() {
@@ -43862,12 +43893,12 @@ mod browser {
                         }
                     }
                     if watching && let Some(tab) = inner.tabs.iter_mut().find(|tab| tab.id == id) {
-                        tab.watchers.insert(watcher.to_string(), (size("width", 1280, 3840), size("height", 800, 2160)));
+                        tab.watchers
+                            .insert(watcher.to_string(), (size("width", 1280, 3840), size("height", 800, 2160), params["sharp"] == true));
                     }
                 }
-                let all: Vec<String> = BROWSER.inner.lock().unwrap().tabs.iter().map(|tab| tab.id.clone()).collect();
-                for tab in all {
-                    screencast(&tab);
+                for now in ratios() {
+                    if before.contains(&now) { screencast(&now.0) } else { apply_viewport(&now.0) }
                 }
                 if watching {
                     // 网页自己另开的标签和它在一个窗口里，被挡着就不出画面：播起来以后提到前面
@@ -44018,7 +44049,7 @@ mod browser {
             inner.tabs.iter_mut().filter_map(|tab| tab.watchers.remove(watcher).map(|_| tab.id.clone())).collect()
         };
         for id in ids {
-            screencast(&id);
+            apply_viewport(&id);
         }
     }
 
@@ -44335,8 +44366,14 @@ mod browser {
     pub fn screenshot(id: &str) -> Result<Vec<u8>, String> {
         use base64::Engine;
         attach(id)?;
-        let cdp = cdp_of(id)?;
-        let shot = call("Page.captureScreenshot", json!({ "format": "jpeg", "quality": 85 }), &cdp)?;
+        let (cdp, (width, height), ratio) = with_tab(id, |tab| (tab.cdp.clone(), tab.viewport(), tab.ratio()))?;
+        let mut how = json!({ "format": "jpeg", "quality": 85 });
+        if ratio > 1 {
+            // 有人正两倍地看着：截的还是一倍大小。裁哪一块按整页算
+            let at = call("Page.getLayoutMetrics", json!({}), &cdp)?["cssVisualViewport"].take();
+            how["clip"] = json!({ "x": at["pageX"], "y": at["pageY"], "width": width, "height": height, "scale": 1.0 / f64::from(ratio) });
+        }
+        let shot = call("Page.captureScreenshot", how, &cdp)?;
         base64::engine::general_purpose::STANDARD
             .decode(shot["data"].as_str().unwrap_or(""))
             .map_err(|error| format!("截图读不了：{error}"))

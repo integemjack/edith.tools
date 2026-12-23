@@ -1810,6 +1810,30 @@ fn resident_part_joins_the_brain() {
     assert_eq!((stops(13, "登录"), stops(14, "立即付款"), stops(15, "看看别的")), (true, true, false), "{listed}");
     client.request("settings.update", json!({ "userStops": { "account": false } }));
     assert_eq!((stops(16, "登录"), stops(17, "立即付款")), (false, true));
+    // 有人两倍地看着，截给模型看的还是一倍
+    let shown = client.event("browser", |params| params["tabs"].as_array().is_some_and(|tabs| !tabs.is_empty()));
+    client.request("browser.watch", json!({ "tab": shown["params"]["tabs"][0]["id"], "width": 2560, "height": 1600, "sharp": true }));
+    client.event("browser.frame", |params| jpeg_size(&params["data"]) == (2560, 1600));
+    let shot = act(&mut resident, 18, "browser_screenshot", json!({}));
+    let path = shot.split("存在 ").nth(1).and_then(|rest| rest.split("。截图跟在").next()).unwrap_or_else(|| panic!("{shot}"));
+    use base64::Engine;
+    let shot = base64::engine::general_purpose::STANDARD.encode(std::fs::read(path).unwrap());
+    assert_eq!(jpeg_size(&json!(shot)), (1280, 800));
+}
+
+/// base64 的 JPEG 多大（SOF 段里写着）
+fn jpeg_size(data: &Value) -> (u32, u32) {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data.as_str().unwrap_or("")).unwrap_or_default();
+    let mut at = 2;
+    while at + 9 < bytes.len() {
+        let two = |i: usize| u32::from(bytes[i]) << 8 | u32::from(bytes[i + 1]);
+        if matches!(bytes[at + 1], 0xC0..=0xC2) {
+            return (two(at + 7), two(at + 5));
+        }
+        at += 2 + two(at + 2) as usize;
+    }
+    (0, 0)
 }
 
 /// 浏览器在常驻的那份里（这台装着 Chrome 时真开一个标签）：标签按会话开、推 browser；没有的标签不理
@@ -1849,6 +1873,9 @@ fn browser_tabs_live_in_the_resident_part() {
     client.request("browser.watch", json!({ "tab": tab, "width": 640, "height": 480 }));
     let frame = client.event("browser.frame", |params| params["tab"] == json!(tab));
     assert!(frame["params"]["data"].as_str().is_some_and(|data| data.len() > 100) && frame["params"]["viewport"] == json!([640, 480]));
+    // 要清楚的：两倍的画面，坐标还是原来的
+    client.request("browser.watch", json!({ "tab": tab, "width": 1280, "height": 960, "sharp": true }));
+    client.event("browser.frame", |params| params["viewport"] == json!([640, 480]) && jpeg_size(&params["data"]) == (1280, 960));
     let input = |client: &mut Client, mut event: Value| {
         event["tab"] = json!(tab);
         client.request("browser.input", event);
