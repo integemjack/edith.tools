@@ -3111,6 +3111,16 @@ fn assistant_permission_switches() {
     push(&mut resident, SESSION, "t2", "done", json!({ "answer": "清理完了", "stopped": false, "error": null }));
     let _ = take_turn(&mut resident, "a2b", "receipt");
     finish(&mut resident, "a2b");
+    // 助手页里打的命令：直接答，不交给大脑；问的、答的都记着
+    let names = client.request("assistant.commands", json!({}))["commands"].clone();
+    let names: Vec<&str> = names.as_array().unwrap().iter().filter_map(|command| command["name"].as_str()).collect();
+    assert_eq!(names, ["help", "status", "sessions", "stop", "new"]);
+    let asked = client.request("assistant.say", json!({ "text": "/sessions" }))["entry"].clone();
+    assert_eq!((asked["text"].as_str(), asked["data"]["command"].as_bool()), (Some("/sessions"), Some(true)));
+    std::thread::sleep(Duration::from_millis(300));
+    let entries = client.request("assistant.subscribe", json!({ "count": 1 }))["entries"].clone();
+    assert!(entries[0]["kind"] == "assistant" && entries[0]["text"].as_str().unwrap_or("").contains("#5d0c"), "{entries}");
+    assert!(resident.wait_for(1, |message| message["method"] == "sense").is_none(), "命令交给了大脑");
     // 直接发给那段会话的话：附件跟着走，不经过助手
     let said = client.send("assistant.say", json!({ "text": "#5d0c 照这个改", "attachments": ["/tmp/a.png", "/tmp/b.md"] }));
     let sense = resident.wait_for(10, |message| message["method"] == "sense").expect("没发给会话");

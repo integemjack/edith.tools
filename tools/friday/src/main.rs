@@ -29712,11 +29712,12 @@ mod assistant {
 
     /// 聊天工具里打的、渠道层直接答的命令（/status、/sessions、/bind…）：记成用户的一条（data.command），助手页上看得到问了什么。
     /// 只记日志，不叫醒大脑（同 Friday 的 AssistantRuntime.commandInput）
-    pub fn command_input(words: &str, source: &str) {
-        let words = words.trim();
-        if !words.is_empty() {
-            record(&entry("user", source, words, json!({ "command": true })));
+    pub fn command_input(words: &str, source: &str) -> Value {
+        let item = entry("user", source, words.trim(), json!({ "command": true }));
+        if !words.trim().is_empty() {
+            record(&item);
         }
+        item
     }
 
     /// 发到聊天工具的结果记回这条（data.delivery[渠道 id] = {ok, error}；Friday 的助手页上「没发到 X」）。
@@ -32666,7 +32667,7 @@ mod assistant {
     }
 
     /// /stop #短号
-    pub fn stop_session(reference: &str) -> String {
+    pub fn stop_session(reference: &str, chat: bool) -> String {
         if reference.trim().is_empty() {
             return "停哪个？发「/stop #短号」，短号看 /sessions。".into();
         }
@@ -32677,7 +32678,9 @@ mod assistant {
             .and_then(|brain| brain.request("sessions.stop", json!({ "id": session }), Duration::from_secs(10)))
         {
             Ok(_) => {
-                notice(&format!("在聊天工具里停下了 {label}"));
+                if chat {
+                    notice(&format!("在聊天工具里停下了 {label}"));
+                }
                 format!("停下了：{label}")
             }
             Err(error) => format!("没停成 {label}：{error}"),
@@ -32709,7 +32712,18 @@ mod assistant {
             "assistant.say" => {
                 let attachments: Vec<String> =
                     params["attachments"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
-                say(params["text"].as_str().unwrap_or(""), params["source"].as_str().unwrap_or("desktop"), &attachments)
+                let (words, source) = (params["text"].as_str().unwrap_or(""), params["source"].as_str().unwrap_or("desktop"));
+                // 打的是命令：不经过大脑直接答（助手关着也行），问的、答的都记在这页
+                let words = match crate::channels::page_command(words) {
+                    Ok(words) => words,
+                    Err(answer) => {
+                        let item = command_input(words, source);
+                        let source = source.to_string();
+                        std::thread::spawn(move || command_reply(&answer(), &source));
+                        return Ok(json!({ "entry": item }));
+                    }
+                };
+                say(&words, source, &attachments)
                     .map(|entry| json!({ "entry": entry }))
             }
             "assistant.stop" => {
@@ -32762,7 +32776,10 @@ mod assistant {
                 Ok(json!({}))
             }
             method if method.starts_with("assistant.channels.") => crate::channels::request(method, params),
-            "assistant.commands" => Ok(json!({ "commands": [] })),
+            "assistant.commands" => {
+                let all = crate::channels::page_commands();
+                Ok(json!({ "commands": all.iter().map(|(name, about)| json!({ "name": name, "description": about, "source": "assistant" })).collect::<Vec<_>>() }))
+            }
             "assistant.memory.list" => {
                 let items: Vec<Value> = crate::memory_items()
                     .into_iter()
@@ -34578,6 +34595,46 @@ mod channels {
         ]
     }
 
+    /// 助手页的输入框里也能用的（同 Friday v2.73）：登记声纹在设置里，不列
+    pub fn page_commands() -> Vec<(&'static str, &'static str)> {
+        commands().into_iter().filter(|(name, _)| *name != "voiceprint").collect()
+    }
+
+    /// 不用问助手、直接答得了的命令：答什么；要交给助手的、不认得的是 None。chat：聊天工具里发来的
+    fn answer(name: &str, argument: &str, all: &[(&str, &str)], chat: bool) -> Option<String> {
+        Some(match name {
+            "help" | "start" => {
+                let mut lines = vec!["直接说话就是跟 Friday 的助手说：派活、问进度都行。".to_string()];
+                lines.extend(all.iter().map(|(command, description)| format!("/{command}  {description}")));
+                lines.push(if chat { "回复某条回执、或发「#短号 内容」，就直接发给那个会话。" } else { "发「#短号 内容」，就直接发给那个会话。" }.into());
+                lines.join("\n")
+            }
+            "status" => crate::assistant::status_summary(),
+            "sessions" => crate::assistant::sessions_list(),
+            "stop" => crate::assistant::stop_session(argument, chat),
+            "new" if argument.is_empty() => "要做什么？发「/new 要做的事」，例如：/new 在 ~/Friday 跑一遍单测".into(),
+            _ => return None,
+        })
+    }
+
+    fn new_task(argument: &str) -> String {
+        format!("新开一个会话去做：{argument}")
+    }
+
+    /// 助手页里打的「/…」：直接答的回 Err(答什么，在后台线程里算)，要换句话交给助手的回 Ok；不是命令的原样
+    pub fn page_command(words: &str) -> Result<String, impl FnOnce() -> String + Send + 'static> {
+        let body = words.trim().strip_prefix('/').unwrap_or("");
+        let (name, argument) = body.split_once(char::is_whitespace).map(|(name, rest)| (name, rest.trim())).unwrap_or((body, ""));
+        if !page_commands().iter().any(|(known, _)| *known == name) {
+            return Ok(words.to_string());
+        }
+        if name == "new" && !argument.is_empty() {
+            return Ok(new_task(argument));
+        }
+        let (name, argument) = (name.to_string(), argument.to_string());
+        Err(move || answer(&name, &argument, &page_commands(), false).unwrap_or_default())
+    }
+
     /// 渠道层自己回的话（命令、绑定、收不了的消息、按钮取回的内容…）：发过去，也记成助手的一条、发没发成记回去
     /// （同 Friday 的 ChannelHub.reply，2026-12-05：发到聊天工具的话助手页上都看得到）
     fn reply(id: &str, chat: &str, words: &str) {
@@ -35043,29 +35100,20 @@ mod channels {
         if matches!(name, "help" | "start" | "status" | "sessions" | "stop" | "voiceprint") || (name == "new" && argument.is_empty()) {
             crate::assistant::command_input(words, id);
         }
+        if let Some(words) = answer(name, argument, &commands(), true) {
+            reply(id, chat, &words);
+            return true;
+        }
         match name {
-            "help" | "start" => {
-                let mut lines = vec!["直接说话就是跟 Friday 的助手说：派活、问进度都行。".to_string()];
-                lines.extend(commands().into_iter().map(|(command, description)| format!("/{command}  {description}")));
-                lines.push("回复某条回执、或发「#短号 内容」，就直接发给那个会话。".into());
-                reply(id, chat, &lines.join("\n"));
-            }
-            "status" => reply(id, chat, &crate::assistant::status_summary()),
-            "sessions" => reply(id, chat, &crate::assistant::sessions_list()),
-            "stop" => reply(id, chat, &crate::assistant::stop_session(argument)),
             // 在电话里登记声纹：正在通话就在这通里，不在就打过去（打电话要等一下回话：别卡着收消息的线程）
             "voiceprint" => {
                 let (id, chat) = (id.to_string(), chat.to_string());
                 std::thread::spawn(move || reply(&id, &chat, &crate::calls::enroll_voiceprint()));
             }
             "new" => {
-                if argument.is_empty() {
-                    reply(id, chat, "要做什么？发「/new 要做的事」，例如：/new 在 ~/Friday 跑一遍单测");
-                } else {
-                    LAST_CHAT.lock().unwrap().insert(id.to_string(), chat.to_string());
-                    typing(id);
-                    let _ = crate::assistant::say_from(&format!("新开一个会话去做：{argument}"), id, &[]);
-                }
+                LAST_CHAT.lock().unwrap().insert(id.to_string(), chat.to_string());
+                typing(id);
+                let _ = crate::assistant::say_from(&new_task(argument), id, &[]);
             }
             _ => return false,
         }
