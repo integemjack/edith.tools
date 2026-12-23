@@ -1545,6 +1545,28 @@ fn terminals_live_in_the_resident_part() {
     let close = client.send("term.close", json!({ "id": "T2" }));
     assert!(client.reply(close).get("error").is_none());
     client.event("terminals", |params| params["terminals"].as_array().unwrap().is_empty());
+    // 常驻的那份被杀了：里面的终端跟着没了，客户端马上知道；再起来的接着能开
+    let one = |client: &mut Client, id: &str| {
+        let open = client.send(
+            "term.open",
+            json!({ "id": id, "conversationID": fresh, "cols": 80, "rows": 24, "workingDirectory": work.to_string_lossy() }),
+        );
+        let opened = client.reply_within(10, open);
+        if opened.get("error").is_none() {
+            client.event("terminals", |params| params["terminals"].as_array().unwrap().iter().any(|terminal| terminal["id"] == id));
+        }
+        opened.get("error").is_none()
+    };
+    assert!(one(&mut client, "T3"));
+    client.backlog.clear();
+    let registered: Value = serde_json::from_slice(&std::fs::read(home.join("friday").join("serve.json")).unwrap()).unwrap();
+    kill_resident(registered["pid"].as_u64().unwrap());
+    client.event("terminals", |params| params["terminals"].as_array().unwrap().is_empty());
+    // 正好撞上没了的那一刻的：马上说断了，不干等到超时；再来就行
+    assert!(one(&mut client, "T4") || one(&mut client, "T4"));
+    let close = client.send("term.close", json!({ "id": "T4" }));
+    assert!(client.reply(close).get("error").is_none());
+    client.event("terminals", |params| params["terminals"].as_array().unwrap().is_empty());
     // 客户端走了、没有在跑的终端：闲 2 秒就退，登记删掉
     client.close_gateway();
     assert!(edith_tools_support::wait_until(15, || !home.join("friday").join("serve.json").exists()), "常驻的那份没退");

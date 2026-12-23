@@ -3712,9 +3712,17 @@ struct Brain {
     next: AtomicU64,
     /// 刚连上、还没拿到各段会话怎样：这当口做完了的（那份说它们还在干活，不作数）
     ended: Mutex<Option<HashSet<String>>>,
+    /// 断了：等着回话的不等了，再发的也不收
+    gone: AtomicBool,
 }
 
 impl Brain {
+    /// 那头没了：等着回话的马上都算断了（不然各自干等到超时）
+    fn hang_up(&self) {
+        self.gone.store(true, Ordering::SeqCst);
+        self.pending.lock().unwrap().clear();
+    }
+
     fn write(&self, message: &Value) -> bool {
         let mut writer = self.writer.lock().unwrap();
         writeln!(writer, "{message}").and_then(|_| writer.flush()).is_ok()
@@ -3730,7 +3738,7 @@ impl Brain {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = mpsc::channel();
         self.pending.lock().unwrap().insert(id, sender);
-        if !self.write(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })) {
+        if self.gone.load(Ordering::SeqCst) || !self.write(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })) {
             return Err((-32603, "和 EDITH 的连接断了".into()));
         }
         match receiver.recv_timeout(timeout) {
@@ -3738,6 +3746,7 @@ impl Brain {
             Ok(Err(error)) => {
                 Err((error["code"].as_i64().unwrap_or(-32603), error["message"].as_str().unwrap_or("EDITH 回了错误").to_string()))
             }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err((-32603, "和 EDITH 的连接断了".into())),
             Err(_) => {
                 self.pending.lock().unwrap().remove(&id);
                 Err((-32603, format!("EDITH 等了 {} 秒没回话", timeout.as_secs())))
@@ -3821,6 +3830,7 @@ fn connect_brain(entry: &Value, wait: Duration) -> Result<Arc<Brain>, String> {
         pending: Mutex::new(HashMap::new()),
         next: AtomicU64::new(1),
         ended: Mutex::new(None),
+        gone: AtomicBool::new(false),
     });
     let (ready_sender, ready) = mpsc::channel::<()>();
     {
@@ -3837,6 +3847,7 @@ fn connect_brain(entry: &Value, wait: Duration) -> Result<Arc<Brain>, String> {
                 }
                 handle_brain_message(&brain, message);
             }
+            brain.hang_up();
             disconnected(&brain);
         });
     }
@@ -6100,6 +6111,7 @@ fn serve_attach(entry: &Value, wait: Duration) -> Result<(), String> {
             pending: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
             ended: Mutex::new(Some(HashSet::new())),
+            gone: AtomicBool::new(false),
         });
         let (ready_sender, ready) = mpsc::channel::<()>();
         {
@@ -6111,6 +6123,7 @@ fn serve_attach(entry: &Value, wait: Duration) -> Result<(), String> {
                         serve_brain_message(&brain, message, &mut ready_sender);
                     }
                 }
+                brain.hang_up();
                 let mut served = SERVED.lock().unwrap();
                 if served.get(&brain.workspace).is_some_and(|current| Arc::ptr_eq(current, &brain)) {
                     served.remove(&brain.workspace);
@@ -6765,6 +6778,7 @@ fn hub() -> Result<Arc<Brain>, String> {
         pending: Mutex::new(HashMap::new()),
         next: AtomicU64::new(1),
         ended: Mutex::new(None),
+        gone: AtomicBool::new(false),
     });
     {
         let hub = hub.clone();
@@ -6775,11 +6789,15 @@ fn hub() -> Result<Arc<Brain>, String> {
                 }
             }
             // 断了（它退出了）：下次用时再起、再连
+            hub.hang_up();
             let mut current = HUB.lock().unwrap();
             if current.as_ref().is_some_and(|current| Arc::ptr_eq(current, &hub)) {
                 *current = None;
+                drop(current);
+                hub_gone();
+            } else {
+                drop(current);
             }
-            drop(current);
             // 不是自己收尾退的（登记还在：崩了、被杀了）：马上再起一份，不然助手没人叫醒就不盯会话了。一分钟里又退的不再试（一起来就崩）
             static REVIVED: Mutex<Option<Instant>> = Mutex::new(None);
             if serve_registry().exists()
@@ -6799,6 +6817,19 @@ fn hub() -> Result<Arc<Brain>, String> {
     }
     *HUB.lock().unwrap() = Some(hub.clone());
     Ok(hub)
+}
+
+/// 常驻那份没了：它开着的终端、网页也跟着没了，客户端别再当还开着
+fn hub_gone() {
+    {
+        let mut state = STATE.lock().unwrap();
+        state.terminals.clear();
+        if let Some(browser) = state.browser.as_mut() {
+            browser["tabs"] = json!([]);
+        }
+    }
+    event("terminals", terminals_state());
+    event("browser", browser_state());
 }
 
 /// 常驻那份意外退了：再起一份、连上，看着助手的客户端把状态板换成新的
