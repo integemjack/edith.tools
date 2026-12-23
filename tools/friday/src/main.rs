@@ -947,7 +947,8 @@ fn user_text(message: &Value) -> String {
 fn stored_status(result: &str) -> &'static str {
     if result.starts_with("用户没批准") {
         "denied"
-    } else if ["没有权限", "没做：", "不许：", "出错", "失败"].iter().any(|start| result.starts_with(start)) {
+    } else if ["没有权限", "没做：", "不许：", "出错", "失败", "错误：EDITH 中途退出了"].iter().any(|start| result.starts_with(start))
+    {
         "failed"
     } else {
         "succeeded"
