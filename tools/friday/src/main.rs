@@ -967,7 +967,7 @@ fn report_from(text: &str) -> Option<String> {
     if let Some(rest) = text.strip_prefix("子 Agent「") {
         return rest.split_once('」').map(|(name, _)| name.to_string());
     }
-    [("[并联派出的", "并联的子智能体"), ("[打回的", "打回的子智能体"), ("[工作流（", "工作流")]
+    [("[并联派出的", "并联的子智能体"), ("[打回的", "打回的子智能体"), ("[工作流（", "工作流"), ("[EDITH 中途退出过", "没做完的子智能体")]
         .iter()
         .find(|(prefix, _)| text.starts_with(prefix))
         .map(|(_, label)| label.to_string())
@@ -42602,6 +42602,7 @@ mod agent_terminals {
             assert_eq!(crate::report_from(sent).as_deref(), Some("后台命令"));
             let interjected = "（能力「friday」（command）在你工作时补充了下面这段：和手上的事一起考虑）\n[终端 1a2b3c4d「make」里的命令发来消息，它还在跑]\n好了";
             assert_eq!(crate::report_from(interjected).as_deref(), Some("后台命令"));
+            assert!(crate::report_from("[EDITH 中途退出过，派出去的没做完]\n- 「甲」没做完").is_some());
             assert!(crate::report_from("（下面这段由能力「ear」（speech）传来）\n[终端 是别的").is_none());
         }
     }
