@@ -3111,16 +3111,36 @@ fn assistant_permission_switches() {
     push(&mut resident, SESSION, "t2", "done", json!({ "answer": "清理完了", "stopped": false, "error": null }));
     let _ = take_turn(&mut resident, "a2b", "receipt");
     finish(&mut resident, "a2b");
-    // 助手页里打的命令：直接答，不交给大脑；问的、答的都记着
+    // 助手页里打的命令：直接答，不交给大脑；问的、答的都记着。自己写的命令文件也在里面
+    std::fs::create_dir_all(home.join("commands")).unwrap();
+    std::fs::write(home.join("commands/看看.md"), "看看 $ARGUMENTS").unwrap();
     let names = client.request("assistant.commands", json!({}))["commands"].clone();
     let names: Vec<&str> = names.as_array().unwrap().iter().filter_map(|command| command["name"].as_str()).collect();
-    assert_eq!(names, ["help", "status", "sessions", "stop", "new"]);
+    assert!(names.starts_with(&["help", "status", "sessions", "stop", "new", "model", "mode", "thinking"]) && names.contains(&"看看"), "{names:?}");
     let asked = client.request("assistant.say", json!({ "text": "/sessions" }))["entry"].clone();
     assert_eq!((asked["text"].as_str(), asked["data"]["command"].as_bool()), (Some("/sessions"), Some(true)));
     std::thread::sleep(Duration::from_millis(300));
     let entries = client.request("assistant.subscribe", json!({ "count": 1 }))["entries"].clone();
     assert!(entries[0]["kind"] == "assistant" && entries[0]["text"].as_str().unwrap_or("").contains("#5d0c"), "{entries}");
     assert!(resident.wait_for(1, |message| message["method"] == "sense").is_none(), "命令交给了大脑");
+    // 换替你开的会话怎么做；认不出的不改
+    let mut told = |words: &str| {
+        client.request("assistant.say", json!({ "text": words }));
+        std::thread::sleep(Duration::from_millis(300));
+        client.request("assistant.subscribe", json!({ "count": 1 }))["entries"][0]["text"].as_str().unwrap_or("").to_string()
+    };
+    assert!(told("/mode 工作流").starts_with("好了"));
+    assert!(told("/mode 乱写").starts_with("没认出"));
+    assert!(told("/mode").contains("打回  ✓"));
+    // 命令文件：原样当第一句话开一段，照上面选的来，在那边展开；说的是原话
+    client.request("assistant.say", json!({ "text": "/看看 日志" }));
+    let created = resident.wait_for(10, |message| message["method"] == "sessions.create").expect("没开会话");
+    let opened = created["params"]["id"].as_str().unwrap().to_string();
+    reply(&mut resident, &created, json!({}));
+    let sense = resident.wait_for(10, |message| message["method"] == "sense" && message["params"]["session"] == opened.as_str()).expect("没交任务");
+    let got = ["text", "team", "from"].map(|key| sense["params"][key].as_str().unwrap_or(""));
+    assert_eq!((got, sense["params"]["commands"].as_bool()), (["/看看 日志", "workflow", "助手 · 原话"], Some(true)));
+    reply(&mut resident, &sense, json!({ "session": opened, "disposition": "started", "turn": "n2" }));
     // 直接发给那段会话的话：附件跟着走，不经过助手
     let said = client.send("assistant.say", json!({ "text": "#5d0c 照这个改", "attachments": ["/tmp/a.png", "/tmp/b.md"] }));
     let sense = resident.wait_for(10, |message| message["method"] == "sense").expect("没发给会话");

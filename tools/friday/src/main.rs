@@ -14493,7 +14493,8 @@ mod commands {
         for (relative, file) in markdown_files(&claude_dir().join("commands")) {
             add(make(colon(&relative), &file, "claude", "", None));
         }
-        for (relative, file) in markdown_files(&root()) {
+        // 大脑那边「我的」有两处：~/.edith/commands（edith.build 里写的）和 root()
+        for (relative, file) in markdown_files(&crate::edith_home().join("commands")).into_iter().chain(markdown_files(&root())) {
             add(make(colon(&relative), &file, "user", "", None));
         }
         if let Some(dir) = friday_data_dir() {
@@ -32157,42 +32158,8 @@ mod assistant {
                 if mode == "full" && turn_origin().1 && config()["fullFromChannels"] != json!(true) {
                     return (false, "设置里不允许从聊天工具开 Full 权限的会话：用默认权限开，或者请用户在 Friday 里开".into());
                 }
-                let id = uuid::Uuid::new_v4().to_string().to_lowercase();
-                let title = Some(argument("title")).filter(|title| !title.is_empty()).unwrap_or_else(|| truncate(&one_line(&task), 30));
-                let opened = crate::serve_brain_for(&directory).and_then(|brain| {
-                    brain.request("sessions.create", json!({ "id": id, "cwd": directory }), Duration::from_secs(30))?;
-                    if let Some(path) = session_file(&id) {
-                        crate::append_title(&path, &title);
-                    }
-                    with_track(&id, |track| {
-                        track.title = title.clone();
-                        track.cwd = directory.clone();
-                        track.dispatched = true;
-                        track.mentioned = Some(Instant::now());
-                    });
-                    if !mode.is_empty() {
-                        crate::META.set_setting(&id, "permissionMode", &mode);
-                    }
-                    // 权限模式、工作方式等照这段会话的（没选的按新对话的默认；同客户端交话、send_to_session）
-                    let mut request = json!({ "session": id, "text": task, "urgency": "queue", "kind": "user", "from": "助手" });
-                    crate::with_prefs(&mut request, &id, &[]);
-                    if let Some(engine) = config()["sessionEngineID"].as_str().filter(|engine| !engine.is_empty()) {
-                        request["engine"] = json!(engine);
-                    }
-                    brain.request("sense", request, Duration::from_secs(30))
-                });
-                match opened {
-                    Ok(_) => {
-                        let all: Vec<String> = rows().iter().map(|(id, _)| hex(id)).collect();
-                        (
-                            true,
-                            format!(
-                                "开了 {}「{title}」在 {}，任务交给它了（做完会作为回执回来）",
-                                short_id(&id, &all),
-                                compact_path(&directory)
-                            ),
-                        )
-                    }
+                match open_session(&task, &argument("title"), &directory, &mode) {
+                    Ok(opened) => (true, format!("开了 {opened}，任务交给它了（做完会作为回执回来）")),
                     Err(error) => (false, format!("没开成：{error}")),
                 }
             }
@@ -32524,7 +32491,7 @@ mod assistant {
         let mut saved = crate::read_json_file(&path).as_object().cloned().unwrap_or_default();
         let known = defaults();
         for (key, value) in changes {
-            if known.get(key).is_some() || ["brainEngineID", "writerEngineID", "textEngineID", "sessionEngineID"].contains(&key.as_str()) {
+            if known.get(key).is_some() || ["brainEngineID", "writerEngineID", "textEngineID", "sessionEngineID", "sessionTeamMode", "sessionThinking"].contains(&key.as_str()) {
                 saved.insert(key.clone(), value.clone());
             }
         }
@@ -32557,7 +32524,7 @@ mod assistant {
                 if !files.is_empty() {
                     text += &format!("\n\n（附件，在这台机器上：{}）", files.join("、"));
                 }
-                let mut request = json!({ "session": session, "text": text, "urgency": "queue", "kind": "user" });
+                let mut request = json!({ "session": session, "text": text, "urgency": "queue", "kind": "user", "commands": true });
                 crate::with_prefs(&mut request, &session, &files);
                 brain.request("sense", request, Duration::from_secs(30))
             });
@@ -32684,6 +32651,190 @@ mod assistant {
                 format!("停下了：{label}")
             }
             Err(error) => format!("没停成 {label}：{error}"),
+        }
+    }
+
+    /// 替用户开一段会话、把 task 交给它（「/命令」在那边展开）；mode：权限模式，空的按默认。回「#短号「标题」在 哪」
+    pub fn open_session(task: &str, title: &str, directory: &str, mode: &str) -> Result<String, String> {
+        let id = uuid::Uuid::new_v4().to_string().to_lowercase();
+        let title = if title.is_empty() { truncate(&one_line(task), 30) } else { title.to_string() };
+        let brain = crate::serve_brain_for(directory)?;
+        brain.request("sessions.create", json!({ "id": id, "cwd": directory }), Duration::from_secs(30))?;
+        if let Some(path) = session_file(&id) {
+            crate::append_title(&path, &title);
+        }
+        with_track(&id, |track| {
+            track.title = title.clone();
+            track.cwd = directory.to_string();
+            track.dispatched = true;
+            track.mentioned = Some(Instant::now());
+        });
+        // 替你开的会话用的模型、任务模式、思考档位（设置里选的）：记在这段会话上，后面几轮、在客户端里接着说都照它
+        let config = config();
+        let chosen = |key: &str| config[key].as_str().unwrap_or("").to_string();
+        let engine = session_engine();
+        let thinking = chosen("sessionThinking");
+        for (key, value) in [
+            ("permissionMode", mode.to_string()),
+            ("engineID", if chosen("sessionEngineID").is_empty() { String::new() } else { text(&engine, "id").to_string() }),
+            ("teamMode", chosen("sessionTeamMode")),
+            ("thinking", if crate::thinking_levels(&engine).contains(&thinking.as_str()) { thinking } else { String::new() }),
+        ] {
+            if !value.is_empty() {
+                crate::META.set_setting(&id, key, &value);
+            }
+        }
+        // 用户自己打的命令是原话：那边不加「助手转达的」说明
+        let from = if task.starts_with('/') { format!("{FROM} · 原话") } else { FROM.to_string() };
+        let mut request = json!({ "session": id, "text": task, "urgency": "queue", "kind": "user", "from": from, "commands": true });
+        crate::with_prefs(&mut request, &id, &[]);
+        brain.request("sense", request, Duration::from_secs(30))?;
+        let all: Vec<String> = rows().iter().map(|(id, _)| hex(id)).collect();
+        Ok(format!("{}「{title}」在 {}", short_id(&id, &all), compact_path(directory)))
+    }
+
+    /// 替你开的会话用的模型：设置里选的（还在的），没选就是新对话默认的
+    fn session_engine() -> Value {
+        let all = crate::engines();
+        let chosen = config()["sessionEngineID"].clone();
+        let default = json!(crate::default_engine_id(&all));
+        let find = |id: &Value| all.iter().find(|engine| engine["id"] == *id).cloned();
+        find(&chosen).or_else(|| find(&default)).unwrap_or_default()
+    }
+
+    /// 列给人挑的一张单子：带编号，现在用的打勾
+    fn choices(title: &str, all: &[(String, bool)], hint: &str) -> String {
+        let lines = all.iter().enumerate().map(|(i, (name, now))| format!("{}. {name}{}", i + 1, if *now { "  ✓" } else { "" }));
+        std::iter::once(title.to_string()).chain(lines).chain([hint.to_string()]).collect::<Vec<_>>().join("\n")
+    }
+
+    /// 说的是第几个：编号、几个叫法里的一个（不分大小写）；都不是就看哪个名字里有这几个字，只有一个时算它
+    fn choice(wanted: &str, all: &[Vec<String>]) -> Option<usize> {
+        let wanted = wanted.trim().to_lowercase();
+        if let Some(i) = wanted.parse::<usize>().ok().filter(|n| (1..=all.len()).contains(n)) {
+            return Some(i - 1);
+        }
+        if let Some(i) = all.iter().position(|names| names.iter().any(|name| name.to_lowercase() == wanted)) {
+            return Some(i);
+        }
+        let mut some = (0..all.len()).filter(|i| all[*i].iter().any(|name| name.to_lowercase().contains(&wanted)));
+        some.next().filter(|_| some.next().is_none())
+    }
+
+    const USUAL: &str = "默认";
+
+    fn remember(key: &str, value: &str) {
+        update_config(&Map::from_iter([(key.to_string(), json!(value))]));
+    }
+
+    /// /model：列出来；/model 编号或名字：替你开的会话都用它；/model #短号 名字：只换那段的
+    pub fn model_command(argument: &str) -> String {
+        let all: Vec<Value> = crate::engines()
+            .into_iter()
+            .filter(|engine| engine["disabled"] != true && friday_core::model_traits::is_chat_model(text(engine, "model")))
+            .collect();
+        if all.is_empty() {
+            return "还没有能用的模型：先在设置里加一个。".into();
+        }
+        let named = |engine: &Value| match (text(engine, "title"), text(engine, "model")) {
+            (title, model) if title.is_empty() || title == model => model.to_string(),
+            (title, model) => format!("{model} · {title}"),
+        };
+        let names: Vec<Vec<String>> =
+            all.iter().map(|engine| vec![text(engine, "model").into(), text(engine, "title").into(), named(engine), text(engine, "id").into()]).collect();
+        let unknown = |wanted: &str| format!("没认出「{wanted}」：发 /model 看能选的，编号、名字都行。");
+        if argument.starts_with('#') {
+            let (tag, wanted) = argument.split_once(char::is_whitespace).map_or((argument, ""), |(tag, wanted)| (tag, wanted.trim()));
+            let Some((session, track)) = resolve(tag) else { return format!("没找到 {tag}：看看 /sessions 里的短号。") };
+            if wanted.is_empty() {
+                return format!("换成哪个？发「/model {tag} 名字」，名字看 /model。");
+            }
+            let Some(i) = choice(wanted, &names) else { return unknown(wanted) };
+            crate::META.set_setting(&session, "engineID", text(&all[i], "id"));
+            return format!("好了：{tag} {} 下一轮起用 {}。", truncate(&track.title, 30), names[i][2]);
+        }
+        let now = session_engine();
+        match argument {
+            "" => choices(
+                "替你开的会话用的模型：",
+                &all.iter().map(|engine| (named(engine), engine["id"] == now["id"])).collect::<Vec<_>>(),
+                "发「/model 编号或名字」换，「/model 默认」跟新对话一样；「/model #短号 名字」只换那段会话的。",
+            ),
+            USUAL => {
+                remember("sessionEngineID", "");
+                format!("好了：以后替你开的会话跟新对话用一样的（现在是 {}）。", named(&session_engine()))
+            }
+            wanted => match choice(wanted, &names) {
+                Some(i) => {
+                    remember("sessionEngineID", text(&all[i], "id"));
+                    format!("好了：以后替你开的会话用 {}，已经开着的不变。", names[i][2])
+                }
+                None => unknown(wanted),
+            },
+        }
+    }
+
+    /// /mode：派不派子智能体（EDITH 只有这两种）
+    pub fn mode_command(argument: &str) -> String {
+        const MODES: [(&str, &str, &str); 2] =
+            [("delegatesHeavy", "需要时派", "自己做，活大、能分头做时派子智能体"), ("ultra", "工作流", "先定好流程交给子智能体，做完验收，不合格打回")];
+        let saved = text(&config(), "sessionTeamMode").to_string();
+        let now = crate::team_mode(&saved).unwrap_or_else(crate::default_team_mode);
+        match argument {
+            "" => choices(
+                "替你开的会话怎么做：",
+                &MODES.map(|(raw, name, about)| (format!("{name}：{about}"), raw == now)),
+                "发「/mode 编号或名字」换，「/mode 默认」跟新对话一样。",
+            ),
+            USUAL => {
+                remember("sessionTeamMode", "");
+                "好了：以后替你开的会话跟新对话一样。".into()
+            }
+            wanted => match choice(wanted, &MODES.map(|(raw, name, _)| vec![name.into(), raw.into(), if raw == "ultra" { "workflow".into() } else { "delegate".into() }])) {
+                Some(i) => {
+                    remember("sessionTeamMode", MODES[i].0);
+                    format!("好了：以后替你开的会话用「{}」，已经开着的不变。", MODES[i].1)
+                }
+                None => format!("没认出「{wanted}」：发 /mode 看能选的，编号、名字都行。"),
+            },
+        }
+    }
+
+    /// /thinking：想多深，按替你开的会话用的模型能调的列
+    pub fn thinking_command(argument: &str) -> String {
+        let engine = session_engine();
+        let levels = crate::thinking_levels(&engine);
+        let model = text(&engine, "model");
+        if levels.is_empty() {
+            return format!("{} 不能调思考。", if model.is_empty() { "现在的模型" } else { model });
+        }
+        let name = |level: &str| match level {
+            "off" => "关",
+            _ if levels.len() == 2 => "开",
+            "low" => "低",
+            "medium" => "中",
+            "high" => "高",
+            "xhigh" => "很高",
+            _ => "最高",
+        };
+        let now = text(&config(), "sessionThinking").to_string();
+        match argument {
+            "" => choices(
+                &format!("替你开的会话想多深（{model} 能调的）：{}", if levels.contains(&now.as_str()) { "" } else { "现在是默认" }),
+                &levels.iter().map(|level| (name(level).to_string(), *level == now)).collect::<Vec<_>>(),
+                "发「/thinking 编号或名字」换，「/thinking 默认」跟新对话一样。",
+            ),
+            USUAL => {
+                remember("sessionThinking", "");
+                "好了：以后替你开的会话跟新对话一样。".into()
+            }
+            wanted => match choice(wanted.trim_end_matches(['闭', '启']), &levels.iter().map(|level| vec![name(level).to_string(), level.to_string()]).collect::<Vec<_>>()) {
+                Some(i) => {
+                    remember("sessionThinking", levels[i]);
+                    format!("好了：以后替你开的会话思考用「{}」，已经开着的不变。", name(levels[i]))
+                }
+                None => format!("没认出「{wanted}」：{model} 能调的是 {}。", levels.iter().map(|level| name(level)).collect::<Vec<_>>().join(" / ")),
+            },
         }
     }
 
@@ -34027,11 +34178,7 @@ mod channels {
                                 .or_else(|| bot["botOwnerId"].as_str().and_then(|id| id.parse().ok()))
                                 .unwrap_or(0);
                             STATUS.lock().unwrap().entry(self.id.clone()).or_default().owner = owner;
-                            let commands: Vec<Value> = commands()
-                                .into_iter()
-                                .map(|(command, description)| json!({ "command": command, "description": description }))
-                                .collect();
-                            let _ = self.post("/bot/v1/setMyCommands", &json!({ "commands": commands }), 15);
+                            let _ = self.post("/bot/v1/setMyCommands", &json!({ "commands": menu() }), 15);
                             // 通话：声明能不能打（客户端据此显示通话入口），能的话开通话连接
                             let calls = channel(&self.id).is_some_and(|channel| calls_wanted(&channel));
                             let _ = self.post("/bot/v1/setCallSettings", &json!({ "enabled": calls }), 15);
@@ -34330,11 +34477,7 @@ mod channels {
                     match self.call("getMe", &json!({}), 15) {
                         Ok(me) => {
                             set_bot(&self.id, me["first_name"].as_str().or(me["username"].as_str()).unwrap_or(""));
-                            let commands: Vec<Value> = commands()
-                                .into_iter()
-                                .map(|(command, description)| json!({ "command": command, "description": description }))
-                                .collect();
-                            let _ = self.call("setMyCommands", &json!({ "commands": commands }), 15);
+                            let _ = self.call("setMyCommands", &json!({ "commands": menu() }), 15);
                             set_status(&self.id, "online", "已连上");
                             connected = true;
                             greet(&self.id);
@@ -34584,24 +34727,43 @@ mod channels {
     static CARDS: LazyLock<Mutex<HashMap<String, (String, String)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
     /// 渠道里能用的命令
-    fn commands() -> Vec<(&'static str, &'static str)> {
-        vec![
-            ("help", "看能做什么"),
-            ("status", "各会话现在怎么样"),
-            ("sessions", "列出会话和短号"),
-            ("stop", "停下一段会话：/stop #短号"),
-            ("new", "新开一个会话去做：/new 要做的事"),
-            ("voiceprint", "在通话里登记你的声音：我打给你，听你说三句"),
-        ]
+    const COMMANDS: [(&str, &str); 9] = [
+        ("help", "看能做什么"),
+        ("status", "各会话现在怎么样"),
+        ("sessions", "列出会话和短号"),
+        ("stop", "停下一段会话：/stop #短号"),
+        ("new", "新开一个会话去做：/new 要做的事"),
+        ("model", "看、换替你开的会话用的模型：/model 编号或名字"),
+        ("mode", "看、换替你开的会话派不派子智能体：/mode 编号或名字"),
+        ("thinking", "看、换替你开的会话想多深：/thinking 关 | 低 | 中 | 高"),
+        ("voiceprint", "在通话里登记你的声音：我打给你，听你说三句"),
+    ];
+
+    /// 上面这些，加上默认工作目录里能用的命令文件（同名的算上面的）
+    fn commands() -> Vec<(String, String)> {
+        let own = COMMANDS.iter().map(|(name, about)| (name.to_string(), about.to_string()));
+        let files = crate::commands::all(&crate::default_directory()).into_iter().filter(|file| !COMMANDS.iter().any(|(name, _)| file.name == *name));
+        own.chain(files.map(|file| (file.name, file.description.chars().take(100).collect()))).collect()
+    }
+
+    /// 聊天工具的命令面板：名字只收小写字母、数字、下划线，说明不能空，最多 100 条（别的照样能打）
+    fn menu() -> Vec<Value> {
+        let fits = |name: &str| name.len() <= 32 && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        let shown = commands().into_iter().filter(|(name, _)| fits(name)).take(100);
+        shown.map(|(name, about)| json!({ "command": name, "description": if about.is_empty() { name.clone() } else { about } })).collect()
     }
 
     /// 助手页的输入框里也能用的（同 Friday v2.73）：登记声纹在设置里，不列
-    pub fn page_commands() -> Vec<(&'static str, &'static str)> {
-        commands().into_iter().filter(|(name, _)| *name != "voiceprint").collect()
+    pub fn page_commands() -> Vec<(String, String)> {
+        commands().into_iter().filter(|(name, _)| name != "voiceprint").collect()
+    }
+
+    fn is_command(name: &str) -> bool {
+        name == "start" || COMMANDS.iter().any(|(known, _)| *known == name) || crate::commands::find(name, &crate::default_directory()).is_some()
     }
 
     /// 不用问助手、直接答得了的命令：答什么；要交给助手的、不认得的是 None。chat：聊天工具里发来的
-    fn answer(name: &str, argument: &str, all: &[(&str, &str)], chat: bool) -> Option<String> {
+    fn answer(name: &str, argument: &str, all: &[(String, String)], chat: bool) -> Option<String> {
         Some(match name {
             "help" | "start" => {
                 let mut lines = vec!["直接说话就是跟 Friday 的助手说：派活、问进度都行。".to_string()];
@@ -34612,7 +34774,20 @@ mod channels {
             "status" => crate::assistant::status_summary(),
             "sessions" => crate::assistant::sessions_list(),
             "stop" => crate::assistant::stop_session(argument, chat),
+            "model" => crate::assistant::model_command(argument),
+            "mode" => crate::assistant::mode_command(argument),
+            "thinking" => crate::assistant::thinking_command(argument),
             "new" if argument.is_empty() => "要做什么？发「/new 要做的事」，例如：/new 在 ~/Friday 跑一遍单测".into(),
+            // 命令文件：原样当第一句话开一段会话，在那边展开成命令的内容
+            _ if !COMMANDS.iter().any(|(known, _)| *known == name) => {
+                let line = format!("/{name} {argument}");
+                let directory = crate::default_directory();
+                crate::commands::matched(&line, &directory)?;
+                match crate::assistant::open_session(line.trim(), "", &directory, "") {
+                    Ok(opened) => format!("开了 {opened}，做完告诉你"),
+                    Err(error) => format!("没开成：{error}"),
+                }
+            }
             _ => return None,
         })
     }
@@ -34625,7 +34800,7 @@ mod channels {
     pub fn page_command(words: &str) -> Result<String, impl FnOnce() -> String + Send + 'static> {
         let body = words.trim().strip_prefix('/').unwrap_or("");
         let (name, argument) = body.split_once(char::is_whitespace).map(|(name, rest)| (name, rest.trim())).unwrap_or((body, ""));
-        if !page_commands().iter().any(|(known, _)| *known == name) {
+        if name == "voiceprint" || !is_command(name) {
             return Ok(words.to_string());
         }
         if name == "new" && !argument.is_empty() {
@@ -35097,8 +35272,17 @@ mod channels {
         let (name, argument) = body.split_once(char::is_whitespace).map(|(name, rest)| (name, rest.trim())).unwrap_or((body, ""));
         let name = name.split('@').next().unwrap_or(name);
         // 2026-12-05 这里直接答的命令：这句记在助手页上（回复由 reply 记）；/new 要做的事交给助手，say_from 会记（同 Friday 的 ChannelHub.answeredCommands）
-        if matches!(name, "help" | "start" | "status" | "sessions" | "stop" | "voiceprint") || (name == "new" && argument.is_empty()) {
+        if !is_command(name) {
+            return false;
+        }
+        if name != "new" || argument.is_empty() {
             crate::assistant::command_input(words, id);
+        }
+        // 命令文件要开会话（可能要等大脑起来）：别卡着收消息的线程
+        if !COMMANDS.iter().any(|(known, _)| *known == name) && name != "start" {
+            let [id, chat, name, argument] = [id, chat, name, argument].map(str::to_string);
+            std::thread::spawn(move || reply(&id, &chat, &answer(&name, &argument, &[], true).unwrap_or_default()));
+            return true;
         }
         if let Some(words) = answer(name, argument, &commands(), true) {
             reply(id, chat, &words);
