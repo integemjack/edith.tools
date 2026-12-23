@@ -4580,6 +4580,12 @@ fn assistant_sends_files_and_passes_them_on() {
     let saying = rig.client.send("assistant.say", json!({ "text": "给我看看那张图" }));
     rig.take_turn("f2");
     rig.client.reply(saying);
+    // 正在用什么工具：状态里带着，用完就没了
+    let read = json!({ "id": "c9", "name": "read_file", "arguments": { "path": "笔记.md" } });
+    rig.push("f2", "tool", read);
+    rig.client.event("assistant.state", |state| state["doing"] == json!({ "id": "c9", "name": "read_file", "brief": "笔记.md" }));
+    rig.push("f2", "result", json!({ "id": "c9", "name": "read_file", "ok": true, "text": "" }));
+    rig.client.event("assistant.state", |state| state["reacting"] == true && state["doing"].is_null());
     let call = rig.act("f2", "send_file", json!({ "path": picture }));
     let (_, told) = rig.result(call);
     assert!(told.contains("不会发到聊天工具里"), "{told}");

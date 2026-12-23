@@ -32976,6 +32976,8 @@ mod assistant {
         question: Option<Value>,
         /// 这段说完、去用工具了：再说的另起一段
         paused: bool,
+        /// 正在用的工具（编号、名字、对着什么）
+        doing: Option<Value>,
         /// 说完要发的文件、要念的话（send_file / send_voice），各发到哪几个渠道（空 = 只在助手页上；在聊天工具里说的回那个聊天）
         files: Vec<(String, Vec<String>)>,
         voices: Vec<(String, Vec<String>)>,
@@ -33082,13 +33084,24 @@ mod assistant {
                 let said = {
                     let mut reply = REPLY.lock().unwrap();
                     reply.paused = true;
+                    let about = ["path", "file_path", "command", "query", "pattern", "url", "name", "title"]
+                        .iter()
+                        .find_map(|key| data["arguments"][*key].as_str())
+                        .unwrap_or("");
+                    reply.doing = Some(json!({ "id": data["id"], "name": data["name"], "brief": truncate(&one_line(about), 80) }));
                     reply.entry.clone().filter(|entry| !is_silent(text(entry, "text")))
                 };
                 if let Some(entry) = said {
                     crate::channels::writing(text(&entry, "source"), text(&entry, "id"), text(&entry, "text"), true);
                 }
+                reacting_changed();
             }
             "result" => {
+                // 几个一起跑的：说着的那个完了才算完
+                let over = REPLY.lock().unwrap().doing.take_if(|doing| doing["id"] == data["id"]).is_some();
+                if over {
+                    reacting_changed();
+                }
                 // 管会话的工具：日志里记一行
                 let name = text(data, "name");
                 // 问你的：卡片自己看得见，不另记一行
@@ -33901,8 +33914,14 @@ mod assistant {
             engines.iter().find(|engine| engine["id"] == json!(brain)).map(|engine| text(engine, "title").to_string()).unwrap_or_default();
         let mut state =
             json!({ "enabled": config["enabled"], "reacting": reacting, "config": config, "brainEngineTitle": title, "engines": engines });
-        if reacting && let Some(entry) = REPLY.lock().unwrap().entry.as_ref() {
-            state["reactingEntryID"] = entry["id"].clone();
+        if reacting {
+            let reply = REPLY.lock().unwrap();
+            if let Some(entry) = &reply.entry {
+                state["reactingEntryID"] = entry["id"].clone();
+            }
+            if let Some(doing) = &reply.doing {
+                state["doing"] = doing.clone();
+            }
         }
         state
     }
