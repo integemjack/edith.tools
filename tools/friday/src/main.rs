@@ -4280,29 +4280,51 @@ fn connect_brain(entry: &Value, wait: Duration) -> Result<Arc<Brain>, String> {
     Ok(brain)
 }
 
-/// 和一个大脑断了（它退出了）：摘掉；它在干的那几轮当结束了，重发整段
+/// 大脑中途没了，做到一半的那一轮、排着的话、派出去没交回的都留在存档旁边（EDITH 的 draft.rs、ledger.rs），新大脑读这段会话时才接进存档。
+/// 这里只读存档，不叫它接的话，用户刚说的那句看着像没了，要等下一句才回来。正在干的（那是它自己开着的草稿）不用叫。
+/// 返回叫过没有：叫过的存档变了，要重读
+fn take_back(session: &Stored) -> bool {
+    let left = |path: &PathBuf| ["going", "ledger"].iter().any(|kind| path.with_extension(kind).exists());
+    if !session.path.as_ref().is_some_and(left) || STATE.lock().unwrap().live.contains_key(&session.id) {
+        return false;
+    }
+    let asked = brain_for(&session.cwd)
+        .and_then(|brain| brain.request("sessions.get", json!({ "id": session.id, "limit": 1 }), Duration::from_secs(10)));
+    if let Err(error) = asked {
+        log(&format!("{} 没做完的那一轮接不回来：{error}", session.id));
+    }
+    true
+}
+
+/// 和一个大脑断了（它退出了）：摘掉；它在干的那几轮、派出去的子智能体当结束了，重发整段
 fn disconnected(brain: &Arc<Brain>) {
-    let live: Vec<String> = {
+    let live: HashSet<String> = {
         let mut state = STATE.lock().unwrap();
         if state.brains.get(&brain.workspace).is_some_and(|current| Arc::ptr_eq(current, brain)) {
             state.brains.remove(&brain.workspace);
         }
         state.approvals.retain(|_, pending| !Arc::ptr_eq(&pending.brain, brain));
-        state.live.keys().cloned().collect()
+        let out = state.agents.values().filter(|agent| agent.running()).map(|agent| agent.session().to_string());
+        state.live.keys().cloned().chain(out).collect()
     };
-    let ended: Vec<String> =
-        live.into_iter().filter(|id| stored_session(id).is_some_and(|session| workspace_key(&session.cwd) == brain.workspace)).collect();
+    let ended: Vec<Stored> =
+        live.iter().filter_map(|id| stored_session(id)).filter(|session| workspace_key(&session.cwd) == brain.workspace).collect();
     {
         let mut state = STATE.lock().unwrap();
-        for id in &ended {
+        for Stored { id, .. } in &ended {
             state.live.remove(id);
             state.generating.remove(id);
             state.stopping.remove(id);
             state.queued.remove(id);
+            state.team_dirty.insert(id.clone());
+            for agent in state.agents.values_mut().filter(|agent| agent.running() && agent.session() == id) {
+                agent.meta["state"] = json!("stopped");
+            }
         }
     }
-    for id in &ended {
-        changed(id, true);
+    for session in &ended {
+        take_back(session);
+        changed(&session.id, true);
     }
 }
 
@@ -5244,7 +5266,10 @@ fn handle(method: &str, params: &Value) -> Reply {
     }
     match method {
         "conversation.subscribe" => {
-            let session = session_param(params, "id")?;
+            let mut session = session_param(params, "id")?;
+            if take_back(&session) {
+                session = session_param(params, "id")?;
+            }
             load_agents(&session);
             let mut state = STATE.lock().unwrap();
             state.subscribed.insert(session.id.clone());

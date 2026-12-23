@@ -4259,6 +4259,74 @@ fn starts_after_a_reboot() {
     assert_eq!(std::fs::read_to_string(&table).unwrap(), "0 3 * * * backup\n");
 }
 
+/// 大脑中途没了：做到一半的那一轮在存档旁边的 .going 里，要新大脑读这段会话才接进去。断了、打开这段会话时网关都去叫一声，
+/// 不然用户刚说的那句在 Friday 里看着像没了；派出去的子智能体也算停了，不一直转圈
+#[test]
+fn a_dead_brain_leaves_nothing_behind_in_friday() {
+    let home = scratch("friday-take-back");
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    write_session(&home, &work);
+    let file = home.join("projects").join("work-12345678").join("sessions").join(format!("{SESSION}.jsonl"));
+    let answer = |link: &mut Link, method: &str, result: Value| {
+        let request = link.wait_for(10, |message| message["method"] == method).unwrap_or_else(|| panic!("没来问 {method}"));
+        reply(link, &request, result);
+    };
+    // 新大脑：连上，问到这段会话时把留下的接进存档
+    let mend = |brain: &FakeBrain, said: &str| {
+        let mut link = brain.accept(10).expect("没去找新的大脑");
+        link.handshake(json!({ "name": "EDITH", "version": "test" }));
+        answer(&mut link, "sessions.list", json!([]));
+        answer(&mut link, "agents.list", json!([]));
+        let asked = link.wait_for(10, |message| message["method"] == "sessions.get").expect("没叫它接回来");
+        assert_eq!(asked["params"]["id"], SESSION);
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        text.push_str(&format!("{}\n", json!({ "type": "message", "message": { "role": "user", "content": said } })));
+        std::fs::write(&file, text).unwrap();
+        std::fs::remove_file(file.with_extension("going")).unwrap();
+        reply(&mut link, &asked, json!({}));
+        link
+    };
+
+    let brain = FakeBrain::new();
+    register(&home, &brain, &work);
+    let mut client = Client::start(&home, &work);
+    let hello = client.send("hello", json!({ "protocol": 1 }));
+    let mut link = brain.accept(15).unwrap();
+    link.handshake(json!({ "name": "EDITH", "version": "test" }));
+    answer(&mut link, "sessions.list", json!([]));
+    answer(&mut link, "agents.list", json!([]));
+    client.reply(hello);
+    client.request("conversation.subscribe", json!({ "id": SESSION }));
+    push(&mut link, SESSION, "t9", "turn.started", json!({ "text": "再整理一遍", "origin": { "kind": "user" } }));
+    let agent = json!({ "id": "a1", "session": SESSION, "name": "甲", "state": "running", "started": "2026-10-24T10:00:00+08:00" });
+    push(&mut link, SESSION, "t9", "agent", agent);
+    client.event("team", |params| params["runs"].as_array().is_some_and(|runs| runs.len() == 1));
+
+    // 大脑没了，另起了一份
+    std::fs::write(file.with_extension("going"), "{}\n").unwrap();
+    let second = FakeBrain::new();
+    register(&home, &second, &work);
+    client.backlog.clear();
+    drop(link);
+    let link = mend(&second, "再整理一遍");
+    let shown = client.event("conversation", |params| params["conversation"].to_string().contains("再整理一遍"));
+    assert_eq!(nodes(&shown).last().unwrap()["role"], "user", "{shown}");
+    client.event("team", |params| params["runs"] == json!([]));
+    client.event("runner", |params| params["generating"] == json!([]) && params["backgroundAgents"] == json!([]));
+
+    // 没在看的时候没的（机器重启）：打开时接回来
+    std::fs::remove_file(home.join("instances").join("work-1.json")).unwrap();
+    drop(link);
+    std::thread::sleep(Duration::from_millis(500));
+    std::fs::write(file.with_extension("going"), "{}\n").unwrap();
+    let third = FakeBrain::new();
+    register(&home, &third, &work);
+    let opened = client.send("conversation.subscribe", json!({ "id": SESSION }));
+    let _link = mend(&third, "还有一句");
+    assert!(client.reply(opened)["result"].to_string().contains("还有一句"));
+}
+
 /// 被用户的新话打断时没回完的（同 Friday 859287d9，Friday 仓库 qt/docs/ASSISTANT.md §16.3.4；.51 那通电话：「你做那个做那个推期我」→
 /// 「每天12点清理系统磁盘」→「说你们两个」，每句都在助手还没出字时打断前一句，大脑只回了最后一句）：助手在回时用户又说一句，EDITH 停下那一轮、
 /// 带着新话重来——那一轮要回的几句列在新话前面的「[还没回完的]」里，连着打断的累加；还排着没开始的那一轮从大脑的队列里拿掉
