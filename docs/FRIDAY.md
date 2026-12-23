@@ -238,6 +238,11 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
     - **从聊天工具开 Full 权限的会话**（`fullFromChannels`，默认关）：`create_session` 的 `permission_mode`、`manage_session set_permission` 的 `full`
       从聊天工具里说的要它开着。改的权限记在 friday.json（同客户端的 `runner.setPermissionMode`），推 `conversation.changed`，下一次交话带上；
       助手开的会话交任务时也照这段会话的权限模式、工作方式交（`with_prefs`，以前没带）。
+  - **助手自己问你、替你转达回答**（同 Friday 的 `AssistantRuntime+Questions`）：`ask_user` 出 1–3 题（每题 2–4 个选项，可多选、可标推荐），一轮最多一张，
+    挂在那条回复的 `data.question` 上（`session` 是空的，没有 `call` 也没有 `proposal`），聊天工具里单独一条；点了的当成一句新的话交给它
+    （「（回答你问的「…」）用户的回答：…」），又问了一张时旧的收掉。`answer_question` 是你说着话答了一张在等的卡片（「告诉它选第二个」，电话里也行）：
+    会话问的交给那段会话的大脑，它自己问的收掉卡片接着做；只有你说了话的那一轮能用，来了回执时不行。还在等的题附在每句话后面（`[等用户回答的问题]`）。
+    问着的会话那个目录的大脑已经不在了：常驻那份连上大脑时把卡片收掉。
   - **问的是派活的助手不算「在问你」**（同 Friday 2026-11-25，Friday 仓库 qt/docs/ASSISTANT.md §4.2 第 4 条）：最后那条回答回的那句是助手派 / 转达的
     （`relayed_origin`：`kind` 是 user、带落款，「· 原话」直达的除外；定时任务、子智能体交回的 `kind` 不是 user；干活时的补充跟着换）时，
     回答里的问句、「等你决定」问的是派活的助手：简报照常是完成、问句留在 `question`，交给助手的那段后面加
@@ -450,7 +455,7 @@ cp edith ~/.friday-server/bin/                            # 或者 edith 在 PAT
 | 实时语音（特性 `voice`） | `voice.start` / `stop` / `state` / `feed` / `held` / `interrupt` / `playing` / `played` / `read`、`voice.state` / `voice.audio` / `voice.clearAudio` / `voice.duck` 事件 |
 | 自我改进（特性 `improve`） | `improve.get` / `run` / `runSelf` / `setEnabled` / `setEngine` / `setRepository` / `accept` / `dismiss` / `push` / `discard`、`improve` 事件 |
 | 客户端的助手看这台的会话（特性 `activity`） | `activity.subscribe` / `unsubscribe`、`activity` / `activity.assistant` 事件 |
-| 助手（特性 `assistant`） | `assistant.status` / `subscribe` / `unsubscribe` / `history` / `say` / `stop` / `settings.update` / `presence` / `resolveApproval` / `answerQuestion`（等用户点头才让会话接着做的卡片）/ `clear` / `memory.list`、`assistant.entry` / `board` / `state` / `push` / `reset` 事件 |
+| 助手（特性 `assistant`） | `assistant.status` / `subscribe` / `unsubscribe` / `history` / `say` / `stop` / `settings.update` / `presence` / `resolveApproval` / `answerQuestion`（会话问的、助手自己问的、等用户点头才让会话接着做的卡片）/ `clear` / `memory.list`、`assistant.entry` / `board` / `state` / `push` / `reset` 事件 |
 | 助手的聊天工具 | `assistant.channels.list` / `add` / `update` / `remove` / `removeOwner` / `removeGroup` / `bindCode`、`assistant.channels` 事件 |
 | 助手的通话（SChat 渠道的语音 / 视频电话、P2P 文字、远程工作通道） | 渠道列表的 `calls` / `callsReady`、`options.calls`；设置的 `answerCalls` / `callPolicy` / `quietStart` / `quietEnd` |
 | 客户端设备（特性 `clientDevices`） | hello 的 `features` / `clientDevices.kinds`、`device.*` 反向请求（id `"s:N"`）和通知、工作通道上的 `friday-serial:` / `friday-tcp:` 通道 |
@@ -458,8 +463,7 @@ cp edith ~/.friday-server/bin/                            # 或者 edith 在 PAT
 
 还不行的（回 `-32601` 没有，或错误 `4` 说明原因；`server.features` 不报，客户端就不显示）：
 
-- 渠道里批准工具调用（`approveFromChannels`）、流式回复（SChat streams、Telegram 草稿）、发文件和语音回复还没有；问题卡片只有等用户点头才让
-  会话接着做的那两种（「是 / 否」「开始」）和会话的 `ask_user`，助手自己问的还没有，不带 SChat 的问题卡片样式；
+- 渠道里流式回复（SChat streams、Telegram 草稿）、发文件还没有；问题卡片不带 SChat 的问题卡片样式；
   附件读取还没有。
   不带 `calls` 特性的包（Linux 的 x86、armv7、armv6、riscv64、loong64、ppc64le、s390x）不能打电话、不能连工作通道（渠道列表 `calls: false`；
   客户端设备只有 SSH 进来的反向请求）。

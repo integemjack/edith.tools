@@ -3398,6 +3398,12 @@ fn sent_messages_follow_the_outcome(kind: &str) {
     let work = home.join("work");
     std::fs::create_dir_all(work.join(".git")).unwrap();
     write_session(&home, &work);
+    // 另一个目录的一段：它的大脑后来不在了
+    let elsewhere = "aa11bb22-0000-4000-8000-000000000002";
+    std::fs::create_dir_all(home.join("other").join(".git")).unwrap();
+    let meta = json!({ "type": "meta", "id": elsewhere, "cwd": home.join("other"), "created": "2026-10-24T10:00:00+08:00" });
+    let said = json!({ "type": "message", "message": { "role": "user", "content": "别的目录的" } });
+    std::fs::write(sessions_dir(&home).join(format!("{elsewhere}.jsonl")), format!("{meta}\n{said}\n")).unwrap();
     let brain = FakeBrain::new();
     register(&home, &brain, &work);
     let (base, log, updates) = fake_chat();
@@ -3526,6 +3532,9 @@ fn sent_messages_follow_the_outcome(kind: &str) {
     let third_question = question("q3", "用什么颜色", vec!["蓝", "绿"]);
     push(&mut resident, SESSION, "t1", "question", third_question.clone());
     let sixth = posted("用什么颜色");
+    push(&mut resident, elsewhere, "t1", "turn.started", json!({ "text": "别的目录的", "origin": { "kind": "user" } }));
+    push(&mut resident, elsewhere, "t1", "question", question("q9", "标题放哪边", vec!["上", "下"]));
+    let ninth = posted("标题放哪边");
     // 记的时候只到秒：过了这一秒再重启
     std::thread::sleep(Duration::from_millis(1100));
     // 自己收尾退的：有人要用时才再起；意外退的（崩了、被杀了）：不等人要，马上再起
@@ -3545,6 +3554,7 @@ fn sent_messages_follow_the_outcome(kind: &str) {
     }
     edited(&fourth, "会话已经不在等确认了");
     edited(&fifth, "它已经不等这个回答了");
+    edited(&ninth, "它已经不等这个回答了");
     let board = client.request("assistant.subscribe", json!({ "count": 50 }));
     let row = &board["board"]["machines"][0]["entries"][0];
     assert_eq!((row["statusText"].as_str(), row["line"].as_str()), (Some("在问你"), Some("用什么颜色")), "{board}");
@@ -3894,22 +3904,25 @@ fn channel_replies_show_on_the_assistant_page() {
 
     // 交给助手的这一轮：回它的 sense，再替大脑报这一轮开始了
     let assistant = std::cell::RefCell::new(String::new());
-    let take_turn = |resident: &mut Link, turn: &str| loop {
-        let message =
-            resident.wait_for(15, |message| message["method"] == "sessions.create" || message["method"] == "sense").expect("没交给助手");
-        if message["method"] == "sessions.create" {
-            let session = message["params"]["id"].as_str().unwrap().to_string();
-            let meta = json!({ "type": "meta", "id": session, "cwd": work.to_string_lossy(), "owner": "#assistant", "created": "2026-12-05T10:00:00+08:00" });
-            std::fs::write(sessions_dir(&home).join(format!("{session}.jsonl")), format!("{meta}\n")).unwrap();
-            *assistant.borrow_mut() = session;
-            reply(resident, &message, json!({}));
-            continue;
+    let take_turn = |resident: &mut Link, turn: &str| -> String {
+        loop {
+            let message = resident
+                .wait_for(15, |message| message["method"] == "sessions.create" || message["method"] == "sense")
+                .unwrap_or_else(|| panic!("{turn} 没交给助手"));
+            if message["method"] == "sessions.create" {
+                let session = message["params"]["id"].as_str().unwrap().to_string();
+                let meta = json!({ "type": "meta", "id": session, "cwd": work.to_string_lossy(), "owner": "#assistant", "created": "2026-12-05T10:00:00+08:00" });
+                std::fs::write(sessions_dir(&home).join(format!("{session}.jsonl")), format!("{meta}\n")).unwrap();
+                *assistant.borrow_mut() = session;
+                reply(resident, &message, json!({}));
+                continue;
+            }
+            let session = assistant.borrow().clone();
+            reply(resident, &message, json!({ "session": session, "disposition": "started", "turn": turn }));
+            push(resident, &session, turn, "turn.started", json!({ "text": "", "origin": { "kind": "user" } }));
+            std::thread::sleep(Duration::from_millis(300));
+            return message["params"]["text"].as_str().unwrap_or("").to_string();
         }
-        let session = assistant.borrow().clone();
-        reply(resident, &message, json!({ "session": session, "disposition": "started", "turn": turn }));
-        push(resident, &session, turn, "turn.started", json!({ "text": "", "origin": { "kind": "user" } }));
-        std::thread::sleep(Duration::from_millis(300));
-        return;
     };
     let finish = |resident: &mut Link, turn: &str, done: Value| {
         let session = assistant.borrow().clone();
@@ -3991,6 +4004,81 @@ fn channel_replies_show_on_the_assistant_page() {
     );
     assert!(wait_sent(10)[9].ends_with("要密钥 GITHUB_TOKEN：查私有仓库\n在那段会话里填，别发在聊天里"), "{:?}", sent());
 
+    // 助手自己问的（ask_user）：挂在那条回复上，聊天里单独一条；问得不对的、一轮问两张的退回
+    let act = |resident: &mut Link, turn: &str, action: &str, arguments: Value| -> u64 {
+        let session = assistant.borrow().clone();
+        resident.start("act", json!({ "call": "c", "action": action, "arguments": arguments, "session": session, "turn": turn }))
+    };
+    let result = |resident: &mut Link, call: u64| -> (bool, String) {
+        let done = resident.reply_to(call, 10);
+        (done["result"]["ok"].as_bool().unwrap_or(false), done["result"]["text"].as_str().unwrap_or("").to_string())
+    };
+    let own = |resident: &mut Link, client: &mut Client, turn: &str, questions: &Value| -> Value {
+        let call = act(resident, turn, "ask_user", json!({ "questions": questions }));
+        let (ok, told) = result(resident, call);
+        assert!(ok && told.contains("挂在你这条回复下面"), "{told}");
+        finish(resident, turn, json!({ "answer": "问你一句", "stopped": false, "error": null }));
+        let count = questions.as_array().unwrap().len();
+        entry(client, "带着问题的回复", &|entry| {
+            entry["data"]["question"]["state"] == "pending" && entry["data"]["question"]["questions"].as_array().unwrap().len() == count
+        })
+    };
+    let place = json!([{ "question": "放哪个目录", "options": [{ "label": "网站", "detail": "现成的" }, "新建一个"], "recommended": 1 }]);
+    inbound("做个新页面");
+    take_turn(&mut resident, "b1");
+    let call = act(&mut resident, "b1", "ask_user", json!({ "questions": [{ "question": "放哪", "options": ["网站"] }] }));
+    assert!(result(&mut resident, call).1.starts_with("没问："));
+    let card = own(&mut resident, &mut client, "b1", &place);
+    assert_eq!((card["text"].as_str(), card["data"]["question"]["session"].as_str()), (Some("问你一句"), Some("")));
+    let pushed = wait_sent(12);
+    let mut two = pushed[10..12].to_vec();
+    two.sort();
+    assert_eq!(two, ["问你一句", "问你：\n放哪个目录\n1. 网站（推荐）：现成的\n2. 新建一个\n回复这条：编号，或者直接写你的回答"]);
+    // 说着话答了：大脑看得到在等的，answer_question 收掉卡片，不再另起一轮
+    inbound("嗯我想想，还是照你说的来");
+    let said = take_turn(&mut resident, "b2");
+    let card_id = card["data"]["question"]["id"].as_str().unwrap();
+    assert!(
+        said.contains(&format!("[等用户回答的问题]（用户的话是在回答它时"))
+            && said.contains(&format!("- 卡片 {card_id}（你自己问的）：\n放哪个目录")),
+        "{said}"
+    );
+    let call = act(&mut resident, "b2", "answer_question", json!({ "answers": ["第一个"] }));
+    assert_eq!(result(&mut resident, call), (true, "记下了（已选：网站）：照这个接着做".into()));
+    assert_eq!(settled(&mut client, &card, "answered"), "已选：网站");
+    let call = act(&mut resident, "b2", "answer_question", json!({ "answers": ["第一个"] }));
+    assert_eq!(result(&mut resident, call), (false, "没交过去：现在没有在等回答的问题".into()));
+    finish(&mut resident, "b2", json!({ "answer": "好", "stopped": false, "error": null }));
+    wait_sent(13);
+    // 会话问的：转达给那段会话的大脑
+    let card = ask(&mut resident, &mut client, "q6", styles.clone());
+    wait_sent(14);
+    let saying = client.send("assistant.say", json!({ "text": "告诉它选第二个" }));
+    let said = take_turn(&mut resident, "b3");
+    assert!(client.reply(saying).get("error").is_none());
+    assert!(said.contains(" 问的）：\n哪种样式\n1. 卡片：占地方\n2. 列表（推荐）"), "{said}");
+    let call = act(&mut resident, "b3", "answer_question", json!({ "answers": ["第二个"] }));
+    let params = handed(&mut resident, true);
+    assert_eq!((&params["call"], &params["answers"]), (&json!("q6"), &json!(["列表"])));
+    assert!(result(&mut resident, call).0);
+    assert_eq!(settled(&mut client, &card, "answered"), "已选：列表");
+    push(&mut resident, SESSION, "t1", "question", json!({ "call": "q6", "waiting": false, "answer": "已选：列表" }));
+    // 助手页上点的：当成一句新的话交给它
+    let both = json!([place[0], { "question": "要哪些", "multiple": true, "options": ["标题", "图片", "表单"] }]);
+    let card = own(&mut resident, &mut client, "b3", &both);
+    let answer = json!({ "answers": ["新建一个", "标题、表单"] });
+    let answering = client.send("assistant.answerQuestion", json!({ "id": card["data"]["question"]["id"], "answer": answer }));
+    let said = take_turn(&mut resident, "b4");
+    assert!(
+        said.contains("（回答你问的「放哪个目录」、「要哪些」）用户的回答：\n1. 放哪个目录 → 新建一个\n2. 要哪些 → 标题、表单\n"),
+        "{said}"
+    );
+    assert!(!said.contains("[等用户回答的问题]"), "答过的不再列着：{said}");
+    assert!(client.reply(answering).get("error").is_none());
+    assert_eq!(settled(&mut client, &card, "answered"), "已选：新建一个；标题、表单");
+    finish(&mut resident, "b4", json!({ "answer": "（不说）", "stopped": false, "error": null }));
+    let before = sent().len();
+
     // 5. 发不出去（渠道停了）：记成没发到、带原因；后来发成的不盖掉（同一条只发一次，这里看记下的）
     client.request("assistant.channels.update", json!({ "id": id, "enabled": false }));
     let said = client.send("assistant.say", json!({ "text": "还在吗", "source": id }));
@@ -4001,7 +4089,7 @@ fn channel_replies_show_on_the_assistant_page() {
     let reply_id = replied["id"].as_str().unwrap().to_string();
     let marked = entry(&mut client, "没发到", &|entry| delivered(entry, &reply_id));
     assert_eq!(marked["data"]["delivery"][&id], json!({ "ok": false, "error": "渠道没连上" }), "{marked}");
-    assert_eq!(sent().len(), 10);
+    assert_eq!(sent().len(), before);
     // 重新订阅拿到的（内存里那份）也带着
     let entries = client.request("assistant.subscribe", json!({ "count": 20 }))["entries"].as_array().unwrap().clone();
     let kept = entries.iter().find(|entry| entry["id"] == reply_id.as_str()).expect("日志里没有这条");
