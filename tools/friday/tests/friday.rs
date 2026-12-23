@@ -3995,6 +3995,110 @@ fn quota_waits_show_on_the_board() {
     assert!(!board.to_string().contains("个子智能体在干"), "{board}");
 }
 
+/// 大脑中途没了（edith.build 第 122 步）：它在干的那几段照出错出一条回执、状态板不再写在跑；只是连接断了、大脑还在的不算。
+/// 常驻那份和大脑一起没了的（机器重启）：再起来时按大脑留下的 .going / .ledger 补上，只说一遍
+#[test]
+fn work_cut_off_by_a_dead_brain_is_told() {
+    let home = scratch("friday-cut-off");
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    write_session(&home, &work);
+    let brain = FakeBrain::new();
+    register(&home, &brain, &work);
+    let mut client = Client::start_with(&home, &work, &[("EDITH_FRIDAY_HUB_IDLE", "60")]);
+    let hello = client.send("hello", json!({ "protocol": 1 }));
+    let (mut gateway, mut resident) = (None, None);
+    for _ in 0..2 {
+        let mut link = brain.accept(15).expect("少了一条连接");
+        let reply = link.handshake(json!({ "name": "EDITH", "version": "test" }));
+        match reply["name"].as_str() {
+            Some("friday-client") => gateway = Some(link),
+            Some("friday") => resident = Some(link),
+            other => panic!("不认识的连接 {other:?}：{reply}"),
+        }
+    }
+    let (mut gateway, mut resident) = (gateway.unwrap(), resident.unwrap());
+    let list = gateway.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    reply(&mut gateway, &list, json!([]));
+    let agents = gateway.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    reply(&mut gateway, &agents, json!([]));
+    assert!(client.reply(hello).get("error").is_none());
+    client.request("assistant.settings.update", json!({ "enabled": true }));
+    let receipts = |client: &mut Client| -> Vec<String> {
+        client.request("assistant.subscribe", json!({ "count": 50 }))["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["kind"] == "receipt")
+            .map(|entry| entry["text"].as_str().unwrap_or("").to_string())
+            .collect()
+    };
+    receipts(&mut client);
+    push(&mut resident, SESSION, "t1", "turn.started", json!({ "text": "整理一下笔记", "origin": { "kind": "user" } }));
+    let row = |params: &Value| params["board"]["machines"][0]["entries"][0].clone();
+    client.event("assistant.board", |params| row(params)["status"] == "running");
+
+    // 登记还在、连得上：只是这条断了，不算
+    drop(resident);
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(receipts(&mut client), Vec::<String>::new());
+
+    // 又连上，这回大脑真没了
+    let mut resident = brain.accept(20).expect("常驻那份没重新连上");
+    assert_eq!(resident.handshake(json!({ "name": "EDITH", "version": "test" }))["name"], "friday");
+    let list = resident.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let working = json!([{ "id": SESSION, "cwd": common_path(&work), "working": true, "waiting": [], "turn": { "id": "t1", "text": "整理一下笔记" } }]);
+    reply(&mut resident, &list, working);
+    std::fs::remove_file(home.join("instances").join("work-1.json")).unwrap();
+    drop(resident);
+    let board = client.event("assistant.board", |params| row(params)["status"] == "error");
+    assert_eq!(row(&board["params"])["statusText"], "出错", "{board}");
+    let told = receipts(&mut client);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].starts_with("出错｜") && told[0].contains("EDITH 中途退出了，这一轮没做完"), "{told:?}");
+
+    // 机器重启：常驻那份和大脑一起没了。起来时照记着的核对——留下的草稿还在的、已经被新大脑接进存档的都补一条，只说一遍；
+    // 好好做完了的不说
+    drop(gateway);
+    client.close_gateway();
+    stop_resident(&home);
+    let working = home.join("friday").join("assistant").join("working.json");
+    assert_eq!(std::fs::read_to_string(&working).unwrap().trim(), "{}", "说过了就不记着");
+    let going = sessions_dir(&home).join(format!("{SESSION}.going"));
+    let archive = sessions_dir(&home).join(format!("{SESSION}.jsonl"));
+    let again = |wanted: usize| {
+        let mut again = Client::start_with(&home, &work, &[("EDITH_FRIDAY_HUB_IDLE", "60")]);
+        again.request("hello", json!({ "protocol": 1 }));
+        let mut told = receipts(&mut again);
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_millis(250));
+            told = receipts(&mut again);
+        }
+        assert_eq!(told.len(), wanted, "{told:?}");
+        assert!(wanted == 1 || !told[wanted - 1].contains("改了"), "没看着的不写改了几个文件：{told:?}");
+        again.close_gateway();
+        stop_resident(&home);
+    };
+    let record = |turn: bool| std::fs::write(&working, json!({ SESSION: turn }).to_string()).unwrap();
+    record(true);
+    again(1);
+    record(true);
+    std::fs::write(&going, "{}\n").unwrap();
+    again(2);
+    again(2);
+    std::fs::remove_file(&going).unwrap();
+    record(true);
+    let mut history = std::fs::read_to_string(&archive).unwrap();
+    for message in [
+        json!({ "role": "user", "content": "整理一下照片" }),
+        json!({ "role": "assistant", "content": "先看看", "x_edith_steps": [{ "type": "end", "error": "EDITH 中途退出了，这一轮没做完" }] }),
+    ] {
+        history += &format!("{}\n", json!({ "type": "message", "message": message }));
+    }
+    std::fs::write(&archive, history).unwrap();
+    again(3);
+}
+
 /// 被用户的新话打断时没回完的（同 Friday 859287d9，Friday 仓库 qt/docs/ASSISTANT.md §16.3.4；.51 那通电话：「你做那个做那个推期我」→
 /// 「每天12点清理系统磁盘」→「说你们两个」，每句都在助手还没出字时打断前一句，大脑只回了最后一句）：助手在回时用户又说一句，EDITH 停下那一轮、
 /// 带着新话重来——那一轮要回的几句列在新话前面的「[还没回完的]」里，连着打断的累加；还排着没开始的那一轮从大脑的队列里拿掉

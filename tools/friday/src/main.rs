@@ -6562,6 +6562,10 @@ fn serve_attach(entry: &Value, wait: Duration) -> Result<(), String> {
                     assistant::brain_gone();
                 }
                 serve_log("brain", &format!("{} 的大脑断开了", brain.workspace));
+                // 只是这条连接断了（它还在）的不算；重新起的那份地址不一样
+                if !registry().iter().any(|entry| entry["address"] == address) {
+                    assistant::cut_off(&brain.workspace);
+                }
             });
         }
         ready.recv_timeout(wait).map_err(|_| "大脑没握手".to_string())?;
@@ -31406,7 +31410,10 @@ mod assistant {
         if !text(brief, "line").is_empty() {
             lines.push(text(brief, "line").to_string());
         }
-        lines.push(stats.join(" · "));
+        // 没看着它开始的（重启后补的）：改了什么、多久都不知道，不写
+        if track.started.is_some() || brief["seconds"] != json!(0) {
+            lines.push(stats.join(" · "));
+        }
         lines.join("\n")
     }
 
@@ -33054,6 +33061,89 @@ mod assistant {
         }
     }
 
+    const CUT_TURN: &str = "EDITH 中途退出了，这一轮没做完；要接着做，对它说一声「接着做」";
+    const CUT_TEAM: &str = "EDITH 中途退出了，派出去的没做完；要接着做，对它说一声「接着做」";
+
+    /// 这个目录的大脑没了：它那几段做到一半的（派出去的还在干的也算）照出错收尾、出回执。
+    /// 不然一直当它们在跑，几分钟后还错报一句「卡住了」
+    pub fn cut_off(workspace: &str) {
+        let cut: Vec<(String, bool)> = {
+            let board = BOARD.lock().unwrap();
+            let there = |track: &Track| crate::workspace_key(&track.cwd) == workspace;
+            board
+                .tracks
+                .iter()
+                .filter(|(_, track)| (track.busy() || !track.team.is_empty()) && there(track))
+                .map(|(id, track)| (id.clone(), track.busy()))
+                .collect()
+        };
+        for (session, working) in cut {
+            tell_cut(&session, working);
+        }
+        // 停下来等着用户的卡片：没人在等了
+        catch_up(&orphans(), &now_iso());
+    }
+
+    fn tell_cut(session: &str, working: bool) {
+        with_track(session, |track| track.team.clear());
+        on_event(session, "", "done", &json!({ "answer": "", "error": if working { CUT_TURN } else { CUT_TEAM } }));
+    }
+
+    fn working_file() -> PathBuf {
+        dir().join("working.json")
+    }
+
+    /// 在干活的会话（id → 是它自己那一轮，false 是派出去的还在干）变了就记到盘上：常驻那份和大脑一起没了（机器重启），再起来时照着核对
+    fn save_working(last: &mut Value) {
+        let now: serde_json::Map<String, Value> = BOARD
+            .lock()
+            .unwrap()
+            .tracks
+            .iter()
+            .filter(|(_, track)| track.busy() || !track.team.is_empty())
+            .map(|(id, track)| (id.clone(), json!(track.busy())))
+            .collect();
+        if last.as_object() != Some(&now) {
+            *last = Value::Object(now);
+            let _ = std::fs::create_dir_all(dir());
+            let _ = crate::write_json_file(&working_file(), last);
+        }
+    }
+
+    /// 上次记着在干活的，是不是半路断了。大脑（draft.rs、ledger.rs）做着时留着 .going / .ledger：没有大脑、或者现在这个是后来才起的，
+    /// 就是断了；它已经接进存档、删掉了的，看最后一句之后写没写「EDITH 中途退出」。都没有的是好好做完了、或者还在做
+    fn was_cut(id: &str, brains: &[Value]) -> bool {
+        let Some(session) = crate::stored_session(id) else { return false };
+        let millis = |at: SystemTime| at.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |at| at.as_millis() as i64);
+        let left = session_file(id).and_then(|path| {
+            let files = ["going", "ledger"].map(|kind| std::fs::metadata(path.with_extension(kind)));
+            files.into_iter().flatten().filter_map(|meta| meta.modified().ok()).map(millis).max()
+        });
+        if let Some(at) = left {
+            let here = crate::workspace_key(&session.cwd);
+            let brain = brains.iter().find(|entry| text(entry, "workspace") == here);
+            let started = brain.and_then(|entry| chrono::DateTime::parse_from_rfc3339(text(entry, "started")).ok());
+            return brain.is_none() || started.is_some_and(|started| at < started.timestamp_millis());
+        }
+        // 上面看过之后可能刚接进去：存档重读一遍
+        let session = crate::stored_session(id).unwrap_or(session);
+        let last = session.history.iter().rposition(|message| message["role"] == "user").unwrap_or(0);
+        session.history[last..].iter().any(|message| message.to_string().contains("EDITH 中途退出"))
+    }
+
+    /// 常驻那份起来时：和大脑一起没了的，补上回执
+    fn tell_leftovers(working: Value) {
+        if !enabled() || working.as_object().is_none_or(|working| working.is_empty()) {
+            return;
+        }
+        let brains = crate::registry();
+        for (session, turn) in working.as_object().into_iter().flatten() {
+            if was_cut(session, &brains) {
+                tell_cut(session, turn == &json!(true));
+            }
+        }
+    }
+
     fn reacting_changed() {
         crate::notify_all_clients("assistant.state", state());
     }
@@ -34473,11 +34563,15 @@ mod assistant {
         // 读回最近 7 天还没结局的「要确认」回执
         drop(approvals());
         crate::channels::apply();
-        std::thread::spawn(|| {
+        let mut working = crate::read_json_file(&working_file());
+        let before = working.clone();
+        std::thread::spawn(move || tell_leftovers(before));
+        std::thread::spawn(move || {
             let mut last_stall = Instant::now();
             loop {
                 if BOARD_MOVED.wait(Duration::from_millis(80), Duration::from_secs(30)) {
                     crate::notify_all_clients("assistant.board", json!({ "board": board() }));
+                    save_working(&mut working);
                 }
                 if last_stall.elapsed() >= Duration::from_secs(30) {
                     last_stall = Instant::now();
