@@ -157,6 +157,9 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
 - **语音输入**（特性 `dictation`，EDITH 桌面客户端的输入框用；同 Friday 的 Dictation）：`voice.dictate {sampleRate}` 开始，`voice.dictateFeed {pcm}` 送录音
   （base64，16 位单声道），`voice.dictateStop {cancel?}` 说完了 / 不要了；事件 `voice.dictation {active, text, error}`，`text` 是到现在听到的全部。只连本地语音的
   实时听写，不念、不交给助手，助手关着也能用；每个客户端一路，本地语音还在启动时录的先攒着。
+- **单独登记声纹**（特性 `voiceprint`，EDITH 桌面客户端的设置用；不要助手开着，不用先开语音模式）：`voice.dictate {sampleRate, enroll: true}` 走上面那条，
+  事件多带 `count`（收了几句）、`short`（上一句太短或没算出声纹，没算）、`ready`（本地语音起来了）；够三句存下、`active` 变假，几句不像同一个人的在 `error` 里说。
+  `voice.print {do?}` 回 `{supported, enrolled, here, adapted, text}`：`here` 是在客户端麦克风上登记的，`do` 是 `reset`（恢复成登记时的）或 `clear`（删掉，电话里登记的一起）。
 - **复盘、内置钩子、自我改进**（同 Friday 的 MemoryLearner / BuiltinHooks / PromptEval / PromptImprover）：常驻那份收着全部会话的事件，每一轮记一条
   （用户说的、提示词版本、停止 / 改了重发 / 重试 / 出错这些信号、读过的技能、查到的记忆、调了哪些工具、回答），存在 `~/.edith/friday/learn.json`。
   - 内置钩子（`hooks.state` 的 `builtin` / `builtinModels`、`hooks.setBuiltin`，默认都开）：「会话第一条消息」附上记忆库和技能的目录，用户的规矩（同 Friday v2.97：用户说的偏好、纠正，带「不许」「不要」这类词，不超过 200 字）不看相关度都带、最新的 12 条排最前、标【必须遵守】，不算这一轮放进去的（UserPromptSubmit 补的上下文，
