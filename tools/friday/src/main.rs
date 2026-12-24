@@ -3488,7 +3488,8 @@ fn terminals_state_of(state: &State) -> Value {
             terminal
         })
         .collect();
-    all.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    // 先开的在前（一秒里开的照常驻那份给的先后）
+    all.sort_by(|a, b| a["startedAt"].as_str().cmp(&b["startedAt"].as_str()));
     json!({ "terminals": all, "available": serve_mode() != "off" })
 }
 
@@ -43577,8 +43578,9 @@ mod pty {
         /// 接着它的连接（能力名）
         watchers: Mutex<HashSet<String>>,
         pty: Box<dyn Pty>,
-        /// 开的时候（智能体的终端跑了多久）
+        /// 开的时候（智能体的终端跑了多久、列的先后）；began 是给界面看的
         started: Instant,
+        began: String,
     }
 
     /// 一个终端现在的样子（智能体的 read_terminal、run_in_terminal 用）
@@ -43607,6 +43609,7 @@ mod pty {
             json!({
                 "id": self.id, "conversationID": self.session, "title": self.title, "shell": self.title, "command": self.command,
                 "running": self.running.load(Ordering::Relaxed), "exitCode": *self.exit_code.lock().unwrap(), "cols": cols, "rows": rows,
+                "startedAt": self.began,
             })
         }
 
@@ -43674,7 +43677,7 @@ mod pty {
 
     pub fn list() -> Vec<Value> {
         let mut all: Vec<Arc<Terminal>> = TERMINALS.lock().unwrap().values().cloned().collect();
-        all.sort_by(|a, b| a.id.cmp(&b.id));
+        all.sort_by(|a, b| (a.started, &a.id).cmp(&(b.started, &b.id)));
         all.iter().map(|terminal| terminal.info()).collect()
     }
 
@@ -43785,6 +43788,7 @@ mod pty {
             watchers: Mutex::new(watcher.into_iter().map(str::to_string).collect()),
             pty,
             started: Instant::now(),
+            began: crate::iso(std::time::SystemTime::now()),
         });
         TERMINALS.lock().unwrap().insert(id.to_string(), terminal.clone());
         let drained = {
