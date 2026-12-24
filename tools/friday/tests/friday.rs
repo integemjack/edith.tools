@@ -1301,6 +1301,12 @@ fn settings_mcp_and_memory() {
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(home.join("config.json")).unwrap()).unwrap();
     assert_eq!((saved["userStopsOff"].clone(), saved["confirmPaidCalls"].clone()), (json!(["account"]), json!(true)));
 
+    // 额度用完时：缺省换一个接着做，改成等的记下来（大脑照它来）；不认的不管
+    let fallback =
+        |client: &mut Client, mode: &str| client.request("settings.update", json!({ "quotaFallback": mode }))["quotaFallback"].clone();
+    assert_eq!([fallback(&mut client, "别的"), fallback(&mut client, "wait")], [json!("switch"), json!("wait")]);
+    assert_eq!(fallback(&mut client, "switch"), json!("switch"));
+
     // 设置 › 智能体：改 EDITH 的 config.json（别的键留着）
     std::fs::write(home.join("config.json"), json!({ "model": "m1", "apiKey": "k" }).to_string()).unwrap();
     let opened = client.request("config.subscribe", json!({}));

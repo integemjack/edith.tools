@@ -2679,7 +2679,7 @@ fn engines_request(method: &str, params: &Value) -> Reply {
             list.retain(|entry| entry["id"] != json!(id));
         }
         _ => {
-            // engines.setSubAgentAllowed：EDITH 的子智能体用派它的那一轮的模型，这里只记下给设置页看
+            // engines.setSubAgentAllowed：EDITH 的子智能体用派它的那一轮的模型；额度用完时换一个接着做，只在允许的里面挑
             let id = text_param(params, "id")?;
             let mut disallowed: Vec<Value> = config["disallowedSubAgentEngines"].as_array().cloned().unwrap_or_default();
             disallowed.retain(|item| *item != json!(id));
@@ -3588,7 +3588,7 @@ fn settings_state() -> Value {
         "teamMode": default_team_mode(),
         "userStops": USER_STOPS.iter().map(|(key, title)| json!({ "key": key, "title": title, "stops": user_stops(&config, key) })).collect::<Vec<_>>(),
         "lightEngineID": "follow",
-        "quotaFallback": "wait",
+        "quotaFallback": if config["quotaFallback"] == "wait" { "wait" } else { "switch" },
         "subAgentEngineID": "",
     })
 }
@@ -3813,6 +3813,10 @@ fn settings_request(method: &str, params: &Value) -> Reply {
             if let Some(on) = params["confirmPaidCalls"].as_bool() {
                 config["confirmPaidCalls"] = json!(on);
             }
+            // 额度用完时换一个能用的接着做，还是等恢复：大脑照它来
+            if let Some(mode) = params["quotaFallback"].as_str().filter(|mode| ["switch", "wait"].contains(mode)) {
+                config["quotaFallback"] = json!(mode);
+            }
             if let Some(changed) = params["userStops"].as_object() {
                 let stops = |key: &str| changed.get(key).and_then(Value::as_bool).unwrap_or_else(|| user_stops(&config, key));
                 config["userStopsOff"] = USER_STOPS.iter().map(|(key, _)| *key).filter(|key| !stops(key)).collect();
@@ -3828,7 +3832,7 @@ fn settings_request(method: &str, params: &Value) -> Reply {
                     false => config["permissions"]["mode"] = json!("auto"),
                 }
             }
-            let engines_changed = params["defaultEngineID"].is_string();
+            let engines_changed = params["defaultEngineID"].is_string() || params["quotaFallback"].is_string();
             if let Some(engine) = params["defaultEngineID"].as_str() {
                 match engine {
                     "" => {
@@ -18949,7 +18953,55 @@ mod usage {
         file["services"][&key].as_object().map_or_else(|| json!({}), |entry| Value::Object(entry.clone()))
     }
 
+    /// 额度用完之后至少过这么久查到的才算数（刚用完时查询接口可能还没跟上）
+    const LAG: i64 = 60;
+
+    /// 额度用完之后查到的说明已经恢复了（充了值、提前重置、换了套餐，同 Friday 的 quotaCleared）。余额类：说能调用、或有正的余额；
+    /// 用量类：有算得出比例的窗口、都没用满
+    fn cleared(seen: &Value, report: &Value, now: chrono::DateTime<chrono::Utc>) -> bool {
+        let time = |value: &Value| value.as_str().and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok());
+        let Some(quota) = time(&seen["quotaAt"]) else { return false };
+        if time(&seen["okAt"]).is_some_and(|ok| ok > quota) || report["available"] == false || (now - quota.to_utc()).num_seconds() < LAG {
+            return false;
+        }
+        let all = |key: &str| report[key].as_array().cloned().unwrap_or_default();
+        if seen["quotaKind"] == "balance" {
+            return report["available"] == true || all("balances").iter().any(|balance| balance["amount"].as_f64().unwrap_or(0.0) > 0.0);
+        }
+        let used = |window: &Value| {
+            let part = |key: &str| window[key].as_f64();
+            let of = |amount: f64| part("limit").filter(|limit| *limit > 0.0).map(|limit| amount / limit);
+            let used = part("remainingPercent")
+                .map(|percent| 1.0 - percent / 100.0)
+                .or_else(|| part("remaining").and_then(of).map(|left| 1.0 - left))
+                .or_else(|| part("used").and_then(of))?;
+            Some(if time(&window["resetAt"]).is_some_and(|reset| reset.to_utc() <= now) { 0.0 } else { used })
+        };
+        let used: Vec<f64> = all("windows").iter().filter_map(used).collect();
+        !used.is_empty() && used.iter().all(|used| *used < 1.0)
+    }
+
+    /// 查到恢复了就记下来：大脑里在等的马上接着做、下一轮用回它（EDITH 的 usage.rs 看的就是这个文件，两边拿同一把锁）
     pub fn request(params: &Value) -> Value {
+        let mut result = look(params);
+        let now = chrono::Utc::now();
+        if cleared(&result["observed"], &result["report"], now) {
+            let _hold = crate::hold();
+            let path = crate::edith_home().join("service-usage.json");
+            let mut file = crate::read_json_file(&path);
+            let base = params["baseURL"].as_str().unwrap_or("").trim().trim_end_matches('/').to_lowercase();
+            let secret = if base.starts_with("power://") { "" } else { params["secretName"].as_str().unwrap_or("") };
+            let entry = &mut file["services"][format!("{base}|{secret}")];
+            if entry["quotaAt"] == result["observed"]["quotaAt"] {
+                entry["okAt"] = json!(now.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+                result["observed"] = entry.clone();
+                let _ = crate::write_json_file(&path, &file);
+            }
+        }
+        result
+    }
+
+    fn look(params: &Value) -> Value {
         let base = params["baseURL"].as_str().unwrap_or("").to_string();
         // Claude Code（power://claudecode）：问这台的桥 /v1/usage，不用密钥（同 Friday）
         if let Some(kind) = crate::agent_powers::kind_for_base(&base) {
@@ -19453,6 +19505,27 @@ mod usage {
             assert!(can_query("https://relay.example.com/v1", true) && !can_query("http://localhost:3000/v1", true));
             assert_eq!(span_title(5.0 * 3600.0), "5 小时");
             assert_eq!(span_title(7.0 * 86400.0), "每周");
+        }
+
+        /// 用完之后又查到能用了（== Friday 的 quotaCleared）
+        #[test]
+        fn a_later_look_can_clear_the_quota() {
+            let now = chrono::DateTime::parse_from_rfc3339("2026-12-24T10:10:00Z").unwrap().to_utc();
+            let ran = |kind: &str, at: &str| json!({ "quotaAt": at, "quotaKind": kind, "okAt": "2026-12-24T09:00:00Z" });
+            let early = "2026-12-24T10:00:00Z";
+            let window = |left: f64| json!({ "windows": [{ "title": "5 小时", "remainingPercent": left }, { "title": "工具", "limit": 100, "used": 10 }] });
+            assert!(cleared(&ran("usage", early), &window(98.0), now));
+            assert!(!cleared(&ran("usage", early), &window(0.0), now), "还满着");
+            assert!(!cleared(&ran("usage", "2026-12-24T10:09:30Z"), &window(98.0), now), "刚用完，查询接口可能还没跟上");
+            assert!(!cleared(&ran("usage", early), &json!({ "balances": [{ "amount": 5 }] }), now), "只有余额的看不出用量");
+            assert!(cleared(&ran("balance", early), &json!({ "balances": [{ "amount": 5 }] }), now));
+            assert!(!cleared(&ran("balance", early), &json!({ "available": false, "balances": [{ "amount": 5 }] }), now));
+            assert!(!cleared(&json!({ "okAt": early }), &window(98.0), now), "没用完过");
+            let mut later = ran("usage", early);
+            later["okAt"] = json!("2026-12-24T10:01:00Z");
+            assert!(!cleared(&later, &window(98.0), now), "早就恢复了，不用再记");
+            let full = json!({ "windows": [{ "title": "每周", "limit": 10, "remaining": 0, "resetAt": "2026-12-24T10:05:00Z" }] });
+            assert!(cleared(&ran("usage", early), &full, now), "过了重置的时间");
         }
 
         /// 百炼控制台查套餐额度（== Friday 的 TestEngines::bailianConsole / Swift SelfTests.bailianConsole）
