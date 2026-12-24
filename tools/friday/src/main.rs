@@ -14950,8 +14950,11 @@ mod plugins {
         registry().into_iter().find(|plugin| plugin["name"].as_str().is_some_and(|other| other.eq_ignore_ascii_case(name)))
     }
 
-    /// 设置 › 插件的列表
+    /// 设置 › 插件的列表；别处登记的（`edith --unpack` 从另一台带来的）还没投，先投上
     fn list() -> Value {
+        if *PROJECTED.lock().unwrap() != std::fs::read(registry_path()).unwrap_or_default() {
+            changed();
+        }
         let plugins: Vec<Value> = registry()
             .into_iter()
             .map(|mut plugin| {
@@ -14985,8 +14988,14 @@ mod plugins {
         crate::edith_home().join("mcp.json")
     }
 
+    /// 上次投的时候登记文件是什么样
+    static PROJECTED: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
     /// 启用的插件的技能、MCP 服务放到 EDITH 读的地方；停用、卸载了的撤掉
     fn project() {
+        // 投完才松手：两头同时投会互相删
+        let mut projected = PROJECTED.lock().unwrap();
+        *projected = std::fs::read(registry_path()).unwrap_or_default();
         let wanted = enabled();
         // 技能：~/.edith/skills/<插件>-<技能>（Unix 是符号链接，Windows 拷一份），记在 .friday-plugins.json 里好撤
         let record_path = skills_dir().join(".friday-plugins.json");
@@ -15081,7 +15090,12 @@ mod plugins {
                     .replace("${FRIDAY_PLUGIN_ROOT}", &root.replace('\\', "\\\\"));
                 let mut server_config: Value = serde_json::from_str(&text).unwrap_or_else(|_| value.clone());
                 server_config["fridayPlugin"] = json!(name);
-                servers.insert(format!("{name}-{server}"), server_config);
+                let key = format!("{name}-{server}");
+                // 用户关掉了的还关着
+                if let Some(off) = before.get(&key).and_then(|old| old.get("disabled")) {
+                    server_config["disabled"] = off.clone();
+                }
+                servers.insert(key, server_config);
             }
         }
         if servers != before {
@@ -16975,8 +16989,10 @@ mod storage {
             let _ = write_pointer(&old, None, None);
             Err(reason)
         };
-        // 抄完再看一遍：抄的这会儿又写过的（还有程序没停）再抄，直到一遍下来没有变的；不然删旧的时候新写的就没了
-        for round in 0.. {
+        // 抄完再看一遍：抄的这会儿又写过的（还有程序没停）再抄，直到静了一会儿也没有变的；不然删旧的时候新写的就没了。
+        // 看一遍只要一两毫秒：机器忙的时候正在写的恰好停一下，不算没人在写
+        let (mut round, mut quiet) = (0, false);
+        loop {
             let mut fresh = false;
             for (relative, size) in files_in(&from, &[]) {
                 let (source, destination) = (from.join(&relative), to.join(&relative));
@@ -17007,9 +17023,15 @@ mod storage {
                 }
             }
             if !fresh {
-                break;
+                if quiet {
+                    break;
+                }
+                quiet = true;
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                continue;
             }
-            if round >= 5 {
+            (round, quiet) = (round + 1, false);
+            if round > 5 {
                 return fail(&copied, "还有程序在往里写，停不下来：关掉别的窗口再搬".into());
             }
         }
@@ -17024,8 +17046,13 @@ mod storage {
         }
         let _ = std::fs::remove_file(to.join(HALF));
         // 搬好了：旧的删掉（默认位置留着 storage.json）；停掉了的大脑、常驻那份的登记也删
-        for relative in copied.keys() {
-            let _ = std::fs::remove_file(from.join(relative));
+        for (relative, stamp) in &copied {
+            let source = from.join(relative);
+            // 刚才落盘的那会儿又写了的：再抄一次
+            if std::fs::symlink_metadata(&source).is_ok_and(|meta| meta.is_file() && (meta.len(), meta.modified().ok()) != *stamp) {
+                let _ = std::fs::copy(&source, to.join(relative));
+            }
+            let _ = std::fs::remove_file(source);
         }
         let _ = std::fs::remove_dir_all(from.join("instances"));
         for name in ["friday/serve.json", "friday/serve.lock"] {

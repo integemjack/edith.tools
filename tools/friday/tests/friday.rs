@@ -1357,6 +1357,35 @@ fn settings_mcp_and_memory() {
     assert_eq!(client.reply(missing)["error"]["code"], 3);
 }
 
+/// 从另一台带来的插件（`edith --unpack` 放好、登记的）：列一遍就接上它的 MCP 服务、子智能体；卸掉的撤走
+#[test]
+fn plugins_put_there_by_edith_are_joined() {
+    let home = scratch("friday-plugins");
+    let work = home.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let mut client = Client::start_with(&home, &work, &[("EDITH_FRIDAY_HUB", "nobrains"), ("EDITH_FRIDAY_HUB_IDLE", "2")]);
+    client.request("hello", json!({ "protocol": 1 }));
+    assert_eq!(client.request("plugins.list", json!({}))["plugins"], json!([]));
+    let plugin = home.join("friday/plugins/box");
+    std::fs::create_dir_all(plugin.join("agents")).unwrap();
+    std::fs::write(plugin.join("plugin.json"), r#"{"name": "box"}"#).unwrap();
+    std::fs::write(plugin.join("agents/look.md"), "看").unwrap();
+    std::fs::write(plugin.join(".mcp.json"), r#"{"mcpServers": {"s": {"command": "${CLAUDE_PLUGIN_ROOT}/s.sh"}}}"#).unwrap();
+    std::fs::write(home.join("friday/plugins/plugins.json"), r#"{"plugins": [{"name": "box", "enabled": true}]}"#).unwrap();
+    assert_eq!(client.request("plugins.list", json!({}))["plugins"][0]["name"], "box");
+    let servers = || serde_json::from_slice::<Value>(&std::fs::read(home.join("mcp.json")).unwrap()).unwrap()["mcpServers"].clone();
+    assert!(servers()["box-s"]["command"].as_str().unwrap().ends_with("box/s.sh"), "{}", servers());
+    assert!(home.join("agents/box/look.md").is_file());
+    // 单独关掉了它的服务：再接一遍还关着
+    let mut config: Value = serde_json::from_slice(&std::fs::read(home.join("mcp.json")).unwrap()).unwrap();
+    config["mcpServers"]["box-s"]["disabled"] = json!(true);
+    std::fs::write(home.join("mcp.json"), config.to_string()).unwrap();
+    client.request("plugins.setEnabled", json!({ "name": "box", "enabled": true }));
+    assert_eq!(servers()["box-s"]["disabled"], true);
+    client.request("plugins.uninstall", json!({ "name": "box" }));
+    assert!(servers()["box-s"].is_null() && !home.join("agents/box").exists());
+}
+
 /// 换数据存放的位置（storage.*）：整个搬走，程序（bin/）留在原地，旧对话里的附件路径还打得开；那里又放进别的东西就不搬、不盖；还能搬回来
 #[test]
 fn storage_moves_there_and_back() {
