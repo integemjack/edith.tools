@@ -33209,8 +33209,8 @@ mod assistant {
             crate::append_title(&path, "助手");
         }
         set_session_id(&id);
-        // 管会话的工具只给这段会话：动作换一份
-        std::thread::spawn(crate::serve_update_actions);
+        // 管会话的工具只给这段会话：动作换一份。要在交第一句话之前换好，不然那一轮手里没有
+        crate::serve_update_actions();
         Ok((brain, id))
     }
 

@@ -2778,6 +2778,11 @@ fn overheard_goes_to_the_assistant_with_the_next_words() {
         assert_eq!(create["params"]["owner"], "#assistant");
         let session = create["params"]["id"].clone();
         reply(&mut resident, &create, json!({}));
+        // 管会话的工具比话先到：不然头一轮手里没有
+        let first = resident.wait_for(15, |message| {
+            message["method"] == "sense" || message["method"] == "capability.update" && message.to_string().contains("send_to_session")
+        });
+        assert_eq!(first.expect("没换工具")["method"], "capability.update");
         let sense = resident.wait_for(15, |message| message["method"] == "sense").expect("没交给助手");
         reply(&mut resident, &sense, json!({ "session": session, "disposition": "started", "turn": format!("turn-{words}") }));
         assert!(client.reply(said).get("error").is_none());
