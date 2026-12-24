@@ -53,6 +53,48 @@ fn log(text: &str) {
     let _ = writeln!(std::io::stderr(), "{text}");
 }
 
+/// 收一个子进程的输出。它自己完了，放到后台的（`服务 &`）可能还占着管道，等到头就没有头了：最多再等一小会儿，有多少算多少。
+/// 读的线程一直读到真的关上（交了结果的、超过 limit 的读了就扔）：不读的话后台那个写满了会卡住，关掉的话它一写就死
+struct Drain {
+    /// 收到的；交了结果是 None
+    data: Arc<Mutex<Option<Vec<u8>>>>,
+    reader: std::thread::JoinHandle<()>,
+}
+
+impl Drain {
+    fn new(pipe: Option<impl Read + Send + 'static>, limit: usize) -> Drain {
+        let data = Arc::new(Mutex::new(Some(Vec::new())));
+        let into = data.clone();
+        let reader = std::thread::spawn(move || {
+            let Some(mut pipe) = pipe else { return };
+            let mut buffer = [0u8; 16384];
+            loop {
+                match pipe.read(&mut buffer) {
+                    Ok(0) => return,
+                    Ok(count) => {
+                        if let Some(data) = into.lock().unwrap().as_mut() {
+                            let room = limit.saturating_sub(data.len()).min(count);
+                            data.extend_from_slice(&buffer[..room]);
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => return,
+                }
+            }
+        });
+        Drain { data, reader }
+    }
+
+    /// 进程已经完了：收尾，拿到的文字
+    fn text(self) -> String {
+        let started = Instant::now();
+        while !self.reader.is_finished() && started.elapsed() < Duration::from_millis(500) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        String::from_utf8_lossy(&self.data.lock().unwrap().take().unwrap_or_default()).into_owned()
+    }
+}
+
 // MARK: - 路径、时间、id
 
 fn user_home() -> PathBuf {
@@ -12783,7 +12825,7 @@ mod scripts {
     //! delete_tool / list_tools / read_tool 自己建、改（存了就用 test_arguments 自测，通过才启用）；设置 › 工具 看着这台时也在这里改。
     //! 工具变了：各个大脑收 capability.update（动作换一份），网关收 scripts（设置页重列）。
 
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -13006,17 +13048,8 @@ mod scripts {
                 let _ = stdin.write_all(&input);
             });
         }
-        let read = |pipe: Option<Box<dyn Read + Send>>| {
-            std::thread::spawn(move || {
-                let mut text = Vec::new();
-                if let Some(mut pipe) = pipe {
-                    let _ = pipe.read_to_end(&mut text);
-                }
-                String::from_utf8_lossy(&text).trim().to_string()
-            })
-        };
-        let stdout = read(child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
-        let stderr = read(child.stderr.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
+        let stdout = crate::Drain::new(child.stdout.take(), usize::MAX);
+        let stderr = crate::Drain::new(child.stderr.take(), usize::MAX);
         let started = Instant::now();
         let (code, timed_out) = loop {
             match child.try_wait() {
@@ -13030,7 +13063,7 @@ mod scripts {
                 Err(error) => return Err(error.to_string()),
             }
         };
-        Ok((code, stdout.join().unwrap_or_default(), stderr.join().unwrap_or_default(), timed_out))
+        Ok((code, stdout.text().trim().to_string(), stderr.text().trim().to_string(), timed_out))
     }
 
     fn run(tool: &Value, arguments: &Value, caller: Option<&str>) -> Result<Run, String> {
@@ -13085,17 +13118,8 @@ mod scripts {
                 let _ = stdin.write_all(&input);
             });
         }
-        let read = |pipe: Option<Box<dyn Read + Send>>| {
-            std::thread::spawn(move || {
-                let mut text = Vec::new();
-                if let Some(mut pipe) = pipe {
-                    let _ = pipe.read_to_end(&mut text);
-                }
-                String::from_utf8_lossy(&text).trim().to_string()
-            })
-        };
-        let stdout = read(child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
-        let stderr = read(child.stderr.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
+        let stdout = crate::Drain::new(child.stdout.take(), usize::MAX);
+        let stderr = crate::Drain::new(child.stderr.take(), usize::MAX);
         let started = Instant::now();
         let (code, timed_out) = loop {
             match child.try_wait() {
@@ -13109,7 +13133,7 @@ mod scripts {
                 Err(error) => return Err(error.to_string()),
             }
         };
-        Ok(Run { exit_code: code, stdout: stdout.join().unwrap_or_default(), stderr: stderr.join().unwrap_or_default(), timed_out })
+        Ok(Run { exit_code: code, stdout: stdout.text().trim().to_string(), stderr: stderr.text().trim().to_string(), timed_out })
     }
 
     /// 存成新版本（先关着），用 testArguments 自测，通过才启用；回 (存好的工具, 自测)
@@ -13674,7 +13698,7 @@ mod hooks {
     //! 的 hook），这里跑匹配的命令：标准输入是 Claude Code 那个 JSON，退出码 2 拦下 / 接着做，JSON 输出按 Claude Code 的键认。
 
     use std::collections::HashMap;
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::sync::{LazyLock, Mutex};
@@ -14104,17 +14128,8 @@ mod hooks {
                 let _ = stdin.write_all(&input);
             });
         }
-        let read = |pipe: Option<Box<dyn Read + Send>>| {
-            std::thread::spawn(move || {
-                let mut data = Vec::new();
-                if let Some(pipe) = pipe {
-                    let _ = pipe.take(1 << 20).read_to_end(&mut data);
-                }
-                String::from_utf8_lossy(&data).into_owned()
-            })
-        };
-        let stdout = read(child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
-        let stderr = read(child.stderr.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
+        let stdout = crate::Drain::new(child.stdout.take(), 1 << 20);
+        let stderr = crate::Drain::new(child.stderr.take(), 1 << 20);
         let started = Instant::now();
         let (exit_code, timed_out) = loop {
             match child.try_wait() {
@@ -14128,14 +14143,7 @@ mod hooks {
                 Err(_) => break (-1, false),
             }
         };
-        Ran {
-            started: true,
-            error: String::new(),
-            exit_code,
-            timed_out,
-            stdout: stdout.join().unwrap_or_default(),
-            stderr: stderr.join().unwrap_or_default(),
-        }
+        Ran { started: true, error: String::new(), exit_code, timed_out, stdout: stdout.text(), stderr: stderr.text() }
     }
 
     static RECORDS: LazyLock<Mutex<Vec<Value>>> = LazyLock::new(|| Mutex::new(Vec::new()));
@@ -47102,5 +47110,35 @@ mod nudge_tests {
         quiet.set();
         assert!(quiet.wait(Duration::ZERO, Duration::from_secs(5)));
         assert!(!quiet.wait(Duration::ZERO, Duration::from_millis(10)));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod drain_tests {
+    use super::*;
+
+    /// 命令放了个后台进程：不等它完，它也不会因为没人读而死
+    #[test]
+    fn a_background_child_does_not_hold_the_result() {
+        let mark = std::env::temp_dir().join(format!("edith-drain-{}", std::process::id()));
+        let started = Instant::now();
+        let command = format!("(sleep 1.2; echo 晚了; echo 活着 > '{}') & echo 起来了", mark.display());
+        let mut child = std::process::Command::new("/bin/sh").args(["-c", &command]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let out = Drain::new(child.stdout.take(), 1 << 20);
+        child.wait().unwrap();
+        assert_eq!(out.text(), "起来了\n");
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(std::fs::read_to_string(&mark).unwrap_or_default(), "活着\n");
+        let _ = std::fs::remove_file(mark);
+    }
+
+    /// 钩子里放了后台进程，会话不跟着等
+    #[test]
+    fn a_hook_with_a_background_child_returns() {
+        let started = Instant::now();
+        let ran = hooks::execute("sleep 3 & echo 好", &std::env::temp_dir(), b"{}", &[], Duration::from_secs(20));
+        assert!(ran.exit_code == 0 && !ran.timed_out && ran.stdout == "好\n", "{}", ran.stdout);
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
     }
 }
