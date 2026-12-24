@@ -11514,10 +11514,69 @@ mod agent_powers {
                 engines[place] = engine;
             }
         }
-        if *engines != before && crate::write_json_file(&path, &config).is_ok() {
+        let list = crate::edith_home().join("seen-models.json");
+        let mut seen = crate::read_json_file(&list);
+        let (default, known) = (config["defaultEngine"].clone(), seen.clone());
+        let fresh = news(kind, models, &before, &mut config, &mut seen);
+        if seen != known {
+            let _ = crate::write_json_file(&list, &seen);
+        }
+        if (config["engines"] != json!(before) || config["defaultEngine"] != default) && crate::write_json_file(&path, &config).is_ok() {
             crate::notify_all_clients("engines.changed", json!({}));
         }
-        crate::serve_log("agent-powers", &format!("{} 的模型 {} 个", kind.name, wanted.len()));
+        crate::serve_log("agent-powers", &format!("{} 的模型 {} 个，新出的 {fresh} 个", kind.name, wanted.len()));
+    }
+
+    /// 以前没见过的（按实际模型认：opus 这个别名换了模型也算；头一回只记下）标「新」，新对话默认的没了换成后继、同系列出了新版本
+    /// 换成新版本。规则同 friday-core 的 model_news（大脑管套餐服务用它，记在同一个文件 seen-models.json；这里锁着的内核版本还没有）。
+    /// 返回新出的几个
+    fn news(kind: &Kind, models: &[Value], before: &[Value], config: &mut Value, seen: &mut Value) -> usize {
+        use friday_core::model_traits::successor;
+        let real = |model: &Value| {
+            let text = |key: &str| model[key].as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_lowercase);
+            text("resolved_model").or_else(|| text("id"))
+        };
+        if !seen.is_object() {
+            *seen = json!({});
+        }
+        let known = seen[kind.id].as_array().cloned();
+        let mut all = known.clone().unwrap_or_default();
+        let mut fresh = Vec::new();
+        for model in models {
+            let (Some(id), Some(name)) = (model["id"].as_str(), real(model)) else { continue };
+            if id != "default" && known.as_ref().is_some_and(|known| !known.contains(&json!(name))) {
+                fresh.push(engine_id(kind, id));
+            }
+            if !all.contains(&json!(name)) {
+                all.push(json!(name));
+            }
+        }
+        seen[kind.id] = json!(all);
+        let is_new = |engine: &Value| fresh.iter().any(|id| engine["id"] == json!(id));
+        for engine in config["engines"].as_array_mut().into_iter().flatten().filter(|engine| is_new(engine)) {
+            engine["fresh"] = json!(true);
+        }
+        let default = config["defaultEngine"].as_str().unwrap_or("").to_string();
+        if default.starts_with(&format!("{}-", kind.id)) {
+            let name = |engine: &Value| engine["title"].as_str().unwrap_or("").trim_start_matches(&format!("{} · ", kind.name)).to_string();
+            let mine: Vec<&Value> =
+                config["engines"].as_array().into_iter().flatten().filter(|engine| engine["baseURL"].as_str() == Some(kind.base)).collect();
+            let was = before.iter().find(|engine| engine["id"] == json!(default)).map(name).unwrap_or_default();
+            let best = |from: Vec<&Value>, newer: bool| {
+                let names: Vec<String> = from.iter().map(|engine| name(engine)).collect();
+                successor(&was, &names.iter().map(String::as_str).collect::<Vec<_>>(), newer).map(|index| from[index]["id"].clone())
+            };
+            let next = if mine.iter().any(|engine| engine["id"] == json!(default)) {
+                best(mine.iter().copied().filter(|engine| is_new(engine)).collect(), true)
+            } else {
+                let usual = mine.iter().find(|engine| engine["model"] == "default").or(mine.first()).map(|engine| engine["id"].clone());
+                best(mine.clone(), false).or(usual)
+            };
+            if let Some(next) = next {
+                config["defaultEngine"] = next;
+            }
+        }
+        fresh.len()
     }
 
     /// Power 关了 / 卸了：引擎关掉（会话里选着的不删）；又开了：打开
@@ -11595,6 +11654,36 @@ mod agent_powers {
                     .unwrap();
             assert_eq!((older["title"].as_str(), older["group"].as_str()), (Some("Claude Code · Opus 4.7"), Some("overflow")));
             assert!(kind_for_base("power://claudecode").is_some() && kind_for_base("power://opencode").is_none());
+        }
+
+        /// 头一回只记下；别名换了模型也算新的；默认的没了换成后继
+        #[test]
+        fn new_ones_are_marked_and_the_default_follows() {
+            let kind = &KINDS[0];
+            let model = |id: &str, name: &str, real: &str| json!({ "id": id, "name": name, "resolved_model": real });
+            let first = [
+                model("default", "默认", "claude-opus-5"),
+                model("opus", "Opus 5", "claude-opus-5"),
+                model("opus[1m]", "Opus 5 (1M)", "claude-opus-5-1m"),
+            ];
+            let table = |models: &[Value]| models.iter().filter_map(|model| engine_json(kind, model)).collect::<Vec<Value>>();
+            let long = engine_id(kind, "opus[1m]");
+            let mut seen = Value::Null;
+            let mut config = json!({ "defaultEngine": long, "engines": table(&first) });
+            let before = table(&first);
+            assert_eq!((news(kind, &first, &before, &mut config, &mut seen), config["defaultEngine"].as_str()), (0, Some(long.as_str())));
+            let second = [
+                model("default", "默认", "claude-opus-5-5"),
+                model("opus", "Opus 5.5", "claude-opus-5-5"),
+                model("sonnet", "Sonnet 5", "claude-sonnet-5"),
+            ];
+            config["engines"] = json!(table(&second));
+            assert_eq!(news(kind, &second, &before, &mut config, &mut seen), 2);
+            assert_eq!(config["defaultEngine"], engine_id(kind, "opus"));
+            let marked: Vec<&str> =
+                config["engines"].as_array().unwrap().iter().filter(|e| e["fresh"] == true).filter_map(|e| e["model"].as_str()).collect();
+            assert_eq!(marked, ["opus", "sonnet"], "「默认」跟着它自己的设置走，不标");
+            assert_eq!(news(kind, &second, &before, &mut config, &mut seen), 0);
         }
     }
 }
