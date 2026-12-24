@@ -4611,10 +4611,15 @@ fn interrupted_words_are_answered_with_the_next_ones() {
         }
     };
     // 替大脑报：这一轮开始了 / 做完了（被打断的 stopped）
-    let event = |resident: &mut Link, turn: &str, kind: &str, data: Value| {
+    let event = |client: &mut Client, resident: &mut Link, turn: &str, kind: &str, data: Value| {
         let session = assistant.borrow().clone();
         push(resident, &session, turn, kind, data);
-        std::thread::sleep(Duration::from_millis(300));
+        // 等常驻的那份收到了：在回、不在回变过来（机器慢时光等一会儿不够）
+        let reacting = kind == "turn.started";
+        assert!(
+            edith_tools_support::wait_until(20, || client.request("assistant.status", json!({}))["reacting"] == reacting),
+            "{turn} {kind}"
+        );
     };
     let stopped = json!({ "answer": "", "stopped": true, "error": null });
     let header = |text: &str| text.split("\n\n").next().unwrap_or("").to_string();
@@ -4628,7 +4633,7 @@ fn interrupted_words_are_answered_with_the_next_ones() {
     assert_eq!(first["urgency"], "queue");
     let text = first["text"].as_str().unwrap();
     assert!(text.starts_with("你做那个做那个推期我\n\n[现在] ") && !text.contains("还没回完"), "{text}");
-    event(&mut resident, "a1", "turn.started", json!({ "text": text, "origin": { "kind": "user" } }));
+    event(&mut client, &mut resident, "a1", "turn.started", json!({ "text": text, "origin": { "kind": "user" } }));
 
     // 第二句：助手还在想（没出字），打断它；第一句列在「[还没回完的]」里，后面才是这次说的
     let (second, _) = sensed(&mut client, &mut resident, "每天12点清理系统磁盘", "call:schat-1", "interrupted", "a2");
@@ -4636,8 +4641,8 @@ fn interrupted_words_are_answered_with_the_next_ones() {
     let text = second["text"].as_str().unwrap();
     assert!(text.starts_with(&format!("{note}\n- ")), "{text}");
     assert!(text.contains("（schat-1 通话）你做那个做那个推期我\n\n[用户说]\n每天12点清理系统磁盘\n\n[现在] "), "{text}");
-    event(&mut resident, "a1", "done", stopped.clone());
-    event(&mut resident, "a2", "turn.started", json!({ "text": text, "origin": { "kind": "user" } }));
+    event(&mut client, &mut resident, "a1", "done", stopped.clone());
+    event(&mut client, &mut resident, "a2", "turn.started", json!({ "text": text, "origin": { "kind": "user" } }));
 
     // 第三句又打断：前两句都在「[还没回完的]」里，按先后
     let (third, dequeued) = sensed(&mut client, &mut resident, "说你们两个", "call:schat-1", "interrupted", "a3");
@@ -4654,15 +4659,21 @@ fn interrupted_words_are_answered_with_the_next_ones() {
     let text = fourth["text"].as_str().unwrap();
     assert_eq!(lines(text), ["你做那个做那个推期我", "每天12点清理系统磁盘", "说你们两个"], "{text}");
     assert!(text.contains("\n\n[用户说]\n顺便看看明天天气\n\n[现在] ") && !text.contains("（桌面端）"), "{text}");
-    event(&mut resident, "a2", "done", stopped.clone());
-    event(&mut resident, "a4", "turn.started", json!({ "text": text, "origin": { "kind": "user" } }));
-    event(&mut resident, "a4", "done", json!({ "answer": "清理磁盘的定时任务建好了；明天晴。", "stopped": false, "error": null }));
+    event(&mut client, &mut resident, "a2", "done", stopped.clone());
+    event(&mut client, &mut resident, "a4", "turn.started", json!({ "text": text, "origin": { "kind": "user" } }));
+    event(
+        &mut client,
+        &mut resident,
+        "a4",
+        "done",
+        json!({ "answer": "清理磁盘的定时任务建好了；明天晴。", "stopped": false, "error": null }),
+    );
 
     // 回完了：下一句不再带
     let (fifth, _) = sensed(&mut client, &mut resident, "谢谢", "desktop", "started", "a5");
     assert_eq!(fifth["urgency"], "queue");
     assert!(fifth["text"].as_str().unwrap().starts_with("谢谢\n\n[现在] "), "{fifth}");
-    event(&mut resident, "a5", "turn.started", json!({ "text": "谢谢", "origin": { "kind": "user" } }));
+    event(&mut client, &mut resident, "a5", "turn.started", json!({ "text": "谢谢", "origin": { "kind": "user" } }));
     // 叫停的：打断，但不带（那几句就不回了）
     let (stop, dequeued) = sensed(&mut client, &mut resident, "停停停", "call:schat-1", "interrupted", "a6");
     assert_eq!(stop["urgency"], "interrupt");
