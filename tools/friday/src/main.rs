@@ -18936,7 +18936,7 @@ mod usage {
         Ok(found)
     }
 
-    /// services.usage：{supported, report?, error?, observed, consoleLogin?}
+    /// services.usage：{supported, report?, error?, observed, consoleLogin?, console?: {origin, secret}}
     /// EDITH 顺手记下的（每段请求成功的时间、响应头里的限流余量、额度用完 / 余额不足的时间和恢复时间）：
     /// ~/.edith/service-usage.json，格式和键同 Friday 的 ServiceUsage.observed（键 = 地址小写去掉末尾 / + 「|密钥名」）
     pub fn observed(base: &str, secret_name: &str) -> Value {
@@ -18992,7 +18992,11 @@ mod usage {
             };
             match bailian::query(&target, &credentials, &save) {
                 Ok(report) => result["report"] = report,
-                Err(bailian::Fail::Login(login)) => result["consoleLogin"] = json!(login),
+                Err(bailian::Fail::Login(login)) => {
+                    result["consoleLogin"] = json!(login);
+                    // 去哪登录、登录好了令牌存成什么名字（EDITH 的客户端用；Friday 自己算得出来）
+                    result["console"] = json!({ "origin": bailian::console_origin(&target), "secret": token_name });
+                }
                 Err(bailian::Fail::Error(error)) => result["error"] = json!(error),
             }
             return result;
@@ -19098,6 +19102,16 @@ mod usage {
 
         fn env_or(name: &str, fallback: String) -> String {
             std::env::var(name).ok().filter(|value| !value.is_empty()).unwrap_or(fallback)
+        }
+
+        /// 登录页在哪个控制台（测试：FRIDAY_BAILIAN_CONSOLE 换成本机的假页面，同 Friday）
+        pub fn console_origin(target: &Target) -> String {
+            let real = if target.site == "international" {
+                "https://modelstudio.console.alibabacloud.com"
+            } else {
+                "https://bailian.console.aliyun.com"
+            };
+            env_or("FRIDAY_BAILIAN_CONSOLE", real.into())
         }
 
         /// 调一个控制台接口，返回解开包装的 data
@@ -19467,6 +19481,7 @@ mod usage {
             assert_eq!(token_secret_name("DASHSCOPE_API_KEY"), "DASHSCOPE_CONSOLE_TOKEN");
             assert_eq!(token_secret_name("DASHSCOPE_API_KEY_2"), "DASHSCOPE_CONSOLE_TOKEN_2");
             assert_eq!(token_secret_name("MY_PLAN"), "MY_PLAN_CONSOLE_TOKEN");
+            assert_eq!(console_origin(&beijing(Plan::CodingPlan)), "https://bailian.console.aliyun.com");
 
             // 网关的返回（2026-10-26 实测）
             let usage = json!({ "code": "200", "data": { "DataV2": { "ret": ["SUCCESS::接口调用成功"], "data": { "msg": "Success.", "code": "SUCCESS",
