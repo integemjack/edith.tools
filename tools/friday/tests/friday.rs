@@ -493,14 +493,40 @@ fn friday_client_through_gateway() {
     push(&mut link, SESSION, "t2", "turn.started", json!({ "text": "排着的", "origin": { "capability": "friday", "kind": "user" } }));
     client.event("runtime", |params| params["runtime"]["queue"].as_array().unwrap().is_empty() && params["runtime"]["generating"] == true);
 
-    // 停下：交给大脑
+    // 停下：交给大脑；没轮到的几句它还回来，先停着
+    let note = |path: &str| format!("\n\n（附件，在这台机器上：{path}）");
+    let last =
+        client.send("runner.submit", json!({ "conversationID": upper, "text": "看这张", "attachments": ["/a.png"], "whenBusy": "queue" }));
+    let sense = link.wait_for(10, |message| message["method"] == "sense").unwrap();
+    reply(&mut link, &sense, json!({ "session": SESSION, "disposition": "queued", "turn": "q3" }));
+    assert!(client.reply(last).get("error").is_none());
     let stop = client.send("runner.stop", json!({ "conversationID": upper }));
     let request = link.wait_for(10, |message| message["method"] == "sessions.stop").expect("没让大脑停下");
     assert_eq!(request["params"]["id"], SESSION);
-    reply(&mut link, &request, json!({ "stopped": true }));
+    reply(
+        &mut link,
+        &request,
+        json!({ "stopped": true, "unsaid": { (SESSION): [format!("补充的{}", note("/b.png")), format!("看这张{}", note("/a.png")), "算了"] } }),
+    );
     assert!(client.reply(stop).get("error").is_none());
     push(&mut link, SESSION, "t2", "done", json!({ "answer": "", "stopped": true, "error": null }));
     client.event("runner", |params| !has(&params["generating"], SESSION));
+    let runtime = client.event("runtime", |params| params["runtime"]["queuePaused"] == true && params["runtime"]["generating"] == false);
+    let queue = runtime["params"]["runtime"]["queue"].as_array().unwrap().clone();
+    assert_eq!(
+        (&queue[0]["attachments"], &queue[1]["attachments"], &queue[2]["text"]),
+        (&json!(["/b.png"]), &json!(["/a.png"]), &json!("算了"))
+    );
+    // 撤回一句、点「发送」：一句句交出去，带着附件
+    client.request("runner.removeQueued", json!({ "conversationID": upper, "itemID": queue[2]["id"] }));
+    let resume = client.send("runner.resumeQueue", json!({ "conversationID": upper }));
+    for (text, image) in [("补充的", "/b.png"), ("看这张", "/a.png")] {
+        let sense = link.wait_for(10, |message| message["method"] == "sense").expect("停着的没交出去");
+        assert_eq!((&sense["params"]["text"], &sense["params"]["images"]), (&json!(format!("{text}{}", note(image))), &json!([image])));
+        reply(&mut link, &sense, json!({ "session": SESSION, "disposition": "started", "turn": "t3" }));
+    }
+    assert!(client.reply(resume).get("error").is_none());
+    client.event("runtime", |params| params["runtime"]["queuePaused"] == false && params["runtime"]["queue"] == json!([]));
 
     // 改名、置顶、草稿：记下、推会话列表
     client.request("conversation.rename", json!({ "id": upper, "title": "新名字" }));

@@ -2331,6 +2331,8 @@ struct State {
     queued: HashMap<String, Vec<Value>>,
     /// 排着的那句（QueuedInput 的 id）→ EDITH 排队时回的轮（拿掉时按它）
     queued_turns: HashMap<String, String>,
+    /// 点了停止、大脑还回来的话：先停着，用户点「发送」或者又说了话才交出去（同 Friday 的 pausedQueues）
+    paused: HashMap<String, Vec<Value>>,
     queue_revision: u64,
     /// 正在流式写、该推一次 message 的会话
     dirty: Marks,
@@ -2789,8 +2791,8 @@ fn runtime(session: &Stored, state: &State) -> Value {
     let mut value = json!({
         "generating": state.generating.contains(&session.id),
         "stopping": state.stopping.contains(&session.id),
-        "queue": state.queued.get(&session.id).cloned().unwrap_or_default(),
-        "queuePaused": false,
+        "queue": state.paused.get(&session.id).into_iter().chain(state.queued.get(&session.id)).flatten().collect::<Vec<_>>(),
+        "queuePaused": state.paused.contains_key(&session.id),
         "pendingApproval": state.approvals.values().any(|pending| pending.session == session.id),
         "canRetry": false,
         "pendingTurnChanges": { "model": false, "thinking": false },
@@ -4468,6 +4470,7 @@ fn on_changed_elsewhere(brain: &Brain, params: &Value) {
         let mut state = STATE.lock().unwrap();
         state.subscribed.remove(&id);
         state.queued.remove(&id);
+        state.paused.remove(&id);
         state.agents.retain(|_, agent| agent.session() != id);
     } else if let Ok(rows) = brain.request("sessions.list", json!({}), Duration::from_secs(10))
         && let Some(row) = rows.as_array().and_then(|rows| rows.iter().find(|row| row["id"] == json!(id)))
@@ -5141,8 +5144,69 @@ fn expand_command(session: &Stored, text: &str) -> Option<(String, Option<String
     Some((prompt, engine))
 }
 
+/// 带着附件的话末尾写成这样交给模型：「（附件，在这台机器上：a、b）」
+const ATTACHED: &str = "\n\n（附件，在这台机器上：";
+
+/// 停下时大脑还回来的几句停着
+fn pause(session: &str, unsaid: &Value) {
+    let texts = unsaid.as_array().into_iter().flatten().filter_map(Value::as_str);
+    let back: Vec<Value> = texts
+        .map(|text| {
+            let id = upper(&uuid::Uuid::new_v4().to_string());
+            json!({ "id": id, "text": text, "attachments": split_attached(text).1, "createdAt": iso(SystemTime::now()) })
+        })
+        .collect();
+    let mut state = STATE.lock().unwrap();
+    for item in state.queued.remove(session).unwrap_or_default() {
+        state.queued_turns.remove(item["id"].as_str().unwrap_or(""));
+    }
+    if !back.is_empty() {
+        state.paused.entry(session.to_string()).or_default().extend(back);
+    }
+    state.queue_revision += 1;
+}
+
+/// 话末尾写着的附件（submit 加的）拆回来
+fn split_attached(text: &str) -> (&str, Vec<&str>) {
+    let parts = text.rsplit_once(ATTACHED).and_then(|(said, files)| Some((said, files.strip_suffix('）')?)));
+    parts.map_or((text, Vec::new()), |(said, files)| (said, files.split('、').collect()))
+}
+
+fn drop_paused(session: &str, item: &str) -> bool {
+    let mut state = STATE.lock().unwrap();
+    let Some(items) = state.paused.get_mut(session) else { return false };
+    let before = items.len();
+    items.retain(|entry| entry["id"] != json!(item));
+    let (dropped, empty) = (items.len() != before, items.is_empty());
+    if empty {
+        state.paused.remove(session);
+    }
+    state.queue_revision += 1;
+    dropped
+}
+
+/// 停着的几句交出去：第一句开一轮，后面的补充进去
+fn resume(session: &str) -> Reply {
+    let items = STATE.lock().unwrap().paused.remove(session).unwrap_or_default();
+    let mut items = items.into_iter();
+    while let Some(item) = items.next() {
+        let (text, files) = split_attached(item["text"].as_str().unwrap_or(""));
+        let sent = submit(&json!({ "conversationID": upper(session), "text": text, "attachments": files }));
+        if sent.is_err() {
+            // 没交出去的接着停着
+            STATE.lock().unwrap().paused.insert(session.to_string(), [item].into_iter().chain(items).collect());
+            return sent;
+        }
+    }
+    Ok(json!({}))
+}
+
 fn submit(params: &Value) -> Reply {
     let session = session_param(params, "conversationID")?;
+    // 前面停着的先说：又说了话就是要接着来
+    if STATE.lock().unwrap().paused.contains_key(&session.id) {
+        resume(&session.id)?;
+    }
     let mut text = params["text"].as_str().unwrap_or("").trim().to_string();
     // 「/loop …」不交给模型：常驻的那份建、列、停，问答记进会话（在干活时等这一轮做完再记）
     if loops::is_command(&text) && serve_mode() != "off" {
@@ -5176,17 +5240,13 @@ fn submit(params: &Value) -> Reply {
     }
     let attachments: Vec<&str> = params["attachments"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     if !attachments.is_empty() {
-        text.push_str(&format!("\n\n（附件，在这台机器上：{}）", attachments.join("、")));
+        text.push_str(&format!("{ATTACHED}{}）", attachments.join("、")));
     }
     if text.trim().is_empty() {
         return Err((-32602, "text 是空的".into()));
     }
     if text != typed && !typed.is_empty() {
-        let attached = if attachments.is_empty() {
-            typed.clone()
-        } else {
-            format!("{typed}\n\n（附件，在这台机器上：{}）", attachments.join("、"))
-        };
+        let attached = if attachments.is_empty() { typed.clone() } else { format!("{typed}{ATTACHED}{}）", attachments.join("、")) };
         META.note_command(&session.id, &text, &attached);
     }
     let (brain, session) = materialize(&session)?;
@@ -5491,6 +5551,7 @@ fn handle(method: &str, params: &Value) -> Reply {
                 let mut state = STATE.lock().unwrap();
                 state.subscribed.remove(&session.id);
                 state.queued.remove(&session.id);
+                state.paused.remove(&session.id);
                 state.agents.retain(|_, agent| agent.session() != session.id);
             }
             changed(&session.id, false);
@@ -5537,18 +5598,14 @@ fn handle(method: &str, params: &Value) -> Reply {
         "runner.stop" => {
             let session = session_param(params, "conversationID")?;
             if let Some(brain) = connected_brain(&session) {
-                {
-                    let mut state = STATE.lock().unwrap();
-                    state.stopping.insert(session.id.clone());
-                    // 排着的也不干了（同 EDITH 的 sessions.stop）
-                    if state.queued.remove(&session.id).is_some() {
-                        state.queue_revision += 1;
-                    }
-                }
+                STATE.lock().unwrap().stopping.insert(session.id.clone());
                 changed(&session.id, false);
-                brain
+                let reply = brain
                     .request("sessions.stop", json!({ "id": session.id }), Duration::from_secs(10))
                     .map_err(|error| (NOT_ALLOWED, error))?;
+                // 没轮到的它不干了，用户说的几句还回来：先停着
+                pause(&session.id, &reply["unsaid"][&session.id]);
+                changed(&session.id, false);
             }
             Ok(json!({}))
         }
@@ -5633,7 +5690,7 @@ fn handle(method: &str, params: &Value) -> Reply {
             let mut text = params["text"].as_str().unwrap_or("").trim().to_string();
             let attachments: Vec<&str> = params["attachments"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             if !attachments.is_empty() {
-                text.push_str(&format!("\n\n（附件，在这台机器上：{}）", attachments.join("、")));
+                text.push_str(&format!("{ATTACHED}{}）", attachments.join("、")));
             }
             brain
                 .request("agents.send", json!({ "id": agent, "text": text }), Duration::from_secs(10))
@@ -5818,6 +5875,10 @@ fn handle(method: &str, params: &Value) -> Reply {
         "runner.removeQueued" => {
             let session = session_param(params, "conversationID")?;
             let item = upper(&text_param(params, "itemID")?);
+            if drop_paused(&session.id, &item) {
+                changed(&session.id, false);
+                return Ok(json!({}));
+            }
             let turn = STATE.lock().unwrap().queued_turns.get(&item).cloned().ok_or((NOT_FOUND, "没有这句排着的".to_string()))?;
             let brain = connected_brain(&session).ok_or((NOT_FOUND, "这段会话没在干活".to_string()))?;
             brain
@@ -5834,8 +5895,7 @@ fn handle(method: &str, params: &Value) -> Reply {
             changed(&session.id, false);
             Ok(json!({}))
         }
-        // EDITH 不会暂停队列（Friday 出错时暂停），继续就是照常
-        "runner.resumeQueue" => Ok(json!({})),
+        "runner.resumeQueue" => resume(&session_param(params, "conversationID")?.id),
         "agent.removeQueued" => {
             let card = upper(&text_param(params, "agentID")?);
             let item = upper(&text_param(params, "itemID")?);
@@ -7320,6 +7380,7 @@ fn on_hub_message(hub: &Arc<Brain>, message: Value) {
                 let mut state = STATE.lock().unwrap();
                 state.subscribed.remove(&id);
                 state.queued.remove(&id);
+                state.paused.remove(&id);
                 state.agents.retain(|_, agent| agent.session() != id);
             }
             changed(&id, false);
@@ -14754,8 +14815,26 @@ mod plugins {
         Some(wrapped)
     }
 
+    /// 插件合集（Claude Code 的 .claude-plugin/marketplace.json）：里面登记的、放在这个文件夹里的几个
+    fn market(base: &Path) -> Vec<PathBuf> {
+        let listed = crate::read_json_file(&base.join(".claude-plugin").join("marketplace.json"));
+        let inside = |path: &str| !path.split(['/', '\\']).any(|part| part == "..") && !Path::new(path).is_absolute();
+        let found = listed["plugins"].as_array().into_iter().flatten().filter_map(|plugin| plugin["source"].as_str());
+        found
+            .filter(|path| inside(path))
+            .map(|path| base.join(path.trim_start_matches("./")))
+            .filter(|path| looks_like_plugin(path))
+            .collect()
+    }
+
     fn stage(staging: &Path, base: &Path, token: &str, source: Value) -> Result<Value, String> {
-        let Some(plugin_root) = find_root(base) else {
+        let several = if find_root(base).is_none() { market(base) } else { Vec::new() };
+        if several.len() > 1 {
+            let names: Vec<String> = several.iter().filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned())).collect();
+            let _ = std::fs::remove_dir_all(staging);
+            return Err(format!("这里面有几个插件：{}。一次装一个，指到其中一个的文件夹", names.join("、")));
+        }
+        let Some(plugin_root) = find_root(base).or(several.into_iter().next()) else {
             let _ = std::fs::remove_dir_all(staging);
             return Err("这不是插件：没找到 plugin.json（Friday 的放在最外层，Claude Code 的在 .claude-plugin/ 里），也没有 skills/、tools/、mcp.json、hooks.json；也不是技能：没找到 SKILL.md".into());
         };
@@ -14823,8 +14902,8 @@ mod plugins {
         stage(&staging, &base, &token, json!({ "type": "github", "url": url.trim() }))
     }
 
-    /// 看一眼客户端传来的 zip（.fridayplugin / .zip，文件夹由客户端打成 zip）
-    fn inspect_data(name: &str, data: &str) -> Result<Value, String> {
+    /// 看一眼客户端传来的 zip（.fridayplugin / .zip，文件夹由客户端打成 zip）；path 是它在客户端那台的位置，记着好更新
+    fn inspect_data(name: &str, data: &str, path: Option<&str>) -> Result<Value, String> {
         let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|_| "data 不是 base64".to_string())?;
         let (token, staging) = new_staging();
         let archive = staging.with_extension("zip");
@@ -14836,7 +14915,7 @@ mod plugins {
             return Err(error);
         }
         let base = wrap_skills(&staging, &staging, name.rsplit_once('.').map_or(name, |(stem, _)| stem)).unwrap_or(staging.clone());
-        stage(&staging, &base, &token, json!({ "type": "file", "path": name }))
+        stage(&staging, &base, &token, json!({ "type": "file", "path": path.unwrap_or(name) }))
     }
 
     fn trash(path: &Path) -> Result<(), String> {
@@ -15032,7 +15111,8 @@ mod plugins {
             "plugins.list" => Ok(list()),
             "plugins.inspectGithub" => inspect_github(params["url"].as_str().unwrap_or("")).map_err(failed),
             "plugins.inspectData" => {
-                inspect_data(params["name"].as_str().unwrap_or("plugin.zip"), params["data"].as_str().unwrap_or("")).map_err(failed)
+                let data = params["data"].as_str().unwrap_or("");
+                inspect_data(params["name"].as_str().unwrap_or("plugin.zip"), data, params["path"].as_str()).map_err(failed)
             }
             "plugins.update" => {
                 let name = name()?;
@@ -15108,6 +15188,14 @@ mod plugins {
             let many = wrap_skills(&root.join("stage-2"), &root.join("many"), "我的 技能").unwrap();
             let got = read(&many, false);
             assert_eq!((&got["name"], &got["skills"]), (&json!("我的-技能"), &json!(["a", "b"])));
+            // 合集：里面登记着、放在这里的那几个
+            std::fs::create_dir_all(root.join("market/.claude-plugin")).unwrap();
+            std::fs::create_dir_all(root.join("market/ant/commands")).unwrap();
+            std::fs::create_dir_all(root.join("outside/commands")).unwrap();
+            let listed = json!({ "plugins": [{ "source": "./ant" }, { "source": "./没有" }, { "source": "../outside" }, { "source": { "source": "github" } }] });
+            std::fs::write(root.join("market/.claude-plugin/marketplace.json"), listed.to_string()).unwrap();
+            assert!(find_root(&root.join("market")).is_none());
+            assert_eq!(market(&root.join("market")), [root.join("market/ant")]);
             // 插件照旧，什么都没有的不包
             std::fs::create_dir_all(root.join("plugin/skills")).unwrap();
             std::fs::create_dir_all(root.join("none")).unwrap();
@@ -15575,7 +15663,11 @@ mod commands {
                 .map(|parsed| parsed.description.split_whitespace().collect::<Vec<_>>().join(" "))
                 .unwrap_or_default(),
             argument_hint: field("argument-hint"),
-            allowed_tools: split_rules(&parsed.as_ref().and_then(|parsed| parsed.fields.get("allowed-tools").cloned()).unwrap_or_default()),
+            // 插件的放开的多半就是它自己的脚本：里面写的插件文件夹也换成真的
+            allowed_tools: split_rules(&with_root(
+                parsed.as_ref().and_then(|parsed| parsed.fields.get("allowed-tools")).map_or("", String::as_str),
+                plugin_dir.as_deref(),
+            )),
             model_invocable: !truthy(parsed.as_ref().and_then(|parsed| parsed.fields.get("disable-model-invocation"))),
             model: if model.eq_ignore_ascii_case("inherit") { String::new() } else { model },
             name,
@@ -15686,13 +15778,15 @@ mod commands {
     static ARGUMENTS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\$ARGUMENTS|\$([1-9][0-9]?)").unwrap());
     static BANG: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"!`([^`\n]+)`").unwrap());
 
+    /// ${CLAUDE_PLUGIN_ROOT} 换成插件的文件夹
+    fn with_root(text: &str, plugin_dir: Option<&Path>) -> String {
+        let Some(root) = plugin_dir.map(|dir| dir.to_string_lossy()) else { return text.to_string() };
+        text.replace("${CLAUDE_PLUGIN_ROOT}", &root).replace("${FRIDAY_PLUGIN_ROOT}", &root)
+    }
+
     /// 展开正文；shell 回 Some 换成它（跑了的输出、没跑的原因），None 换成「先用 run_shell 运行」
     pub fn expand(body: &str, arguments: &str, plugin_dir: Option<&Path>, shell: &mut dyn FnMut(&str) -> Option<String>) -> String {
-        let mut text = body.to_string();
-        if let Some(dir) = plugin_dir {
-            let root = dir.to_string_lossy();
-            text = text.replace("${CLAUDE_PLUGIN_ROOT}", &root).replace("${FRIDAY_PLUGIN_ROOT}", &root);
-        }
+        let text = with_root(body, plugin_dir);
         let positional = split_arguments(arguments);
         let mut used = false;
         let replaced = ARGUMENTS.replace_all(&text, |captures: &regex::Captures| {
@@ -15853,8 +15947,19 @@ mod commands {
         if wanted.contains(['*', '?']) { wildcard(wanted, command, false) } else { command == wanted }
     }
 
+    /// 整条命令就是「某某 <<'标记' … 标记」：里面的字原样交给它、不会当命令跑，看第一行就够了。别的写法、
+    /// 看不准那个 << 是不是真的（引号没成对、转义、注释、$ 后面）原样回去（同大脑的 commands.rs）
+    fn without_heredoc(command: &str) -> &str {
+        static OPEN: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r#"^((?:[^\n"'\\#$]|"[^\n"\\]*"|'[^\n']*')*?)[ \t]*<<[ \t]*'(\w+)'[ \t]*\n"#).unwrap());
+        let Some(open) = OPEN.captures(command).filter(|_| cfg!(unix)) else { return command };
+        let mut lines = command[open[0].len()..].trim_end().lines();
+        if lines.by_ref().any(|line| line == &open[2]) && lines.next().is_none() { open.get(1).unwrap().as_str() } else { command }
+    }
+
     /// 按 && || ; | 换行拆成几段（引号里的不拆）；带 `…`、$( 的不认
     fn segments(command: &str) -> Vec<String> {
+        let command = without_heredoc(command);
         if command.contains('`') || command.contains("$(") {
             return Vec::new();
         }
@@ -16390,6 +16495,12 @@ mod commands {
             assert_eq!(expand("状态 !`git status`", "", None, &mut |_| None), "状态 （先用 run_shell 运行 `git status`，用它的输出）");
             assert_eq!(expand("状态 !`echo hi`", "", None, &mut |_| Some("hi".into())), "状态 hi");
             assert_eq!(parse("没有头的命令\n第二行").description, "没有头的命令");
+            // 插件的：放开的里面写的插件文件夹也换成真的
+            let file = std::env::temp_dir().join(format!("friday-command-{}.md", std::process::id()));
+            std::fs::write(&file, "---\nallowed-tools: Bash(sh \"${CLAUDE_PLUGIN_ROOT}/x.sh\" a:*)\n---\n做").unwrap();
+            let command = make("p:x".into(), &file, "plugin", "p", Some(PathBuf::from("/插件 p")));
+            assert_eq!(command.allowed_tools, ["Bash(sh \"/插件 p/x.sh\" a:*)"]);
+            let _ = std::fs::remove_file(&file);
         }
 
         #[test]
@@ -16403,6 +16514,13 @@ mod commands {
             assert!(!granted(&given, "read_file", &args("path", "/etc/passwd"), "/w", false));
             assert!(granted(&given, "fetch_url", &args("url", "https://docs.example.com/x"), "/w", false));
             assert!(!granted(&given, "fetch_url", &args("url", "https://evil.com/example.com"), "/w", false));
+            // 从标准输入交字进去的：里面写什么都不是命令；不是真的那种、后面还有的不认
+            #[cfg(unix)]
+            assert!(granted(&given, "run_shell", &args("command", "git add \"a b\" <<'Q'\n$(rm b); rm x\nQ\n"), "/w", false));
+            for bad in ["git add \"<<'Q'\n$(rm b)\"\nQ", "git add <<Q\n$(rm b)\nQ", "git add <<'Q'\nx\nQ\nrm b", "git add # <<'Q'\nrm b\nQ"]
+            {
+                assert!(!granted(&given, "run_shell", &args("command", bad), "/w", false), "{bad}");
+            }
             let whole = grants(&split_rules("Bash"));
             assert!(granted(&whole, "run_shell", &args("command", "ls"), "/w", false));
             assert!(!granted(&whole, "run_shell", &args("command", "rm -rf x"), "/w", true), "删除类的要写明模式");

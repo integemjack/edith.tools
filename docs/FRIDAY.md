@@ -450,7 +450,7 @@ cp edith ~/.friday-server/bin/                            # 或者 edith 在 PAT
 | 连上、看会话列表、打开会话 | `hello`、`conversation.subscribe` / `unsubscribe`、`message.get`、`conversation.search` |
 | 新建（空白会话）、删、改名、置顶、草稿、分叉 | `conversation.create`、`remove`、`rename`、`setPinned`、`setDraft`、`fork` |
 | 选工作目录（没发过话的）、列目录、新建文件夹、最近的目录 | `runner.setWorkingDirectory`、`fs.list`、`fs.mkdir`（特性 `mkdir`）、`directories.*` |
-| 发话：闲着开始一轮，忙时补充进这一轮，或排到下一轮；拿掉排着的 | `runner.submit`（`whenBusy: "queue"` 排队，特性 `submitFrom`）、`runner.removeQueued` |
+| 发话：闲着开始一轮，忙时补充进这一轮，或排到下一轮；拿掉排着的 | `runner.submit`（`whenBusy: "queue"` 排队，特性 `submitFrom`）、`runner.removeQueued`；停下后没轮到的几句先停着（`queuePaused`），`runner.resumeQueue` 或者又说了话才交出去 |
 | 改一条重发、切分支、出错了重试 | `runner.submit` 带 `replacing`、`runner.selectBranch`、`runner.retry`（`runtime` 的 `failedMessageID` / `canRetry`） |
 | 权限模式、思考档位、模型、任务模式（特性 `teamModePerConversation`） | `runner.setPermissionMode` / `setThinking` / `setEngine` / `setTeamMode`；`engines.update` / `remove`、`secrets.set` / `remove` |
 | 附件、文件卡片预览 | `file.upload`（一块块传，回这台上的路径）、`fs.read` |
@@ -468,7 +468,7 @@ cp edith ~/.friday-server/bin/                            # 或者 edith 在 PAT
 | 定时任务（特性 `loops`） | 会话里的 `/loop …`、`loops.list` / `setPaused` / `runNow` / `remove` / `setStartup`、`loops` 事件 |
 | 脚本工具 | `tools.scriptVersions` / `saveScript` / `testScript` / `rollback` / `createScript` / `deleteScript`、`tools.setEnabled` |
 | 钩子（特性 `hooks`）、内置钩子（特性 `builtinHooks`） | `hooks.state` / `saveGlobal` / `trust` / `example` / `setBuiltin` |
-| 插件（特性 `plugins`） | `plugins.list` / `inspectGithub` / `inspectData` / `update` / `install` / `discard` / `setEnabled` / `uninstall` |
+| 插件（特性 `plugins`） | `plugins.list` / `inspectGithub` / `inspectData`（带 `path` 的记着是客户端那台的哪个文件夹，好更新）/ `update` / `install` / `discard` / `setEnabled` / `uninstall` |
 | 能力提供方、提供方包 | `capabilities.setEnabled` / `setKindAllowed` / `setTitle` / `setOption` / `deleteJob` / `refreshAvailability` / `retest` / `import` / `export` / `deletePackage` |
 | 在线服务商（特性 `services`、`serviceOps`、`serviceUsage`） | `services.install` / `installCustom` / `apply` / `setEnabled` / `uninstall` / `fetchModels` / `usage`（百炼 Token Plan / Coding Plan 用 EDITH 密钥库里的控制台 token `DASHSCOPE_CONSOLE_TOKEN` 或阿里云 AccessKey 查，都没有 / 过期了回 `consoleLogin: missing / expired`，客户端在自己的浏览器里登录后经 `secrets.set` 存过来；同 Friday v2.85）。`usage` 的 `observed` 是 EDITH 顺手记下的（`~/.edith/service-usage.json`：每段请求成功的时间、响应头里的限流余量、额度用完 / 余额不足的时间和恢复时间，格式同 Friday）；大脑的 `usage` 事件转成 `serviceUsage {changes: [{observedKey, observed}]}` 推给订着 `config` 的客户端（特性 `usageEvents`，同 Friday 服务端 v2.34） |
 | 命令（特性 `commands`） | `commands.list`，输入框里的「/名字 参数」 |
