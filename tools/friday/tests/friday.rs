@@ -3160,6 +3160,20 @@ fn receipt_replies_follow_the_push_rule() {
     assert!(pushed.contains(&("reply".to_string(), "笔记又补了两条".to_string())), "全部推：说的照推：{pushed:?}");
     assert!(pushed.iter().any(|(kind, _)| kind == "receipt"), "全部推：回执也推：{pushed:?}");
 
+    // 别的会话派的做完了：回答送回那边去了，不单独叫醒助手，全部推也不推
+    let told = "（下面这段由会话「主」（1a2b3c4d）传来，不是用户打的。）\n数一下文件";
+    push(&mut resident, SESSION, "t2b", "turn.started", json!({ "text": told, "origin": { "kind": "session" } }));
+    push(&mut resident, SESSION, "t2b", "done", json!({ "answer": "一共七个。", "stopped": false, "error": null }));
+    let woke = resident.wait_for(2, |message| message["method"] == "sense");
+    assert!(woke.is_none(), "别的会话派的不叫醒助手：{woke:?}");
+    while let Ok(message) = client.messages.try_recv() {
+        client.backlog.push(message);
+    }
+    let told = client.backlog.iter().find(|message| {
+        ["assistant.entry", "assistant.push"].iter().any(|method| message["method"] == *method) && message.to_string().contains("一共七个")
+    });
+    assert!(told.is_none(), "也不出回执：{told:?}");
+
     // 不推：说的只留在助手页；关了自动接着做时「是否按下面的继续做」卡片挂在助手页，不推
     client.request("assistant.settings.update", json!({ "pushRule": "none", "autoContinue": false }));
     finished_turn(&mut resident, "t3", "正文好了。");
