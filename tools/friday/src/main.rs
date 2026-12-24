@@ -191,6 +191,8 @@ struct Stored {
     cwd: String,
     created: String,
     owner: String,
+    /// 是哪段会话的子会话（会话里开出来的）
+    parent: String,
     history: Vec<Value>,
     updated: Option<SystemTime>,
     /// 存档文件；None 是空白会话（客户端新建了、还没发过话，EDITH 里还没有，记在 friday.json）
@@ -224,6 +226,9 @@ fn read_session(path: &Path) -> Option<Stored> {
                 }
                 if let Some(owner) = field("owner") {
                     session.owner = owner;
+                }
+                if let Some(parent) = field("parent") {
+                    session.parent = parent;
                 }
             }
             Some("message") => session.history.push(entry["message"].clone()),
@@ -31064,6 +31069,8 @@ mod assistant {
     struct Track {
         title: String,
         cwd: String,
+        /// 是哪段会话的子会话
+        parent: String,
         /// running / approval / question / error / quota / idle
         status: String,
         /// 这一轮是谁开始的：user / agent / assistant / loop
@@ -31105,6 +31112,11 @@ mod assistant {
     }
 
     impl Track {
+        /// 存着的一段，没在干
+        fn of(stored: crate::Stored) -> Track {
+            Track { title: stored.title, cwd: stored.cwd, parent: stored.parent, status: "idle".into(), ..Default::default() }
+        }
+
         /// 这一轮还没完：在跑、等确认、等额度、做到一半停下来问用户（一轮做完了、最后在问的有简报，不算）
         fn busy(&self) -> bool {
             matches!(self.status.as_str(), "running" | "approval" | "quota") || self.asking()
@@ -31136,7 +31148,7 @@ mod assistant {
         id.replace('-', "").to_lowercase()
     }
 
-    type Listed = Vec<(String, String, String, SystemTime)>;
+    type Listed = Vec<(String, Track)>;
 
     /// 存档里最近的几段会话（10 秒内的照用上次读的）
     fn stored_sessions(limit: usize) -> Listed {
@@ -31150,7 +31162,7 @@ mod assistant {
         listed.into_iter().take(limit).collect()
     }
 
-    /// 存档里最近的几段会话（不含助手自己、客人的）：(id, 标题, 工作目录, 修改时间)
+    /// 存档里最近的几段会话（不含助手自己、客人的）
     fn read_stored_sessions(limit: usize) -> Listed {
         let mut files: Vec<(PathBuf, SystemTime)> = Vec::new();
         for project in std::fs::read_dir(crate::edith_home().join("projects")).into_iter().flatten().flatten() {
@@ -31168,7 +31180,8 @@ mod assistant {
             .into_iter()
             .filter_map(|(path, modified)| {
                 let stored = crate::read_session(&path)?;
-                (stored.owner.is_empty() && !stored.history.is_empty()).then_some((stored.id, stored.title, stored.cwd, modified))
+                let shown = stored.owner.is_empty() && !stored.history.is_empty();
+                shown.then(|| (stored.id.clone(), Track { changed: Some(modified), ..Track::of(stored) }))
             })
             .take(limit)
             .collect()
@@ -31178,9 +31191,9 @@ mod assistant {
     fn rows() -> Vec<(String, Track)> {
         let tracks = BOARD.lock().unwrap().tracks.clone();
         let mut rows: Vec<(String, Track)> = tracks.into_iter().collect();
-        for (id, title, cwd, modified) in stored_sessions(30) {
+        for (id, track) in stored_sessions(30) {
             if !rows.iter().any(|(known, _)| *known == id) {
-                rows.push((id, Track { title, cwd, status: "idle".into(), changed: Some(modified), ..Default::default() }));
+                rows.push((id, track));
             }
         }
         // 要紧的在前，同一级新的在前
@@ -31204,6 +31217,15 @@ mod assistant {
             }
         }
         format!("#{mine}")
+    }
+
+    /// 标题；子会话写上是谁的（主会话删了、不在单子里的就不写）
+    fn titled(track: &Track, all: &[String]) -> String {
+        let title = truncate(&track.title, 30);
+        match hex(&track.parent) {
+            parent if all.contains(&parent) => format!("{title}（{} 的子会话）", short_id(&parent, all)),
+            _ => title,
+        }
     }
 
     fn status_text(track: &Track) -> String {
@@ -31294,7 +31316,7 @@ mod assistant {
             if awaited(track) {
                 parts.push("用户在等".into());
             }
-            lines.push(format!("- {short} {} {}｜{}", truncate(&track.title, 30), compact_path(&track.cwd), parts.join("｜")));
+            lines.push(format!("- {short} {} {}｜{}", titled(track, &all), compact_path(&track.cwd), parts.join("｜")));
             if lines.len() > 40 {
                 break;
             }
@@ -31755,10 +31777,8 @@ mod assistant {
 
     fn with_track(session: &str, change: impl FnOnce(&mut Track)) {
         let mut board = BOARD.lock().unwrap();
-        let track = board.tracks.entry(session.to_string()).or_insert_with(|| {
-            let stored = crate::stored_session(session).unwrap_or_default();
-            Track { title: stored.title, cwd: stored.cwd, status: "idle".into(), ..Default::default() }
-        });
+        let track =
+            board.tracks.entry(session.to_string()).or_insert_with(|| Track::of(crate::stored_session(session).unwrap_or_default()));
         change(track);
         track.changed = Some(SystemTime::now());
         BOARD_MOVED.set();
@@ -32801,6 +32821,7 @@ mod assistant {
                     *track = Track {
                         title: old.title,
                         cwd: old.cwd,
+                        parent: old.parent,
                         status: "running".into(),
                         by: by.into(),
                         relayed: crate::relayed_origin(&data["origin"]),
@@ -34018,7 +34039,7 @@ mod assistant {
                         format!(
                             "- {} {} {}｜{}「{}」",
                             short_id(&id, &all),
-                            truncate(&track.title, 30),
+                            titled(&track, &all),
                             compact_path(&track.cwd),
                             status_text(&track),
                             truncate(&line_of(&track), 80)

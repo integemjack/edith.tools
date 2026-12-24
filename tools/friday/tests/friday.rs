@@ -3070,6 +3070,12 @@ fn receipt_replies_follow_the_push_rule() {
     let work = home.join("work");
     std::fs::create_dir_all(work.join(".git")).unwrap();
     write_session(&home, &work);
+    // 它有一段子会话
+    let kid = "7e1f0000-0000-4000-8000-000000000001";
+    let meta = json!({ "type": "meta", "id": kid, "cwd": work.to_string_lossy(), "parent": SESSION, "born": 1, "created": "2026-12-24T10:00:00+08:00" });
+    let said = json!({ "type": "message", "message": { "role": "user", "content": "数一下" } });
+    let lines = format!("{meta}\n{}\n{said}\n", json!({ "type": "title", "title": "小的" }));
+    std::fs::write(sessions_dir(&home).join(format!("{kid}.jsonl")), lines).unwrap();
     let brain = FakeBrain::new();
     register(&home, &brain, &work);
     let mut client = Client::start_with(&home, &work, &[("EDITH_FRIDAY_HUB_IDLE", "60")]);
@@ -3173,6 +3179,11 @@ fn receipt_replies_follow_the_push_rule() {
         ["assistant.entry", "assistant.push"].iter().any(|method| message["method"] == *method) && message.to_string().contains("一共七个")
     });
     assert!(told.is_none(), "也不出回执：{told:?}");
+    // 列会话：子会话写上是谁的
+    let act = json!({ "call": "c", "action": "list_sessions", "arguments": {}, "session": assistant.borrow().clone(), "turn": "a2" });
+    let call = resident.start("act", act);
+    let listed = resident.reply_to(call, 10)["result"]["text"].as_str().unwrap_or("").to_string();
+    assert!(listed.contains("#7e1f 小的（#5d0c 的子会话）") && listed.contains("#5d0c 写个文件 "), "{listed}");
 
     // 不推：说的只留在助手页；关了自动接着做时「是否按下面的继续做」卡片挂在助手页，不推
     client.request("assistant.settings.update", json!({ "pushRule": "none", "autoContinue": false }));
