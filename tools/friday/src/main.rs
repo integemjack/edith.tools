@@ -101,6 +101,37 @@ fn user_home() -> PathBuf {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 
+mod clock {
+    //! 用户那边几点（同 edith 的 clock）：桌面客户端说过、和这台机器不一样时大脑记在 `utc-offset`（比 UTC 快几分钟），没有就是这台的时区。
+    //! 每次现读：几个字节，大脑随时会改。
+
+    use chrono::{DateTime, FixedOffset, Local, NaiveDateTime, TimeZone, Utc};
+
+    pub fn elsewhere() -> Option<FixedOffset> {
+        let minutes: i32 = std::fs::read_to_string(crate::edith_home().join("utc-offset")).ok()?.trim().parse().ok()?;
+        FixedOffset::east_opt(minutes.checked_mul(60)?)
+    }
+
+    pub fn local<Z: TimeZone>(at: DateTime<Z>) -> DateTime<FixedOffset> {
+        match elsewhere() {
+            Some(zone) => at.with_timezone(&zone),
+            None => at.with_timezone(&Local).fixed_offset(),
+        }
+    }
+
+    pub fn now() -> DateTime<FixedOffset> {
+        local(Utc::now())
+    }
+
+    /// 用户那边的这个钟点是哪一刻
+    pub fn at(time: NaiveDateTime) -> Option<DateTime<Utc>> {
+        match elsewhere() {
+            Some(zone) => zone.from_local_datetime(&time).earliest().map(|at| at.to_utc()),
+            None => Local.from_local_datetime(&time).earliest().map(|at| at.to_utc()),
+        }
+    }
+}
+
 /// EDITH 的数据根：EDITH_HOME；没指时默认位置（~/.edith）的 storage.json 里换过位置就用换过的（设置 › 文件存放位置）
 fn edith_home() -> PathBuf {
     match std::env::var_os("EDITH_HOME") {
@@ -4090,9 +4121,7 @@ fn memory_label(kind: &str) -> &'static str {
 
 /// 那台的本地时间文字（yyyy-MM-dd HH:mm）
 fn local_time(text: &str) -> String {
-    chrono::DateTime::parse_from_rfc3339(text)
-        .map(|time| time.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
-        .unwrap_or_default()
+    chrono::DateTime::parse_from_rfc3339(text).map(|time| clock::local(time).format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default()
 }
 
 /// MemoryState 的一行
@@ -11700,7 +11729,7 @@ mod loops {
     use std::sync::{LazyLock, Mutex};
     use std::time::Duration;
 
-    use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveTime, TimeZone, Utc};
+    use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Utc};
     use regex::{Captures, Regex};
     use serde_json::{Value, json};
 
@@ -11749,7 +11778,7 @@ mod loops {
         Itself,
         /// 固定间隔（分钟）
         Interval(i64),
-        /// 每周这几天（bit0 = 周一）的这个钟点（本地，分钟）
+        /// 每周这几天（bit0 = 周一）的这个钟点（用户的时区，分钟）
         Weekly { days: u32, minute_of_day: u32 },
         /// 只做一次
         Once(DateTime<Utc>),
@@ -11757,7 +11786,7 @@ mod loops {
 
     fn local_at(date: NaiveDate, minute: u32) -> Option<DateTime<Utc>> {
         let time = NaiveTime::from_hms_opt(minute / 60, minute % 60, 0)?;
-        Local.from_local_datetime(&date.and_time(time)).earliest().map(|at| at.with_timezone(&Utc))
+        crate::clock::at(date.and_time(time))
     }
 
     impl Trigger {
@@ -11770,7 +11799,7 @@ mod loops {
                     if *days == 0 {
                         return None;
                     }
-                    let local = after.with_timezone(&Local);
+                    let local = crate::clock::local(after);
                     (0..=7).find_map(|offset| {
                         let date = local.date_naive() + chrono::Duration::days(offset);
                         let weekday = date.weekday().num_days_from_monday();
@@ -11811,7 +11840,7 @@ mod loops {
                     };
                     format!("{when} {}", clock(*minute_of_day))
                 }
-                Trigger::Once(at) => format!("{} 一次", at.with_timezone(&Local).format("%-m月%-d日 %H:%M")),
+                Trigger::Once(at) => format!("{} 一次", crate::clock::local(*at).format("%-m月%-d日 %H:%M")),
             }
         }
 
@@ -11852,8 +11881,8 @@ mod loops {
 
     /// 给人看的时刻：今天的「14:20」、明天的「明天 14:20」、别的「10月15日 14:20」
     fn when(at: &DateTime<Utc>, now: DateTime<Utc>) -> String {
-        let local = at.with_timezone(&Local);
-        let today = now.with_timezone(&Local).date_naive();
+        let local = crate::clock::local(*at);
+        let today = crate::clock::local(now).date_naive();
         if local.date_naive() == today {
             local.format("%H:%M").to_string()
         } else if local.date_naive() == today + chrono::Duration::days(1) {
@@ -11968,7 +11997,7 @@ mod loops {
         });
         static BARE: LazyLock<Regex> = LazyLock::new(|| pattern(&format!(r"^{TIME}\s*(.*)$")));
         let rest = HEAD.replace(text, "").trim().to_string();
-        let local = now.with_timezone(&Local);
+        let local = crate::clock::local(now);
         if LIST.is_match(&rest) {
             return Ok(Command::List);
         }
@@ -12478,12 +12507,30 @@ mod loops {
         format!("定时任务（{} 个）：\n{}\n停掉：/loop stop 编号，或 /loop stop 全部。", lines.len(), lines.join("\n"))
     }
 
+    /// 用户的时区变了（刚知道、换了地方）：「每天 9:00」这种按新的钟点重算。已经到点没跑的不动
+    fn moved(loops: &mut Loops, now: DateTime<Utc>) -> bool {
+        static ZONE: Mutex<Option<Option<chrono::FixedOffset>>> = Mutex::new(None);
+        let zone = crate::clock::elsewhere();
+        if ZONE.lock().unwrap().replace(zone) == Some(zone) {
+            return false;
+        }
+        let mut changed = false;
+        for task in
+            loops.tasks.iter_mut().filter(|task| matches!(task.trigger, Trigger::Weekly { .. }) && task.next_run.is_some_and(|at| at > now))
+        {
+            let next = task.trigger.next_after(now);
+            changed |= next != task.next_run;
+            task.next_run = next;
+        }
+        changed
+    }
+
     /// 到点的跑起来
     fn tick() {
         let now = Utc::now();
         let mut missed = Vec::new();
         let due: Vec<Task> = with(|loops| {
-            let mut dirty = false;
+            let mut dirty = moved(loops, now);
             let mut due = Vec::new();
             for task in loops.tasks.iter_mut() {
                 let Some(next) = task.next_run.filter(|next| !task.paused && *next <= now) else { continue };
@@ -12755,6 +12802,7 @@ mod loops {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use chrono::{Local, TimeZone};
 
         #[test]
         fn parses_like_friday() {
@@ -26090,7 +26138,7 @@ mod voiceprint {
     fn describe_of(enrolled: &Enrolled) -> String {
         let clock = |at: &str| {
             chrono::DateTime::parse_from_rfc3339(at)
-                .map(|at| at.with_timezone(&chrono::Local).format("%-m-%-d %H:%M").to_string())
+                .map(|at| crate::clock::local(at).format("%-m-%-d %H:%M").to_string())
                 .unwrap_or_default()
         };
         let in_call = if enrolled.call.is_empty() {
@@ -27689,7 +27737,7 @@ mod learn {
 
     /// 本地时间「10-14 09:00」
     fn local(time: Option<DateTime<Utc>>) -> String {
-        time.map(|time| time.with_timezone(&chrono::Local).format("%-m-%-d %H:%M").to_string()).unwrap_or_default()
+        time.map(|time| crate::clock::local(time).format("%-m-%-d %H:%M").to_string()).unwrap_or_default()
     }
 
     fn text<'a>(item: &'a Value, key: &str) -> &'a str {
@@ -29458,7 +29506,7 @@ mod learn {
     /// 照这套段拼主智能体的系统提示（同 EDITH 的 brain::instructions；能力清单不带）
     fn instructions(sections: &prompts::Sections) -> String {
         let id = prompts::override_sections(sections.clone());
-        let now = chrono::Local::now();
+        let now = crate::clock::now();
         let shell = if cfg!(windows) { "PowerShell" } else { "zsh / bash" };
         let main = prompts::text(
             "edith.main",
@@ -30036,7 +30084,7 @@ path CLAUDE.md
                     format!(
                         "- [{} · 主智能体 · 提示词 {}] {} 件事、一次做成 {}、被追问 {}：{}",
                         time_of(episode, "judgedAt")
-                            .map(|time| time.with_timezone(&chrono::Local).format("%-m-%-d").to_string())
+                            .map(|time| crate::clock::local(time).format("%-m-%-d").to_string())
                             .unwrap_or_default(),
                         if version.is_empty() { "—" } else { version },
                         number(episode, "tasks"),
@@ -30984,16 +31032,15 @@ mod assistant {
 
     /// 本地时间「10:07」「10-24 18:20」（不是今天的带日期）
     fn clock(time: SystemTime) -> String {
-        let local: chrono::DateTime<chrono::Local> = time.into();
-        if local.date_naive() == chrono::Local::now().date_naive() {
+        let local = crate::clock::local(chrono::DateTime::<chrono::Utc>::from(time));
+        if local.date_naive() == crate::clock::now().date_naive() {
             local.format("%H:%M").to_string()
         } else {
             local.format("%-m-%-d %H:%M").to_string()
         }
     }
 
-    fn weekday(time: &chrono::DateTime<chrono::Local>) -> &'static str {
-        use chrono::Datelike;
+    fn weekday(time: &impl chrono::Datelike) -> &'static str {
         ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"][time.weekday().num_days_from_monday() as usize]
     }
 
@@ -31277,7 +31324,7 @@ mod assistant {
         let item = entry("notice", source, &format!("{OVERHEARD_PREFIX}{reason}：{said}"), data);
         record(&item);
         let (line_chars, _, kept) = overheard_limits(ambient());
-        let line = format!("- {} {}", chrono::Local::now().format("%H:%M"), truncate(&one_line(said), line_chars));
+        let line = format!("- {} {}", crate::clock::now().format("%H:%M"), truncate(&one_line(said), line_chars));
         let mut pending = OVERHEARD.lock().unwrap();
         pending.push((text(&item, "id").to_string(), line));
         // 攒着的别无限长（开着电视没人说话）：只留最近的几十句（随身模式几百句）
@@ -33538,7 +33585,7 @@ mod assistant {
 
     /// 每句话后面附的：现在几点、状态板。ambient：随身模式下电话里说的（来源标「随身：不一定是对你说的」）
     fn context_block(source: &str, ambient: bool) -> String {
-        let now = chrono::Local::now();
+        let now = crate::clock::now();
         let from = match source {
             "" | "desktop" => "桌面端".to_string(),
             "voice" => "语音（说的话会念出来：只说一两句、口语）".to_string(),
@@ -33591,7 +33638,7 @@ mod assistant {
     /// 交给助手会话的一句用户的话
     #[derive(Clone, Debug, PartialEq)]
     struct Said {
-        at: chrono::DateTime<chrono::Local>,
+        at: chrono::DateTime<chrono::FixedOffset>,
         source: String,
         text: String,
     }
@@ -33709,7 +33756,7 @@ mod assistant {
         let block = unfinished_block(&unfinished);
         // say() 把附件列在原话后面：记的只是原话（附件在历史里）
         let said = Said {
-            at: chrono::Local::now(),
+            at: crate::clock::now(),
             source: source.to_string(),
             text: words.split("\n\n[附件]\n").next().unwrap_or("").trim().to_string(),
         };
@@ -34737,7 +34784,7 @@ mod assistant {
                 // 免打扰时段：没人让打的不打
                 if !asked && start != end {
                     use chrono::Timelike;
-                    let hour = chrono::Local::now().hour() as i64;
+                    let hour = crate::clock::now().hour() as i64;
                     let quiet = if start < end { hour >= start && hour < end } else { hour >= start || hour < end };
                     if quiet {
                         return (false, format!("现在是用户设的免打扰时段（每天 {start} 点到 {end} 点）：不要打电话，改发消息"));
@@ -35478,7 +35525,7 @@ mod assistant {
         fn unfinished_words_pile_up() {
             use chrono::TimeZone;
             let said = |minute: u32, source: &str, text: &str| Said {
-                at: chrono::Local.with_ymd_and_hms(2026, 11, 25, 6, minute, 0).unwrap(),
+                at: chrono::Local.with_ymd_and_hms(2026, 11, 25, 6, minute, 0).unwrap().fixed_offset(),
                 source: source.into(),
                 text: text.into(),
             };
@@ -38245,7 +38292,7 @@ mod channels {
             }
         };
         let (clip, duration, wave) = voice_clip(&pcm);
-        let name = format!("回复 {}.wav", chrono::Local::now().format("%m-%d %H.%M.%S"));
+        let name = format!("回复 {}.wav", crate::clock::now().format("%m-%d %H.%M.%S"));
         let path = match save_download(id, &name, &crate::capnet::wav(&clip)) {
             Ok(path) => path,
             Err(error) => {
@@ -41917,7 +41964,7 @@ mod calls {
         let png = png_from_i420(&i420, width as usize, height as usize)?;
         let directory = crate::serve_dir().join("assistant").join("attachments");
         std::fs::create_dir_all(&directory).ok()?;
-        let path = directory.join(format!("摄像头 {}.png", chrono::Local::now().format("%H.%M.%S")));
+        let path = directory.join(format!("摄像头 {}.png", crate::clock::now().format("%H.%M.%S")));
         std::fs::write(&path, png).ok()?;
         Some(path.to_string_lossy().into_owned())
     }

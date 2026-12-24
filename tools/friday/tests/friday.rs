@@ -4227,9 +4227,12 @@ fn loops_that_failed_stay_listed() {
         task("A", 1, other, json!({ "kind": "interval", "minutes": 60 }), started),
         task("B", 2, SESSION, once(&long), json!({ "nextRun": long })),
         task("C", 3, SESSION, once(&soon), json!({ "nextRun": soon })),
+        task("D", 4, other, json!({ "kind": "weekly", "days": 127, "minuteOfDay": 540 }), json!({ "nextRun": ago(-60 * 20) })),
     ]);
+    // 用户在尼泊尔（哪台机器都不会碰巧一样）：每天 9:00 是那边的 9:00，照这台的时区算好的下次要重算
+    std::fs::write(home.join("utc-offset"), "345").unwrap();
     std::fs::create_dir_all(home.join("friday").join("assistant")).unwrap();
-    std::fs::write(home.join("friday").join("loops.json"), json!({ "nextNumber": 4, "tasks": tasks }).to_string()).unwrap();
+    std::fs::write(home.join("friday").join("loops.json"), json!({ "nextNumber": 5, "tasks": tasks }).to_string()).unwrap();
     std::fs::write(home.join("friday").join("assistant").join("settings.json"), r#"{"enabled":true}"#).unwrap();
     let brain = FakeBrain::new();
     register(&home, &brain, &work);
@@ -4271,6 +4274,7 @@ fn loops_that_failed_stay_listed() {
         }
         panic!("{id} 还是 {last}");
     };
+    wait(&mut client, "D", &|task| task["nextRun"].as_str().unwrap().contains("T03:15:00"));
     // 其实已经做完了的
     let first = wait(&mut client, "A", &|task| task["runStartedAt"].is_null());
     assert_eq!((first["lastResult"].as_str(), first["history"][0]["status"].as_str()), (Some("CI 都过了"), Some("ok")));

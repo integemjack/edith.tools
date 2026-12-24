@@ -117,6 +117,8 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   大脑中途没了的那次马上算没做成；只做一次的没做成（错过、没发出去、断了）就暂停着留下，不删。
   `loops.setStartup {on}` 开机（登录）后自己起 `edith-friday serve`，状态里 `startup` 是开着没有：Mac 写 LaunchAgents，Linux 写 crontab 的 @reboot
   （没有 crontab 的写 autostart），Windows 写 HKCU 的 Run；那时环境很空，要的环境变量写在 `serve` 后面（`名字=值`）。
+  钟点照用户那边的时区：EDITH 的桌面客户端连大脑时报过、和这台机器不一样的话大脑记在 `utc-offset`，这里每次现读（`mod clock`），变了就把
+  「每天 9:00」这类的下一次重算；免打扰时段、告诉模型的几点也照它。日志的日期还是机器的。
 - **脚本工具**：`~/.edith/friday/tools/<名字>/`（格式同 Swift / Qt，存储用 friday-core 的 script_tools）；启用了的是常驻那份的动作，
   按权限加沙盒（macOS sandbox-exec，Linux 有 bwrap 时用它），声明的密钥从 EDITH 的密钥库按同名环境变量给，60 秒超时。
   智能体的 `create_tool` / `update_tool` / `delete_tool` / `list_tools` / `read_tool`（存了就自测，通过才启用）；设置 › 工具的建、存、自测、回滚、开关、删。
