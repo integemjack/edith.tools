@@ -1154,6 +1154,14 @@ fn activity_for_the_assistant() {
     assert_eq!(snapshot["sessions"][0]["status"], "question");
     assert_eq!(snapshot["sessions"][0]["lastBrief"]["status"], "question");
 
+    // 别的会话派来的：不算用户说的（助手不单独报它），原话里没有给模型看的那行
+    let said = "（下面这段由会话「甲」（1a2b3c4d）传来，不是用户打的。你这一轮的回答会自动送回给它。）\n数一下文件";
+    push(&mut link, SESSION, "t5", "turn.started", json!({ "text": said, "origin": { "kind": "session" } }));
+    let started = activity(&mut client, "started");
+    assert_eq!((started["by"].as_str(), started["request"].as_str()), (Some("agent"), Some("数一下文件")));
+    push(&mut link, SESSION, "t5", "done", json!({ "answer": "七个", "stopped": false, "error": null }));
+    activity(&mut client, "finished");
+
     // 客户端的助手替用户发的（from: {kind: "assistant", label}）：落款交给大脑（它给模型的那段前面加转达说明），
     // 「开始」报 by: assistant——客户端的助手按它记自己让这段接着做了几轮（by 是 user 才从头算）
     let label = "Friday 个人助理 · 用户已确认";

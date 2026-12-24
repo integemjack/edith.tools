@@ -694,6 +694,16 @@ fn tool_look(name: &str) -> Option<(&'static str, &'static str)> {
     // 常驻那份的浏览器工具、定时任务、扩展自己的能力在大脑里叫 friday__*
     let name = match name.split_once("__") {
         Some((owner, action)) if owner.starts_with("friday") => action,
+        // 会话里自带的（助手那几样同名的叫 friday__*，名字在 action_title）
+        _ if name.ends_with("_session") || name == "list_sessions" => {
+            return match name {
+                "create_session" => Some(("开子会话", "text.bubble")),
+                "send_to_session" => Some(("发给别的会话", "paperplane")),
+                "read_session" => Some(("看别的会话", "text.bubble")),
+                "list_sessions" => Some(("列出会话", "list.bullet")),
+                _ => None,
+            };
+        }
         _ => name,
     };
     Some(match name {
@@ -968,8 +978,12 @@ fn shown_user_text(text: &str) -> String {
 
 /// 助手替用户转达的话（EDITH 交给模型时在前面加了一行说明：「（这条是「助手」替用户转达的：…）」；用户在卡片上点了头才发的是
 /// 「（这条是「助手 · 用户已确认」发的：…）」）：落款是谁（Friday 消息上的 sentBy）。不是转达的回 None
+/// 别的会话发来的（「（下面这段由会话「甲」（1a2b3c4d）传来，…）」）是「会话「甲」」
 fn relayed_by(text: &str) -> Option<String> {
     text.lines().take(2).find_map(|line| {
+        if let Some((from, _)) = line.strip_prefix("（下面这段由会话「").and_then(|rest| rest.split_once("）传来，")) {
+            return line.ends_with('）').then(|| format!("会话「{}", from.rsplit_once('（').map_or(from, |parts| parts.0)));
+        }
         let rest = line.strip_prefix("（这条是「")?;
         let (from, rest) = rest.split_once('」')?;
         (line.ends_with('）') && (rest.starts_with("替用户转达的") || (rest.starts_with("发的：") && rest.contains("点了同意才发给你"))))
@@ -1009,6 +1023,10 @@ fn report_from(text: &str) -> Option<String> {
     }
     if let Some(rest) = text.strip_prefix("子 Agent「") {
         return rest.split_once('」').map(|(name, _)| name.to_string());
+    }
+    // 发给别的会话的那句有结果了：「[会话「甲」（1a2b3c4d）回话了]」
+    if let Some((name, _)) = text.strip_prefix("[会话「").and_then(|rest| rest.split_once("」（")) {
+        return Some(format!("会话「{name}」"));
     }
     [("[并联派出的", "并联的子智能体"), ("[打回的", "打回的子智能体"), ("[工作流（", "工作流"), ("[EDITH 中途退出过", "没做完的子智能体")]
         .iter()
@@ -1617,13 +1635,15 @@ impl Live {
         for (segment, part) in self.segments.iter().enumerate() {
             let text = if part.text.is_empty() { "（连上之前开始的这一轮）" } else { &part.text };
             let typed = META.typed_command(session, text);
-            let blocks = vec![text_block(session, &format!("live.{}.{segment}", self.turn), "text", typed.as_deref().unwrap_or(text))];
+            let said = typed.clone().unwrap_or_else(|| shown_user_text(text));
+            let blocks = vec![text_block(session, &format!("live.{}.{segment}", self.turn), "text", &said)];
             let node = Node {
                 role: "user",
                 blocks,
                 from_agent: part.from_agent.clone(),
                 interjected: part.interjected,
                 command_prompt: typed.map(|_| text.to_string()),
+                sent_by: relayed_by(text),
                 ..Default::default()
             };
             out.push(message_json(session, self.node + 2 * segment, node, &created));
@@ -2956,7 +2976,7 @@ fn on_brain_event(params: &Value) {
                 // 助手替用户发的（说是 user、又带了落款；直达的原话算用户自己说的）：客户端的助手按它记「助手派的」、
                 // 自己让它接着做了几轮（Friday 仓库 qt/docs/ASSISTANT.md §19：by 是 user 才从头算）
                 let relayed = relayed_origin(&data["origin"]);
-                let by = if from_agent.is_some() {
+                let by = if from_agent.is_some() || data["origin"]["kind"] == "session" {
                     "agent"
                 } else if relayed {
                     "assistant"
@@ -2968,7 +2988,7 @@ fn on_brain_event(params: &Value) {
                     live.tally.relayed = from_agent.is_none() && relayed;
                 }
                 // 这一轮是哪句话引起的（最多 600 字）：助手的状态板记成「交给它的」，做完时大脑对照着核对
-                let request = data["text"].as_str().unwrap_or("").chars().take(600).collect::<String>();
+                let request = shown_user_text(data["text"].as_str().unwrap_or("")).chars().take(600).collect::<String>();
                 activity_event(&mut state, &session, "started", json!({ "by": by, "request": request }));
                 // 排着的那句开始了：从队列里拿掉（按 EDITH 排队时回的轮对，对不上再按原话）
                 let text = data["text"].as_str().unwrap_or("");
@@ -3324,7 +3344,10 @@ fn turn_brief(session: &str, live: &Live, done: &Value) -> Value {
 /// 这句话是助手派 / 转达的：说是 user、又带了落款（「· 原话」直达的算用户自己说的；定时任务、子智能体交回的 kind 不是 user）。
 /// 回答它的那一轮里问的、等拍板的是派活的助手、不是用户（同 Friday 的 AgentRunner::askedByAssistant）
 fn relayed_origin(origin: &Value) -> bool {
-    origin["kind"] == "user" && origin["from"].as_str().is_some_and(|from| !from.trim().is_empty() && !from.trim().ends_with("· 原话"))
+    // 别的会话发来的，问的是发话那边
+    origin["kind"] == "session"
+        || origin["kind"] == "user"
+            && origin["from"].as_str().is_some_and(|from| !from.trim().is_empty() && !from.trim().ends_with("· 原话"))
 }
 
 /// 推一条动静给订了的客户端（标题、工作目录按正在干的那一轮记的，没有就读存档）
@@ -31265,6 +31288,8 @@ mod assistant {
                 parts.push("助手派的".into());
             } else if track.by == "loop" {
                 parts.push("定时任务".into());
+            } else if track.by == "session" {
+                parts.push("别的会话派的".into());
             }
             if awaited(track) {
                 parts.push("用户在等".into());
@@ -32765,11 +32790,12 @@ mod assistant {
                 let by = match data["origin"]["kind"].as_str().unwrap_or("user") {
                     "agent" => "agent",
                     "loop" => "loop",
+                    "session" => "session",
                     // 落款是助手的（「助手」「助手 · 用户已确认」）
                     _ if data["origin"]["from"].as_str().is_some_and(|from| from.starts_with(FROM)) => "assistant",
                     _ => "user",
                 };
-                let words = data["text"].as_str().unwrap_or("").to_string();
+                let words = crate::shown_user_text(data["text"].as_str().unwrap_or(""));
                 with_track(session, |track| {
                     let old = std::mem::take(track);
                     *track = Track {
@@ -32984,6 +33010,10 @@ mod assistant {
                 });
                 let Some((track, brief)) = finished else { return };
                 reconcile_receipts(session);
+                // 别的会话派的：回答送回那边去了，由那边收尾时说
+                if track.by == "session" && !awaited(&track) {
+                    return with_track(session, |track| track.dispatched = false);
+                }
                 // 后台子智能体交回、定时任务的：照样出回执；分诊：出错、在问你立即，用户在等的及时，别的汇总
                 let level = match text(&brief, "status") {
                     "error" | "question" => "immediate",
@@ -47083,6 +47113,10 @@ mod shown_text_tests {
         let interjected = format!("（用户在你工作时补充了下面这段：和手上的事一起考虑，原来的事照常做完；有冲突以这条为准。）\n{relayed}");
         assert_eq!(shown_user_text(&interjected), "把「跑测试」做完");
         assert_eq!(relayed_by(&interjected).as_deref(), Some("助手"));
+        // 别的会话发来的
+        let session = "（下面这段由会话「甲（一）」（1a2b3c4d）传来，不是用户打的。你这一轮的回答会自动送回给它。）\n数一下\n\n（发出时间：2026年12月24日 星期四 11:29）";
+        assert_eq!((shown_user_text(session).as_str(), relayed_by(session).as_deref()), ("数一下", Some("会话「甲（一）」")));
+        assert_eq!(super::report_from("[会话「甲」（1a2b3c4d）回话了]\n七个").as_deref(), Some("会话「甲」"));
         // 用户自己说的不是
         assert_eq!(relayed_by("（这条是「草稿」）\n改一下"), None);
         assert_eq!(relayed_by("把「跑测试」做完"), None);
