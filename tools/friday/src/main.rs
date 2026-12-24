@@ -4268,6 +4268,8 @@ struct Brain {
     ended: Mutex<Option<HashSet<String>>>,
     /// 断了：等着回话的不等了，再发的也不收
     gone: AtomicBool,
+    /// 常驻的那份（不是大脑）
+    is_hub: bool,
 }
 
 impl Brain {
@@ -4287,8 +4289,28 @@ impl Brain {
         self.request_coded(method, params, timeout).map_err(|(_, message)| message)
     }
 
-    /// 同 request，错误带着对方回的错误码（连接断了、等不到是 -32603）
+    /// 同 request，错误带着对方回的错误码（连接断了、等不到是 -32603）。
+    /// 问常驻那份的，正好赶上它退出（闲够了、升级换新的）：等它退完，起一份新的再问，不然这一下白点了
     fn request_coded(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, (i64, String)> {
+        if !self.is_hub {
+            return self.ask_once(method, params, timeout);
+        }
+        let reply = self.ask_once(method, params.clone(), timeout);
+        let refused = matches!(reply, Err((LEAVING, _)));
+        // 登记还在的是崩了、被杀了：做到哪了不知道，不再做一遍
+        let left = reply.is_err() && self.gone.load(Ordering::SeqCst) && !serve_registry().exists();
+        if !refused && !left {
+            return reply;
+        }
+        self.hang_up();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while serve_entry().is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        hub().map_err(|error| (NOT_ALLOWED, error))?.ask_once(method, params, timeout)
+    }
+
+    fn ask_once(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, (i64, String)> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = mpsc::channel();
         self.pending.lock().unwrap().insert(id, sender);
@@ -4390,6 +4412,7 @@ fn connect_brain(entry: &Value, wait: Duration) -> Result<Arc<Brain>, String> {
         next: AtomicU64::new(1),
         ended: Mutex::new(None),
         gone: AtomicBool::new(false),
+        is_hub: false,
     });
     let (ready_sender, ready) = mpsc::channel::<()>();
     {
@@ -6196,6 +6219,10 @@ static SERVE_EXIT: AtomicBool = AtomicBool::new(false);
 static SERVE_RETIRE: AtomicBool = AtomicBool::new(false);
 /// 新版本的网关来过、当时还有智能体开的后台命令在跑：等它们都跑完再退（退了会把它们一起结束，智能体等着的消息也就没了）
 static SERVE_RETIRE_WHEN_FREE: AtomicBool = AtomicBool::new(false);
+/// 要退了：新来的请求不接（回 LEAVING），免得做到一半没了
+static SERVE_LEAVING: AtomicBool = AtomicBool::new(false);
+/// 常驻那份正在退出（错误码，只在网关和它之间用）
+const LEAVING: i64 = -32012;
 
 /// 推一条通知给这几个网关（终端的输出给开了、接着它的）
 fn notify_clients(names: &[String], method: &str, params: Value) {
@@ -6810,6 +6837,7 @@ fn serve_attach(entry: &Value, wait: Duration) -> Result<(), String> {
             next: AtomicU64::new(1),
             ended: Mutex::new(Some(HashSet::new())),
             gone: AtomicBool::new(false),
+            is_hub: false,
         });
         let (ready_sender, ready) = mpsc::channel::<()>();
         {
@@ -7047,7 +7075,9 @@ fn serve_client(stream: TcpStream, token: &str) {
             "plugins.update",
             "plugins.install",
         ];
-        if slow.contains(&method.as_str()) || tests.contains(&method.as_str()) {
+        if SERVE_LEAVING.load(Ordering::SeqCst) && !method.starts_with("serve.") {
+            answer(&client, Err((LEAVING, "常驻的那份正在退出".into())));
+        } else if slow.contains(&method.as_str()) || tests.contains(&method.as_str()) {
             let (client, name) = (client.clone(), name.clone());
             std::thread::spawn(move || answer(&client, serve_request(&name, &method, &params)));
         } else {
@@ -7063,7 +7093,7 @@ fn serve_client(stream: TcpStream, token: &str) {
     devices::forget(&name);
 }
 
-/// 起来就一直开着（同一台只一份：拿不到锁的直接退）
+/// 起来就一直开着（同一台只一份：已经有一份开着的直接退；那份正在退出的等它放开锁再顶上）
 fn serve() -> Result<(), String> {
     let dir = serve_dir();
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
@@ -7073,8 +7103,12 @@ fn serve() -> Result<(), String> {
         .write(true)
         .open(dir.join("serve.lock"))
         .map_err(|error| error.to_string())?;
-    if lock.try_lock().is_err() {
-        return Ok(());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while lock.try_lock().is_err() {
+        if serve_entry().is_some() || Instant::now() >= deadline {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
     let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
     let address = listener.local_addr().map_err(|error| error.to_string())?.to_string();
@@ -7168,10 +7202,12 @@ fn serve() -> Result<(), String> {
         {
             idle_since = Instant::now();
         } else if idle_since.elapsed() >= idle {
+            serve_log("serve", "闲着没人用");
             break;
         }
     }
-    serve_log("serve", "闲着没人用，退出");
+    SERVE_LEAVING.store(true, Ordering::SeqCst);
+    serve_log("serve", "收好退出");
     learn::flush();
     // 在打的电话先挂掉（发得出 hangup），再停渠道
     calls::hangup();
@@ -7444,14 +7480,15 @@ fn on_hub_message(hub: &Arc<Brain>, message: Value) {
 
 /// 连着的常驻那份（没起就拉起、连上，取一次终端和标签）
 fn hub() -> Result<Arc<Brain>, String> {
-    if let Some(hub) = HUB.lock().unwrap().clone() {
+    let current = || HUB.lock().unwrap().clone().filter(|hub| !hub.gone.load(Ordering::SeqCst));
+    if let Some(hub) = current() {
         return Ok(hub);
     }
     if serve_mode() == "off" {
         return Err("常驻的那份关掉了（EDITH_FRIDAY_HUB=off），终端、浏览器用不了".into());
     }
     let _starting = HUB_STARTING.lock().unwrap();
-    if let Some(hub) = HUB.lock().unwrap().clone() {
+    if let Some(hub) = current() {
         return Ok(hub);
     }
     let start = || -> Result<Value, String> {
@@ -7486,6 +7523,7 @@ fn hub() -> Result<Arc<Brain>, String> {
         next: AtomicU64::new(1),
         ended: Mutex::new(None),
         gone: AtomicBool::new(false),
+        is_hub: true,
     });
     {
         let hub = hub.clone();
@@ -7515,8 +7553,8 @@ fn hub() -> Result<Arc<Brain>, String> {
             }
         });
     }
-    let terminals = hub.request("terminals.list", json!({}), Duration::from_secs(10)).unwrap_or_default();
-    let browser = hub.request("browser.state", json!({}), Duration::from_secs(10)).ok();
+    let terminals = hub.ask_once("terminals.list", json!({}), Duration::from_secs(10)).unwrap_or_default();
+    let browser = hub.ask_once("browser.state", json!({}), Duration::from_secs(10)).ok();
     {
         let mut state = STATE.lock().unwrap();
         state.terminals = terminals["terminals"].as_array().cloned().unwrap_or_default();
@@ -14316,7 +14354,8 @@ mod hooks {
     pub fn execute(command: &str, directory: &Path, input: &[u8], environment: &[(String, String)], timeout: Duration) -> Ran {
         let mut process = if cfg!(windows) {
             let mut process = Command::new("powershell");
-            process.args(["-NoProfile", "-NonInteractive", "-Command", &format!("try{{[Console]::InputEncoding=[Text.UTF8Encoding]::new($false)}}catch{{}};[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);{command}")]);
+            // 自带的模块写明加载：不写它用到时自己挨个翻装过的模块找，装了大模块包的机器上要十几秒（同大脑的 run_shell）
+            process.args(["-NoProfile", "-NonInteractive", "-Command", &format!("Import-Module Microsoft.PowerShell.Management,Microsoft.PowerShell.Utility -ErrorAction SilentlyContinue;try{{[Console]::InputEncoding=[Text.UTF8Encoding]::new($false)}}catch{{}};[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);{command}")]);
             process
         } else {
             let mut process = Command::new("/bin/sh");

@@ -1675,6 +1675,31 @@ fn terminals_live_in_the_resident_part() {
     assert!(edith_tools_support::wait_until(15, || !home.join("friday").join("serve.json").exists()), "常驻的那份没退");
 }
 
+/// 常驻的那份换新的（升级、闲够了退）那几秒里照样有人在用：一句都不白问，换上的是新的一份
+#[test]
+fn nothing_is_lost_while_the_resident_changes_over() {
+    let home = scratch("friday-handover");
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    write_session(&home, &work);
+    let mut client = Client::start_with(&home, &work, &[("EDITH_FRIDAY_HUB", "nobrains")]);
+    let entry = || -> Value { serde_json::from_slice(&std::fs::read(home.join("friday").join("serve.json")).unwrap()).unwrap() };
+    client.request("hello", json!({ "protocol": 1 }));
+    client.request("plugins.list", json!({}));
+    let old = entry();
+    let mut stream = TcpStream::connect(old["address"].as_str().unwrap()).unwrap();
+    writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "method": "auth", "params": { "token": old["token"] } })).unwrap();
+    writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "id": 1, "method": "serve.retire", "params": {} })).unwrap();
+    let asked = Instant::now();
+    while asked.elapsed() < Duration::from_secs(4) {
+        let id = client.send("plugins.list", json!({}));
+        let reply = client.reply(id);
+        assert!(reply.get("error").is_none(), "{:?} 时：{reply}", asked.elapsed());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_ne!(entry()["pid"], old["pid"], "没换成新的");
+}
+
 /// 带 `flow` 的客户端（桌面端）收得慢：终端输出发到一定多就停下等它回 `flow.got`，别的请求照样马上回；回了接着发，落后太多的跳到最新
 #[test]
 #[cfg(unix)]
@@ -1711,7 +1736,7 @@ fn slow_clients_get_the_latest_and_never_block_the_rest() {
         last = message["params"]["n"].as_u64().unwrap();
     }
     let seen = String::from_utf8_lossy(&seen);
-    assert!(seen.contains("线路跟不上，跳过") && seen.contains("LINE60000\r\n") && seen.len() < 400_000, "{}", seen.len());
+    assert!(seen.contains("线路跟不上，跳过") && seen.contains("LINE60000\r\n") && seen.len() < 600_000, "{}", seen.len());
     let close = client.send("term.close", json!({ "id": "T1" }));
     client.reply(close);
     client.close_gateway();

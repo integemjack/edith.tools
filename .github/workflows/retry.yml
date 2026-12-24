@@ -1,0 +1,85 @@
+name: retry
+
+# GitHub 的 macOS 机器不够时，那一项排十几分钟没分到就被取消（注释「not acquired by Runner」），整次不发版。
+# 跑完后来看：有这样的就只重跑没过的那几项（版本号不变，过了的沿用），最多到第 MAX_ATTEMPTS 次。
+# 有一项是真的编译 / 测试失败的、手动取消的不重试（反正发不了版）。照 Friday.build 的那份写的。
+
+on:
+  workflow_run:
+    workflows: [edith-friday, edith-connect, edith-websocket]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+# 同一次构建运行只留一个重试在跑（重跑结束可能再触发本工作流，后来的排队，轮到时看到已经成功就直接退出）
+concurrency:
+  group: retry-no-runner-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    name: Retry jobs without a runner
+    if: ${{ github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      MAX_ATTEMPTS: "12"
+    steps:
+      - name: Rerun failed jobs while the cause is "no runner"
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # 当前这次运行（最新一轮）里没分到机器的 job：失败 / 取消、没有机器名、一步没跑，且注释说没分到机器
+          no_runner_jobs() {
+            local ids id
+            ids=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" --paginate \
+              --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled")
+                            | select((.runner_name // "") == "" and ((.steps // []) | length) == 0) | .id')
+            for id in $ids; do
+              if gh api "repos/$REPO/check-runs/$id/annotations" --jq '.[].message' \
+                   | grep -q "not acquired by Runner"; then
+                gh api "repos/$REPO/actions/jobs/$id" --jq '.name'
+              fi
+            done
+          }
+
+          while :; do
+            read -r status conclusion attempt < <(gh api "repos/$REPO/actions/runs/$RUN_ID" \
+              --jq '"\(.status) \(.conclusion // "none") \(.run_attempt)"')
+            echo "run $RUN_ID: attempt $attempt, $status / $conclusion"
+
+            if [ "$status" != "completed" ]; then
+              gh run watch "$RUN_ID" -R "$REPO" -i 60 > /dev/null || true
+              continue
+            fi
+            if [ "$conclusion" = "success" ]; then
+              echo "已经成功，不用重试"
+              exit 0
+            fi
+
+            jobs=$(no_runner_jobs)
+            failed=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" --paginate \
+              --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | .name')
+            if [ -z "$jobs" ] || [ "$(sort <<< "$jobs")" != "$(sort <<< "$failed")" ]; then
+              echo "不全是没分到机器（编译 / 测试失败或手动取消），不重试："
+              echo "$failed"
+              exit 0
+            fi
+            echo "没分到机器的 job："
+            while IFS= read -r job; do echo "  - $job"; done <<< "$jobs"
+
+            if [ "$attempt" -ge "$MAX_ATTEMPTS" ]; then
+              echo "::error::已经跑了 $attempt 次仍没分到机器，不再自动重试；稍后手动 gh run rerun $RUN_ID --failed"
+              exit 1
+            fi
+
+            echo "::notice::第 $attempt 次没分到机器，重跑失败的 job"
+            gh run rerun "$RUN_ID" -R "$REPO" --failed
+            sleep 30
+          done

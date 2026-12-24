@@ -135,6 +135,13 @@ jobs:
           restore-keys: cargo-${{ inputs.dir }}-${{ matrix.key }}-
 
       # zig 编的（musl 静态）测试在这台机器原生的 glibc 目标上跑，打出来的程序再跑一下 --version
+      # 刚开机的 Mac 第一次起 Chrome 要几十秒（系统先查一遍整个程序），测试里等不了那么久：先起一次
+      - name: Warm up Chrome
+        if: matrix.test && runner.os == 'macOS' && inputs.dir == 'friday'
+        run: |
+          chrome="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+          for _ in 1 2; do time perl -e 'alarm 180; exec @ARGV' "$chrome" --headless=new --user-data-dir="$(mktemp -d)" --dump-dom about:blank || true; done
+
       - name: Test
         if: matrix.test
         run: |
