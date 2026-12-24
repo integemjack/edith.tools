@@ -1719,6 +1719,8 @@ fn slow_clients_get_the_latest_and_never_block_the_rest() {
     client.reply(open);
     // 一条都没回，命令照样跑得完；只来了窗口那么多，请求照样有回音
     assert!(edith_tools_support::wait_until(60, || done.exists()), "命令被卡住了");
+    // 积着的过了 1 秒才算落后太多（快的机器上不到 1 秒就跑完了）
+    std::thread::sleep(Duration::from_millis(1500));
     let ping = client.send("server.status", json!({}));
     client.reply_within(2, ping);
     let data = |message: &Value| base64::engine::general_purpose::STANDARD.decode(message["params"]["data"].as_str().unwrap()).unwrap();
