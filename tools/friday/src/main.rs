@@ -8457,15 +8457,23 @@ mod powers {
         Ok(())
     }
 
-    /// 解开 zip / tar.gz（Windows 10 起自带的 tar.exe 也认 zip）
-    fn extract(archive: &Path, into: &Path) -> Result<(), String> {
-        let tar = if cfg!(windows) {
-            PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join("System32").join("tar.exe")
+    /// 系统的 tar 怎么解 zip / tar.gz（Windows 10 起自带的 tar.exe 也认 zip）
+    pub fn untar(archive: &Path, into: &Path) -> std::io::Result<Command> {
+        let mut tar;
+        if cfg!(windows) {
+            // 它的 tar 打不开系统语言写不出的路径（英文系统上的中文用户名）：到里面去解，包从标准输入给
+            let windows = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()));
+            tar = Command::new(windows.join("System32").join("tar.exe"));
+            tar.args(["-xf", "-"]).current_dir(into).stdin(std::fs::File::open(archive)?);
         } else {
-            PathBuf::from("tar")
-        };
-        let output =
-            Command::new(tar).arg("-xf").arg(archive).arg("-C").arg(into).output().map_err(|error| format!("解压失败：{error}"))?;
+            tar = Command::new("tar");
+            tar.arg("-xf").arg(archive).arg("-C").arg(into);
+        }
+        Ok(tar)
+    }
+
+    fn extract(archive: &Path, into: &Path) -> Result<(), String> {
+        let output = untar(archive, into).and_then(|mut tar| tar.output()).map_err(|error| format!("解压失败：{error}"))?;
         if !output.status.success() {
             return Err(format!("解压失败：{}", String::from_utf8_lossy(&output.stderr).trim()));
         }
@@ -9444,6 +9452,21 @@ mod powers {
 
     #[cfg(test)]
     mod tests {
+        /// 装在中文目录里（Windows 自带的 tar 认不得系统语言以外的字）
+        #[test]
+        fn unpacks_into_any_folder() {
+            let root = std::env::temp_dir().join(format!("edith-friday-解包-{}", std::process::id()));
+            let into = root.join("家");
+            std::fs::create_dir_all(&into).unwrap();
+            std::fs::write(root.join("a.txt"), "在").unwrap();
+            let made = std::process::Command::new("tar").args(["-czf", "p.tar.gz", "a.txt"]).current_dir(&root).status();
+            assert!(made.unwrap().success());
+            std::fs::rename(root.join("p.tar.gz"), root.join("包.tar.gz")).unwrap();
+            super::extract(&root.join("包.tar.gz"), &into).unwrap();
+            assert_eq!(std::fs::read_to_string(into.join("a.txt")).unwrap(), "在");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
         #[test]
         fn tried_voice_comes_back_as_mono() {
             let mut wav = b"RIFF\x2c\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0".to_vec();
@@ -14914,11 +14937,6 @@ mod plugins {
     /// 解开 zip（macOS、Windows 的 tar 认 zip；Linux 用 unzip，没有就用 python 的 zipfile）
     pub fn unzip(archive: &Path, into: &Path) -> Result<(), String> {
         std::fs::create_dir_all(into).map_err(|error| error.to_string())?;
-        let tar = if cfg!(windows) {
-            PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join("System32").join("tar.exe")
-        } else {
-            PathBuf::from("tar")
-        };
         let attempts: Vec<Command> = if cfg!(target_os = "linux") {
             let mut unzip = Command::new("unzip");
             unzip.arg("-q").arg("-o").arg(archive).arg("-d").arg(into);
@@ -14926,9 +14944,7 @@ mod plugins {
             python.arg("-m").arg("zipfile").arg("-e").arg(archive).arg(into);
             vec![unzip, python]
         } else {
-            let mut command = Command::new(tar);
-            command.arg("-xf").arg(archive).arg("-C").arg(into);
-            vec![command]
+            vec![super::powers::untar(archive, into).map_err(|error| error.to_string())?]
         };
         let mut last = String::new();
         for mut command in attempts {
