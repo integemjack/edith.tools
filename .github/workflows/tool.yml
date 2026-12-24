@@ -72,7 +72,8 @@ jobs:
       matrix:
         include:
           - { key: macos-arm64, os: macos-15, target: aarch64-apple-darwin, test: true }
-          - { key: macos-x64, os: macos-15, target: x86_64-apple-darwin, test: true }
+          # 真的 Intel 机器：ARM 的上面经 Rosetta 跑，由它起的 Chrome 也走 x64 那份，慢得测试等不到
+          - { key: macos-x64, os: macos-15-intel, target: x86_64-apple-darwin, test: true }
           - { key: windows-x64, os: windows-2022, target: x86_64-pc-windows-msvc, test: true }
           - { key: windows-x86, os: windows-2022, target: i686-pc-windows-msvc, test: true }
           - { key: windows-arm64, os: windows-11-arm, target: aarch64-pc-windows-msvc, test: true }

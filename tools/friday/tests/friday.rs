@@ -1713,11 +1713,12 @@ fn slow_clients_get_the_latest_and_never_block_the_rest() {
     // `brief`：不要会话摘要（桌面端自己问大脑）
     let hello = client.send("hello", json!({ "protocol": 1, "features": ["flow", "brief"] }));
     assert_eq!(client.reply(hello)["result"]["state"]["summaries"], json!([]));
-    let command = "i=0; while [ $i -lt 60000 ]; do i=$((i+1)); echo LINE$i; done; echo END$((40+2))";
+    let done = home.join("done");
+    let command = format!("i=0; while [ $i -lt 60000 ]; do i=$((i+1)); echo LINE$i; done; echo END$((40+2)); echo > '{}'", done.display());
     let open = client.send("term.open", json!({ "id": "T1", "conversationID": SESSION, "cols": 90, "rows": 20, "command": command }));
     client.reply(open);
-    std::thread::sleep(Duration::from_secs(3));
-    // 一条都没回：只来了窗口那么多，请求照样有回音
+    // 一条都没回，命令照样跑得完；只来了窗口那么多，请求照样有回音
+    assert!(edith_tools_support::wait_until(60, || done.exists()), "命令被卡住了");
     let ping = client.send("server.status", json!({}));
     client.reply_within(2, ping);
     let data = |message: &Value| base64::engine::general_purpose::STANDARD.decode(message["params"]["data"].as_str().unwrap()).unwrap();

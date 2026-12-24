@@ -47589,14 +47589,16 @@ mod drain_tests {
     fn a_background_child_does_not_hold_the_result() {
         let mark = std::env::temp_dir().join(format!("edith-drain-{}", std::process::id()));
         let started = Instant::now();
-        let command = format!("(sleep 1.2; echo 晚了; echo 活着 > '{}') & echo 起来了", mark.display());
+        let command = format!("(sleep 5; echo 晚了; echo 活着 > '{}') & echo 起来了", mark.display());
         let mut child = std::process::Command::new("/bin/sh").args(["-c", &command]).stdout(std::process::Stdio::piped()).spawn().unwrap();
         let out = Drain::new(child.stdout.take(), 1 << 20);
         child.wait().unwrap();
         assert_eq!(out.text(), "起来了\n");
-        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
-        std::thread::sleep(Duration::from_millis(1500));
-        assert_eq!(std::fs::read_to_string(&mark).unwrap_or_default(), "活着\n");
+        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+        while !std::fs::read_to_string(&mark).is_ok_and(|said| said == "活着\n") {
+            assert!(started.elapsed() < Duration::from_secs(30), "后台的没跑完");
+            std::thread::sleep(Duration::from_millis(100));
+        }
         let _ = std::fs::remove_file(mark);
     }
 
@@ -47604,8 +47606,8 @@ mod drain_tests {
     #[test]
     fn a_hook_with_a_background_child_returns() {
         let started = Instant::now();
-        let ran = hooks::execute("sleep 3 & echo 好", &std::env::temp_dir(), b"{}", &[], Duration::from_secs(20));
+        let ran = hooks::execute("sleep 6 & echo 好", &std::env::temp_dir(), b"{}", &[], Duration::from_secs(20));
         assert!(ran.exit_code == 0 && !ran.timed_out && ran.stdout == "好\n", "{}", ran.stdout);
-        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
     }
 }
