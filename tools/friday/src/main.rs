@@ -13409,10 +13409,11 @@ mod scripts {
         arguments
     }
 
-    /// 脚本声明的密钥：从 EDITH 的密钥库按同名环境变量给它（别的密钥它看不到）
+    /// 脚本声明的密钥：从 EDITH 的密钥库按同名环境变量给它（别的密钥它看不到）；管理员密钥、控制台的登录只给查花费查套餐用，不给它
     fn secrets(names: &[String]) -> Vec<(String, String)> {
         let store = crate::read_json_file(&crate::edith_home().join("secrets.json"));
-        names.iter().filter_map(|name| store[name].as_str().map(|value| (name.clone(), value.to_string()))).collect()
+        let names = names.iter().filter(|name| !name.contains("_ADMIN_KEY") && !name.contains("CONSOLE_TOKEN"));
+        names.filter_map(|name| store[name].as_str().map(|value| (name.clone(), value.to_string()))).collect()
     }
 
     /// 解释器（能力层的脚本提供方也用）
@@ -18785,7 +18786,8 @@ mod usage {
     //! 在线服务的余额和套餐用量（设置 › 服务与密钥 每家服务下面那几行，同 Friday 的 ServiceUsage）：用密钥就能查的接口，按接口地址认——
     //! DeepSeek /user/balance、Kimi /v1/users/me/balance、Kimi Code 套餐 /coding/v1/usages、硅基流动 /v1/user/info、OpenRouter /api/v1/key、
     //! 智谱 / Z.ai Coding 套餐 /api/monitor/usage/quota/limit、MiniMax Token Plan、自定义服务（one-api / new-api 中转）的 billing 接口；
-    //! 百炼 Token Plan / Coding Plan 走控制台（bailian：控制台登录 token 或阿里云 AccessKey，没有时回 consoleLogin，同 Friday v2.85）。
+    //! 百炼 Token Plan / Coding Plan 走控制台（bailian：控制台登录 token 或阿里云 AccessKey，没有时回 consoleLogin，同 Friday v2.85）；
+    //! Claude 的余额没有接口（只在它控制台的网页上），查这个月的花费和用量，要管理员密钥（claude，没有时回 adminKey）。
     //! 对话请求里顺手记的限流余量（observed）在大脑那边，这里给空的。
 
     use serde_json::{Value, json};
@@ -18801,6 +18803,7 @@ mod usage {
         Zhipu,
         MiniMax,
         Bailian,
+        Claude,
         Relay,
     }
 
@@ -18836,6 +18839,7 @@ mod usage {
             "openrouter.ai" => Kind::OpenRouter,
             "open.bigmodel.cn" | "api.z.ai" if path.contains("/coding") => Kind::Zhipu,
             "api.minimaxi.com" | "api.minimax.io" | "api.minimax.chat" => Kind::MiniMax,
+            "api.anthropic.com" => Kind::Claude,
             _ if bailian::target(base).is_some() => Kind::Bailian,
             _ if custom && !host.is_empty() && (scheme == "https" || scheme == "http") && !local_host(&host) => Kind::Relay,
             _ => Kind::None,
@@ -19209,8 +19213,8 @@ mod usage {
         let origin = format!("https://{host}");
         let currency = if host.ends_with(".cn") { "CNY" } else { "USD" };
         let mut found = match kind {
-            // 百炼要控制台的凭证，request 里另走 bailian
-            Kind::None | Kind::Bailian => None,
+            // 百炼要控制台的凭证、Claude 要管理员密钥，look 里另走 bailian、claude
+            Kind::None | Kind::Bailian | Kind::Claude => None,
             Kind::DeepSeek => Some(deepseek(&get(&format!("{origin}/user/balance"), bearer(key))?)),
             Kind::Moonshot => {
                 let object = get(&format!("{origin}/v1/users/me/balance"), bearer(key))?;
@@ -19347,6 +19351,17 @@ mod usage {
             .as_str()
             .and_then(|name| crate::read_json_file(&crate::edith_home().join("secrets.json"))[name].as_str().map(str::to_string));
         let (Some(secret), true, false) = (secret, result["supported"] == true, params["observedOnly"] == true) else { return result };
+        if kind_for(&base, custom) == Kind::Claude {
+            // 普通密钥查不了：没填管理员密钥回 adminKey: missing，不认、没权限回 refused
+            let name = claude::secret_name(params["secretName"].as_str().unwrap_or(""));
+            let store = crate::read_json_file(&crate::edith_home().join("secrets.json"));
+            match claude::spent(store[&name].as_str().unwrap_or("").trim()) {
+                Ok(report) => result["report"] = report,
+                Err(claude::Fail::Key(why)) => result["adminKey"] = json!({ "state": why, "secret": name }),
+                Err(claude::Fail::Error(error)) => result["error"] = json!(error),
+            }
+            return result;
+        }
         if let Some(target) = bailian::target(&base) {
             // 百炼：这台密钥库里的控制台 token / 阿里云 AccessKey；都没有回 consoleLogin: missing，过期了回 expired
             let store = crate::read_json_file(&crate::edith_home().join("secrets.json"));
@@ -19384,6 +19399,107 @@ mod usage {
             Err(error) => result["error"] = json!(error),
         }
         result
+    }
+
+    /// Claude 花了多少、用了多少：官方的用量和花费接口（/v1/organizations/analytics），只认组织的管理员密钥（sk-ant-admin…），存成 ANTHROPIC_ADMIN_KEY。
+    /// 那个密钥能管整个组织：只在这里用来查，大脑不给智能体换出来（edith 的 secrets.rs）。数据几小时更新一次，查过的十分钟内不再查
+    mod claude {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        use chrono::{DateTime, Datelike, Local, SecondsFormat, TimeZone, Utc};
+        use serde_json::{Value, json};
+
+        #[derive(Debug, PartialEq)]
+        pub enum Fail {
+            /// 管理员密钥 missing（没填）/ refused（不对、没权限）
+            Key(&'static str),
+            Error(String),
+        }
+
+        /// ANTHROPIC_API_KEY → ANTHROPIC_ADMIN_KEY、ANTHROPIC_API_KEY_2 → ANTHROPIC_ADMIN_KEY_2，别的后面加 _ADMIN_KEY
+        pub fn secret_name(secret: &str) -> String {
+            match secret {
+                "" => "ANTHROPIC_ADMIN_KEY".into(),
+                name if name.contains("API_KEY") => name.replace("API_KEY", "ADMIN_KEY"),
+                name => format!("{name}_ADMIN_KEY"),
+            }
+        }
+
+        /// 从 since 到现在的合计：回那一行（一分没花的没有这一行）、数据到什么时候。报告按整点算，不满一小时的还没有
+        fn total(what: &str, key: &str, since: DateTime<Utc>) -> Result<(Value, Option<String>), Fail> {
+            if Utc::now().timestamp() / 3600 <= since.timestamp() / 3600 {
+                return Ok((Value::Null, None));
+            }
+            // 测试：EDITH_FRIDAY_ANTHROPIC_API 换成本机的假接口
+            let origin = std::env::var("EDITH_FRIDAY_ANTHROPIC_API").ok().filter(|origin| !origin.is_empty());
+            let url = format!(
+                "{}/v1/organizations/analytics/{what}?starting_at={}",
+                origin.as_deref().unwrap_or("https://api.anthropic.com"),
+                since.to_rfc3339_opts(SecondsFormat::Secs, true)
+            );
+            let headers = [
+                ("x-api-key", key),
+                ("anthropic-version", "2026-10-21"),
+                ("anthropic-beta", "analytics-usage-cost-2026-08-24"),
+                ("Accept", "application/json"),
+            ]
+            .map(|(name, value)| (name.to_string(), value.to_string()));
+            let response = crate::capnet::send("GET", &url, &headers, None, 20).map_err(|error| Fail::Error(error.message))?;
+            if matches!(response.status, 401 | 403) {
+                return Err(Fail::Key("refused"));
+            }
+            if !response.ok() {
+                return Err(Fail::Error(crate::capnet::Error::http(response.status, &response.text(300)).message));
+            }
+            let page = response.json();
+            if !page["data"].is_array() {
+                return Err(Fail::Error("响应格式不符合预期：没有 data".into()));
+            }
+            Ok((page["data"][0].clone(), super::date(&page["data_refreshed_at"])))
+        }
+
+        /// 花费给的是美分、写成字符串
+        fn dollars(row: &Value) -> f64 {
+            super::number(&row["cost"]["amount"]).unwrap_or(0.0) / 100.0
+        }
+
+        static SEEN: Mutex<Option<HashMap<String, (Instant, Value)>>> = Mutex::new(None);
+
+        /// 这个月（按 UTC，和它的账单一样）花了多少、用了多少，今天（按这台机器的时区）花了多少
+        pub fn spent(key: &str) -> Result<Value, Fail> {
+            if key.is_empty() {
+                return Err(Fail::Key("missing"));
+            }
+            let mut seen = SEEN.lock().unwrap();
+            let seen = seen.get_or_insert_default();
+            if let Some((_, report)) = seen.get(key).filter(|(at, _)| at.elapsed() < Duration::from_secs(600)) {
+                return Ok(report.clone());
+            }
+            let now = Utc::now();
+            let month = Utc.with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0).unwrap();
+            let today = Local::now()
+                .date_naive()
+                .and_hms_opt(0, 0, 0)
+                .and_then(|time| Local.from_local_datetime(&time).earliest())
+                .map_or(now, |time| time.to_utc());
+            let (cost, until) = total("cost", key, month)?;
+            let (usage, _) = total("usage", key, month)?;
+            let (day, _) = total("cost", key, today)?;
+            let mut report = super::report();
+            report["currency"] = json!("USD");
+            report["spentThisMonth"] = json!(dollars(&cost));
+            report["spentToday"] = json!(dollars(&day));
+            report["tokensThisMonth"] = json!(super::number(&usage["usage"]["total_tokens"]).unwrap_or(0.0));
+            report["requestsThisMonth"] = json!(super::number(&usage["usage"]["requests"]).unwrap_or(0.0));
+            if let Some(until) = until {
+                report["dataUntil"] = json!(until);
+            }
+            report["fetchedAt"] = json!(now.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+            seen.insert(key.to_string(), (Instant::now(), report.clone()));
+            Ok(report)
+        }
     }
 
     /// 阿里云百炼 Token Plan / Coding Plan 的套餐额度（同 Friday v2.85 的 BailianConsole）：密钥查不了用量（控制台网关回 NotLogined），
@@ -19830,6 +19946,58 @@ mod usage {
             assert!(can_query("https://relay.example.com/v1", true) && !can_query("http://localhost:3000/v1", true));
             assert_eq!(span_title(5.0 * 3600.0), "5 小时");
             assert_eq!(span_title(7.0 * 86400.0), "每周");
+        }
+
+        /// Claude：没填管理员密钥、不认的都说得出；花费是美分，一分没花的没有那一行；查过的不再问
+        #[test]
+        fn claude_spending_needs_the_admin_key() {
+            use std::io::{Read, Write};
+            assert_eq!(claude::secret_name("ANTHROPIC_API_KEY_2"), "ANTHROPIC_ADMIN_KEY_2");
+            assert_eq!(claude::secret_name("WORK"), "WORK_ADMIN_KEY");
+            assert_eq!(claude::spent(""), Err(claude::Fail::Key("missing")));
+            assert!(can_query("https://api.anthropic.com/v1", false) && !can_query("https://relay.example.com/anthropic", false));
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let origin = format!("http://{}", server.local_addr().unwrap());
+            let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let log = asked.clone();
+            std::thread::spawn(move || {
+                for mut stream in server.incoming().flatten() {
+                    let (mut head, mut piece) = (String::new(), [0; 4096]);
+                    while !head.contains("\r\n\r\n") {
+                        match stream.read(&mut piece) {
+                            Ok(n) if n > 0 => head.push_str(&String::from_utf8_lossy(&piece[..n])),
+                            _ => break,
+                        }
+                    }
+                    let (line, low) = (head.lines().next().unwrap_or("").to_string(), head.to_lowercase());
+                    let good = low.contains("x-api-key: admin-good") && low.contains("anthropic-beta: analytics-usage-cost-2026-08-24");
+                    let month = line.contains("-01T00:00:00Z ");
+                    let row = match (line.contains("/analytics/usage"), month) {
+                        (true, _) => json!([{ "usage": { "total_tokens": 5590800, "requests": 4210 } }]),
+                        (_, true) => json!([{ "cost": { "amount": "1234.560000", "currency": "USD" } }]),
+                        _ => json!([]),
+                    };
+                    let body = json!({ "data": row, "has_more": false, "data_refreshed_at": "2026-12-25T04:02:11Z" }).to_string();
+                    let (status, body) = if good { ("200 OK", body) } else { ("401 Unauthorized", "{}".into()) };
+                    log.lock().unwrap().push(line);
+                    let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                }
+            });
+            unsafe { std::env::set_var("EDITH_FRIDAY_ANTHROPIC_API", &origin) };
+            assert_eq!(claude::spent("bad"), Err(claude::Fail::Key("refused")));
+            let report = claude::spent("admin-good").unwrap();
+            // 每月一号刚过零点还没有整点的数
+            if chrono::Utc::now().format("%d %H").to_string() != "01 00" {
+                assert_eq!(
+                    (&report["spentThisMonth"], &report["tokensThisMonth"], &report["requestsThisMonth"]),
+                    (&json!(12.3456), &json!(5590800.0), &json!(4210.0))
+                );
+                assert_eq!(report["dataUntil"], "2026-12-25T04:02:11Z");
+            }
+            let before = asked.lock().unwrap().len();
+            assert_eq!(claude::spent("admin-good").unwrap(), report);
+            assert_eq!(asked.lock().unwrap().len(), before, "刚查过的不再问");
+            unsafe { std::env::remove_var("EDITH_FRIDAY_ANTHROPIC_API") };
         }
 
         /// 用完之后又查到能用了（== Friday 的 quotaCleared）
