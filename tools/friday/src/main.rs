@@ -17934,7 +17934,7 @@ mod services {
                 "anthropic",
                 "Anthropic Claude",
                 Some("ANTHROPIC_API_KEY"),
-                e("Claude", "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY", "claude-sonnet-5-5", true, true),
+                e("Claude", "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY", "claude-sonnet-5-6", true, true),
                 None,
                 &[],
             ),
@@ -18569,7 +18569,7 @@ mod services {
         provider_of(service)
     }
 
-    /// 拉 OpenAI 兼容接口的模型列表（GET {baseURL}/models）：自然排序、去重
+    /// 拉在线接口的模型列表（GET {baseURL}/models）：自然排序、去重
     pub fn fetch_models(base: &str, key: Option<&str>) -> Result<Vec<String>, String> {
         let mut ids: Vec<String> = fetch_model_list(base, key)?.into_iter().map(|(id, _)| id).collect();
         ids.sort_by(|a, b| natural(a, b));
@@ -18579,8 +18579,10 @@ mod services {
 
     /// v2.96 模型列表带发布时间（OpenAI 格式的 created，Unix 秒）：工具设置里按它挑「最新」的
     pub fn fetch_model_list(base: &str, key: Option<&str>) -> Result<Vec<(String, Option<i64>)>, String> {
-        let url = crate::capnet::endpoint(base, "models").map_err(|error| error.message)?;
-        let mut headers = crate::capnet::bearer(key);
+        crate::capnet::endpoint(base, "").map_err(|error| error.message)?;
+        let wire = friday_core::wire::Wire::of(base, "");
+        let url = wire.models_url(base.trim());
+        let mut headers = crate::capnet::own(wire.headers(base, key.unwrap_or(""), &Value::Null));
         headers.push(("Accept".into(), "application/json".into()));
         let response = crate::capnet::send("GET", &url, &headers, None, 30).map_err(|error| error.message)?;
         if !response.ok() {
@@ -18600,7 +18602,9 @@ mod services {
             .iter()
             .filter_map(|item| {
                 let id = ["id", "name", "model"].iter().find_map(|key| item[*key].as_str())?.to_string();
-                Some((id, item["created"].as_i64().filter(|created| *created > 0)))
+                // Claude 写的是「2026-10-01T00:00:00Z」
+                let dated = || chrono::DateTime::parse_from_rfc3339(item["created_at"].as_str()?).ok().map(|at| at.timestamp());
+                Some((id, item["created"].as_i64().or_else(dated).filter(|created| *created > 0)))
             })
             .filter(|(id, _)| seen.insert(id.clone()))
             .collect();
@@ -20070,6 +20074,7 @@ mod capnet {
     use std::time::Duration;
 
     use base64::Engine;
+    use friday_core::wire::Wire;
     use serde_json::Value;
 
     /// 出错：status 是 HTTP 状态码（不是 HTTP 的错为 0），message 给模型和用户看
@@ -20220,6 +20225,31 @@ mod capnet {
             Some(key) => vec![("Authorization".into(), format!("Bearer {key}"))],
             None => Vec::new(),
         }
+    }
+
+    /// 问在线的模型一次、不走流。body 按 chat/completions 拼、回的也是它的样子；Claude 的接口在这里换（friday-core 的 wire），
+    /// 说不认哪样的去掉再发。不想太久：一次性的小事
+    pub fn chat(base: &str, key: Option<&str>, body: Value, engine_id: &str, timeout: u64) -> Result<Value> {
+        let base = base.trim();
+        endpoint(base, "")?;
+        let wire = Wire::of(base, "");
+        let mut body = wire.body(body, engine_id, false);
+        for _ in 0..4 {
+            let headers = own(wire.headers(base, key.unwrap_or(""), &body));
+            match json("POST", &wire.url(base), &headers, Some(&body), timeout) {
+                Ok(object) => return Ok(wire.answer(object)),
+                Err(error) if wire == Wire::Messages => {
+                    let fixed = wire.refused(i64::from(error.status), &error.message, &body, engine_id);
+                    body = fixed.filter(|fixed| fixed["images"].is_null()).ok_or(error)?["body"].take();
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::new("模型一直不收这次请求"))
+    }
+
+    pub fn own(headers: Vec<(&'static str, String)>) -> Vec<(String, String)> {
+        headers.into_iter().map(|(name, value)| (name.to_string(), value)).collect()
     }
 
     /// multipart/form-data：(Content-Type, 正文)；files 是 (字段名, 文件名, MIME, 内容)
@@ -22191,7 +22221,7 @@ mod caps {
         if let Some(extra) = extra {
             body["x_friday"] = extra;
         }
-        let object = capnet::json("POST", &capnet::endpoint(base, "chat/completions")?, &capnet::bearer(key), Some(&body), 180)?;
+        let object = capnet::chat(base, key, body, "", 180)?;
         if let Some(message) = capnet::string_at(&object, "choices.0.message.content") {
             return Ok(message);
         }
@@ -24610,12 +24640,11 @@ mod caps {
             };
             // 不带 max_tokens（同 Friday 的核对：各家上限不一样，glm-4v-flash 只收 1–1024）
             let body = json!({ "model": model, "messages": [{ "role": "user", "content": content }], "temperature": 0 });
-            let endpoint = capnet::endpoint(base, "chat/completions")?;
             let deadline = Instant::now() + Duration::from_secs(TIMEOUT);
             let mut limits = 0;
             let object = loop {
                 let left = deadline.saturating_duration_since(Instant::now()).as_secs().max(1);
-                match capnet::json("POST", &endpoint, &capnet::bearer(key), Some(&body), left) {
+                match capnet::chat(base, key, body.clone(), "", left) {
                     Ok(object) => break object,
                     Err(error)
                         if error.status == 429
@@ -28684,22 +28713,25 @@ mod learn {
             object.insert("stream".into(), json!(false));
             object.remove("stream_options");
         }
-        let url = crate::capnet::endpoint(&base, "chat/completions").map_err(|error| error.message)?;
-        let headers = crate::capnet::bearer(Some(&key));
+        crate::capnet::endpoint(&base, "").map_err(|error| error.message)?;
+        let wire = friday_core::wire::Wire::of(&base, "");
+        let url = wire.url(&base);
+        body = wire.body(body, &engine_id, false);
         let mut attempts = 0;
         let reply = loop {
             let payload = serde_json::to_vec(&body).unwrap_or_default();
+            let headers = crate::capnet::own(wire.headers(&base, &key, &body));
             let response =
                 crate::capnet::send("POST", &url, &headers, Some(("application/json", payload)), 600).map_err(|error| error.message)?;
             if response.ok() {
-                break response.json();
+                break wire.answer(response.json());
             }
             let text = response.text(4000);
             // 被打回的（不接受的可选参数、思考关不掉 / 只认某几档，2026-11-26 智谱 glm-5.3 的 1210 让一轮结束的整理一直失败）：
             // 同对话那边经 friday-core 改了再发（记在引擎上，之后拼的请求体照着来）；要换 Responses 接口的不换，照常报错
             attempts += 1;
             if attempts <= 2
-                && let Some(fixed) = friday_core::chat_request::refused(response.status as i64, &text, &body, &engine_id)
+                && let Some(fixed) = wire.refused(response.status as i64, &text, &body, &engine_id)
                 && fixed["responses"] != json!(true)
             {
                 body = fixed["body"].clone();
@@ -28707,6 +28739,9 @@ mod learn {
             }
             return Err(crate::capnet::Error::http(response.status, &text).message);
         };
+        if let Some(error) = reply["error"]["message"].as_str() {
+            return Err(error.into());
+        }
         let content = &reply["choices"][0]["message"]["content"];
         let answer = match content {
             Value::String(text) => text.clone(),

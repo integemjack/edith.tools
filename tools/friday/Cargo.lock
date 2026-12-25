@@ -201,7 +201,7 @@ dependencies = [
 [[package]]
 name = "friday-core"
 version = "0.1.0"
-source = "git+https://github.com/integemjack/friday.core?rev=32ab7496f8d46c713ec787d604e2791aaf20bf8e#32ab7496f8d46c713ec787d604e2791aaf20bf8e"
+source = "git+https://github.com/integemjack/friday.core?rev=66fb644269d3ece89f6eee799538362ce52e6f11#66fb644269d3ece89f6eee799538362ce52e6f11"
 dependencies = [
  "chrono",
  "fancy-regex",
