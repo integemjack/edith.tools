@@ -4165,7 +4165,7 @@ fn memory_state(recent: Option<usize>) -> Value {
     json!({
         "items": active.into_iter().map(memory_row).collect::<Vec<_>>(),
         "archived": archived.into_iter().map(memory_row).collect::<Vec<_>>(),
-        "metrics": { "week": marks["week"], "month": marks["month"] }, "byVersion": marks["byVersion"], "pending": [],
+        "metrics": { "week": marks["week"], "month": marks["month"] }, "byVersion": marks["byVersion"], "pending": learn::unjudged(),
         "count": count, "archivedCount": archived_count, "recent": recent.unwrap_or(0),
     })
 }
@@ -4189,7 +4189,7 @@ fn memory_search(query: &str) -> Vec<Value> {
 fn memory_request(method: &str, params: &Value) -> Reply {
     if method == "memory.search" {
         let query = params["query"].as_str().unwrap_or("");
-        return Ok(json!({ "query": query, "items": memory_search(query), "pending": [] }));
+        return Ok(json!({ "query": query, "items": memory_search(query), "pending": learn::unsorted(query) }));
     }
     let recent = {
         let mut state = STATE.lock().unwrap();
@@ -9867,11 +9867,15 @@ mod models {
     /// 本地大模型（friday-llm 里的 llama.cpp）多半跑不了的说为什么，能跑的、说不准的是空的。
     /// architectures.txt 同 Friday 的 GGUF::supportedArchitectures，friday-llm 换 llama.cpp 时一起换
     fn cannot_run(architecture: &str, kind: &str) -> String {
-        let known = || include_str!("architectures.txt").lines().any(|name| name.eq_ignore_ascii_case(architecture));
-        if architecture.is_empty() || !matches!(kind, "text" | "multimodal") || known() {
+        if architecture.is_empty() || !matches!(kind, "text" | "multimodal") || knows(architecture) {
             return String::new();
         }
         format!("本地大模型还不认识这种结构（{architecture}），多半跑不了")
+    }
+
+    /// 本地大模型认不认得这种结构
+    fn knows(architecture: &str) -> bool {
+        include_str!("architectures.txt").lines().any(|name| name.eq_ignore_ascii_case(architecture))
     }
 
     /// GGUF 头里的 general.architecture（读到为止）
@@ -10186,7 +10190,10 @@ mod models {
         if !bearer.is_empty() {
             request = request.header("Authorization", format!("Bearer {bearer}"));
         }
-        let mut response = request.call().map_err(|error| error.to_string())?;
+        let mut response = request.call().map_err(|error| match error {
+            ureq::Error::Timeout(_) => "等了太久没有回音，多半是连不上".to_string(),
+            other => format!("连不上（{other}）"),
+        })?;
         let status = response.status().as_u16();
         let link = response.headers().get("Link").and_then(|value| value.to_str().ok()).unwrap_or("").to_string();
         let mut body = Vec::new();
@@ -10258,25 +10265,55 @@ mod models {
     }
 
     /// 按名字搜 GGUF 仓库（同 Friday 的 ModelCatalog：下载次数多的在前，空的就是最热门的），最多 30 个
-    fn search(source: Source, query: &str) -> Result<Vec<Value>, String> {
+    /// 一页有几个
+    const PAGE: usize = 50;
+
+    /// 搜一页：找到的、下一页从哪接着（空的是没了）
+    fn search(source: Source, query: &str, sort: &str, cursor: &str) -> Result<(Vec<Value>, String), String> {
         let query = crate::urlencoded(query.trim());
+        let page = cursor.parse::<usize>().unwrap_or(1).max(1);
         let (url, bearer) = match source {
-            Source::ModelScope => (
-                format!(
-                    "https://modelscope.cn/openapi/v1/models?filter.library=gguf&page_size=30&page_number=1&sort=downloads&search={query}"
-                ),
-                String::new(),
-            ),
-            Source::HuggingFace => (
-                format!(
-                    "{}/api/models?filter=gguf&limit=30&sort=downloads&direction=-1&expand%5B%5D=downloads&expand%5B%5D=pipeline_tag&search={query}",
-                    hf_endpoint()
-                ),
-                hf_token(),
-            ),
+            Source::ModelScope => {
+                let sort = if sort == "lastModified" { "last_modified" } else { sort };
+                (
+                    format!(
+                        "https://modelscope.cn/openapi/v1/models?filter.library=gguf&page_size={PAGE}&page_number={page}&sort={sort}&search={query}"
+                    ),
+                    String::new(),
+                )
+            }
+            Source::HuggingFace => {
+                let expand: String =
+                    ["downloads", "likes", "lastModified", "pipeline_tag", "gguf"].map(|key| format!("&expand%5B%5D={key}")).concat();
+                let after = if cursor.is_empty() { String::new() } else { format!("&cursor={cursor}") };
+                (
+                    format!("{}/api/models?filter=gguf&limit={PAGE}&sort={sort}&direction=-1{expand}{after}&search={query}", hf_endpoint()),
+                    hf_token(),
+                )
+            }
         };
-        let (status, body, _) = get_json(&url, &bearer)?;
-        found(source, status, &body)
+        let (status, body, link) = get_json(&url, &bearer)?;
+        let models = found(source, status, &body)?;
+        let next = match source {
+            Source::ModelScope => {
+                let got = body["data"]["models"].as_array().map_or(0, Vec::len);
+                let more = got == PAGE && body["data"]["total_count"].as_u64().is_none_or(|total| ((page * PAGE) as u64) < total);
+                if more { (page + 1).to_string() } else { String::new() }
+            }
+            Source::HuggingFace => next_cursor(&link),
+        };
+        Ok((models, next))
+    }
+
+    /// 从 Link 头里拿下一页的 cursor。只拿这一段、网址自己拼：不照着回来的网址去要，令牌不会发到别处
+    fn next_cursor(link: &str) -> String {
+        let next = link.split(',').find(|part| part.contains("rel=\"next\"")).unwrap_or("");
+        let cursor = next.split("cursor=").nth(1).unwrap_or("").split(['&', '>']).next().unwrap_or("");
+        if plain_cursor(cursor) { cursor.to_string() } else { String::new() }
+    }
+
+    fn plain_cursor(cursor: &str) -> bool {
+        cursor.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.~%=".contains(&byte))
     }
 
     fn found(source: Source, status: u16, body: &Value) -> Result<Vec<Value>, String> {
@@ -10288,14 +10325,75 @@ mod models {
             let reason = ["message", "error"].iter().find_map(|key| body[*key].as_str()).filter(|text| !text.is_empty());
             return Err(reason.map_or_else(|| format!("HTTP {status}"), str::to_string));
         };
-        Ok(list
-            .iter()
-            .filter_map(|item| {
-                let id = item["id"].as_str().filter(|id| valid_repo(id))?;
-                let task = item["pipeline_tag"].as_str().or_else(|| item["tasks"][0].as_str()).unwrap_or("");
-                Some(json!({ "id": id, "source": source.raw(), "downloads": item["downloads"].as_u64().unwrap_or(0), "kind": kind_of(id, task) }))
-            })
-            .collect())
+        Ok(list.iter().filter_map(|item| listed(source, item)).collect())
+    }
+
+    /// 列表里的一个：下过多少次、几个赞、什么时候更新的、大概多大、跑不跑得了
+    fn listed(source: Source, item: &Value) -> Option<Value> {
+        let id = item["id"].as_str().filter(|id| valid_repo(id))?;
+        let number = |value: &Value| value.as_u64().unwrap_or(0);
+        let task = item["pipeline_tag"].as_str().or_else(|| item["tasks"][0].as_str()).unwrap_or("");
+        let tag = || item["tags"].as_array()?.iter().find_map(|tag| tag.as_str()?.strip_prefix("model_type:"));
+        let architecture = architecture_of(item["gguf"]["architecture"].as_str().or_else(tag).unwrap_or(""));
+        let (parameters, all) = match source {
+            Source::ModelScope => (number(&item["params"]), number(&item["file_size"])),
+            Source::HuggingFace => (number(&item["gguf"]["total"]), number(&item["gguf"]["totalFileSize"])),
+        };
+        let updated = item["last_modified"].as_str().or_else(|| item["lastModified"].as_str()).unwrap_or("");
+        let (kind, bytes) = (kind_of(id, task), listed_bytes(id, parameters, all));
+        let wrong = unusable(id, &kind, &architecture, bytes);
+        Some(json!({
+            "id": id, "source": source.raw(), "downloads": number(&item["downloads"]), "likes": number(&item["likes"]), "updatedAt": updated,
+            "sizeBytes": bytes, "kind": kind, "usable": wrong.is_empty() && kind != "other", "cannotRun": wrong,
+        }))
+    }
+
+    /// 列表里大概多大：名字里写明一档的是整个仓库；几档都有的按参数量估 Q4_K_M（参数量常常不可信，夹在仓库大小的 1/40 和全部之间）。不知道是 0
+    fn listed_bytes(id: &str, parameters: u64, all: u64) -> u64 {
+        let mut name = file_name_of(id).to_lowercase();
+        while let Some(short) = ["-gguf", "_gguf", ".gguf"].iter().find_map(|end| name.strip_suffix(end)).filter(|short| !short.is_empty())
+        {
+            name = short.to_string();
+        }
+        if all > 0 && !quant_from_file(&format!("{name}.gguf")).is_empty() {
+            return all;
+        }
+        if parameters == 0 {
+            return 0;
+        }
+        let guess = (parameters as f64 * 4.9 / 8.0) as u64;
+        if all > 0 { guess.clamp(all / 40, all) } else { guess }
+    }
+
+    /// 列表里就看得出用不了的：为什么
+    fn unusable(id: &str, kind: &str, architecture: &str, bytes: u64) -> String {
+        let name = file_name_of(id).to_lowercase();
+        let draft = ["draft", "dflash", "-mtp", "eagle", "mtp-", "dspark"].iter().any(|word| name.contains(word));
+        match () {
+            _ if bytes > 0 && bytes < 100_000_000 => "太小了，不像有完整的模型".into(),
+            _ if matches!(kind, "text" | "multimodal") && draft => "给别的模型加速用的，不能单独聊天".into(),
+            _ => cannot_run(architecture, kind),
+        }
+    }
+
+    /// 魔搭标签里的 model_type、HF 的 gguf.architecture 换成 llama.cpp 的架构名
+    fn architecture_of(raw: &str) -> String {
+        let name = raw.trim().to_lowercase();
+        let known = match name.as_str() {
+            "mistral" | "mixtral" => "llama",
+            "gemma3_text" => "gemma3",
+            "gemma3n_text" => "gemma3n",
+            "deepseek_v2" | "deepseek_v3" => "deepseek2",
+            "qwen2_5_vl" | "qwen2_vl" => "qwen2vl",
+            "qwen3_5" => "qwen35",
+            "qwen3_5_moe" => "qwen35moe",
+            "cohere" => "command-r",
+            _ => "",
+        };
+        if !known.is_empty() {
+            return known.into();
+        }
+        [name.clone(), name.replace('_', ""), name.replace('_', "-")].into_iter().find(|name| knows(name)).unwrap_or(name)
     }
 
     /// 仓库里能下的几档，小的在前；suggested：不写量化档时下的那一档。认不出档的只有一项（quant 空着，下的时候也这么写）
@@ -11089,9 +11187,11 @@ mod models {
             // 按名字搜、看一个仓库有哪几档（EDITH 桌面客户端的「下载模型」）
             "models.search" => {
                 let source = source();
-                let models = search(source, params["query"].as_str().unwrap_or(""))
+                let sort = params["sort"].as_str().filter(|sort| ["likes", "lastModified"].contains(sort)).unwrap_or("downloads");
+                let cursor = params["cursor"].as_str().filter(|cursor| plain_cursor(cursor)).unwrap_or("");
+                let (models, next) = search(source, params["query"].as_str().unwrap_or(""), sort, cursor)
                     .map_err(|error| (-32603, format!("没搜成（{}）：{error}", source.title())))?;
-                Ok(json!({ "source": source.raw(), "models": models }))
+                Ok(json!({ "source": source.raw(), "sort": sort, "models": models, "next": next }))
             }
             "models.files" => {
                 let repo = repo_of(text(params, "id")?);
@@ -11308,8 +11408,36 @@ mod models {
             assert_eq!(all[1]["kind"], "other");
             let hf = json!([{ "id": "a/b-GGUF", "downloads": 5, "pipeline_tag": "text-generation" }]);
             assert_eq!(found(Source::HuggingFace, 200, &hf).unwrap()[0]["kind"], "text");
+            assert_eq!(found(Source::HuggingFace, 200, &hf).unwrap()[0]["usable"], true);
             assert_eq!(found(Source::HuggingFace, 429, &json!({ "error": "慢点" })).unwrap_err(), "慢点");
             assert_eq!(found(Source::ModelScope, 502, &Value::Null).unwrap_err(), "HTTP 502");
+        }
+
+        #[test]
+        fn says_what_would_not_run() {
+            let gb = 1u64 << 30;
+            // 写明一档的是整个仓库；几档都有的按参数量估，估得离谱就夹住
+            assert_eq!(listed_bytes("a/Qwen3-8B-Q8_0-GGUF", 8_000_000_000, 9 * gb), 9 * gb);
+            assert_eq!(listed_bytes("a/Qwen3-8B-GGUF", 8_000_000_000, 90 * gb), 4_900_000_000);
+            assert_eq!((listed_bytes("a/b-GGUF", 8_000, 80 * gb), listed_bytes("a/b-GGUF", 0, 80 * gb)), (2 * gb, 0));
+            let one = |item: Value| listed(Source::ModelScope, &item).unwrap();
+            let qwen =
+                one(json!({ "id": "a/Qwen3-30B-A3B-GGUF", "tags": ["x", "model_type:qwen3_moe"], "tasks": ["text-generation"], "likes": 7,
+                "last_modified": "2026-12-01T00:00:00Z" }));
+            assert_eq!((&qwen["usable"], &qwen["likes"], &qwen["updatedAt"]), (&json!(true), &json!(7), &json!("2026-12-01T00:00:00Z")));
+            let strange = one(json!({ "id": "a/b-GGUF", "tags": ["model_type:nobody_knows"] }));
+            assert!(strange["usable"] == false && strange["cannotRun"].as_str().unwrap().contains("nobody_knows"));
+            assert_eq!(one(json!({ "id": "a/Qwen3-8B-DFlash-GGUF" }))["usable"], false);
+            assert_eq!(one(json!({ "id": "a/b-Q4_K_M-GGUF", "file_size": 3000 }))["usable"], false);
+            assert_eq!(one(json!({ "id": "a/bge-embedding-GGUF" }))["usable"], false);
+        }
+
+        #[test]
+        fn next_page_never_names_a_site() {
+            let link = r#"<https://evil.example/api/models?limit=50&cursor=eyJhIjoxfQ%3D%3D&sort=likes>; rel="next""#;
+            assert_eq!(next_cursor(link), "eyJhIjoxfQ%3D%3D");
+            assert_eq!((next_cursor(""), next_cursor("<https://h/api?cursor=a b>; rel=\"next\"")), (String::new(), String::new()));
+            assert!(!plain_cursor("x&search=y") && plain_cursor("2"));
         }
     }
 }
@@ -29025,6 +29153,39 @@ mod learn {
         }
         // 同 Friday v2.91：回的 skill 不再管，只整理记忆
         notes
+    }
+
+    /// 说了要记住、还没整理进库的原话（整理还没做完、没做成的）里和这几个词对得上的，对得最上的在前。同 Friday 的 pendingRemembers
+    pub fn unsorted(query: &str) -> Vec<Value> {
+        const CUES: [&str; 15] = [
+            "记住",
+            "记得",
+            "记一下",
+            "记下",
+            "别忘",
+            "以后",
+            "今后",
+            "往后",
+            "从现在起",
+            "每次都",
+            "一律",
+            "别再",
+            "不要再",
+            "remember",
+            "from now on",
+        ];
+        let waiting = |turn: &Value| {
+            let words = text(turn, "request").to_lowercase();
+            turn["organized"] != json!(true) && CUES.iter().any(|cue| words.contains(cue))
+        };
+        let turns: Vec<Value> = list("turns").into_iter().rev().filter(waiting).take(200).collect();
+        let words: Vec<String> = turns.iter().map(|turn| text(turn, "request").to_string()).collect();
+        rank(query, &words).into_iter().take(5).map(|(at, _)| json!({ "time": turns[at]["startedAt"], "text": words[at] })).collect()
+    }
+
+    /// 做完了、还没判好没做好的有几轮
+    pub fn unjudged() -> usize {
+        list("turns").iter().filter(|turn| text(turn, "episode").is_empty() && turn["endedAt"].is_string()).count()
     }
 
     // MARK: - 判定（交付后 12 小时没再说话的一段）
