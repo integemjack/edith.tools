@@ -2713,7 +2713,7 @@ fn engines_request(method: &str, params: &Value) -> Reply {
             list.retain(|entry| entry["id"] != json!(id));
         }
         _ => {
-            // engines.setSubAgentAllowed：EDITH 的子智能体用派它的那一轮的模型；额度用完时换一个接着做，只在允许的里面挑
+            // engines.setSubAgentAllowed：额度用完时换一个接着做、按活给子智能体挑，只在允许的里面挑
             let id = text_param(params, "id")?;
             let mut disallowed: Vec<Value> = config["disallowedSubAgentEngines"].as_array().cloned().unwrap_or_default();
             disallowed.retain(|item| *item != json!(id));
@@ -3624,7 +3624,7 @@ fn settings_state() -> Value {
         "userStops": USER_STOPS.iter().map(|(key, title)| json!({ "key": key, "title": title, "stops": user_stops(&config, key) })).collect::<Vec<_>>(),
         "lightEngineID": "follow",
         "quotaFallback": if config["quotaFallback"] == "wait" { "wait" } else { "switch" },
-        "subAgentEngineID": "",
+        "subAgentEngineID": config["subAgentEngineID"].as_str().unwrap_or(""),
     })
 }
 
@@ -3852,6 +3852,14 @@ fn settings_request(method: &str, params: &Value) -> Reply {
             if let Some(mode) = params["quotaFallback"].as_str().filter(|mode| ["switch", "wait"].contains(mode)) {
                 config["quotaFallback"] = json!(mode);
             }
+            // 子智能体用哪个模型（空 = 和对话一样、auto = 按活挑、其余固定那个）：大脑照它来
+            match params["subAgentEngineID"].as_str() {
+                Some("") => {
+                    config.as_object_mut().map(|all| all.remove("subAgentEngineID"));
+                }
+                Some(id) => config["subAgentEngineID"] = json!(id),
+                None => {}
+            }
             if let Some(changed) = params["userStops"].as_object() {
                 let stops = |key: &str| changed.get(key).and_then(Value::as_bool).unwrap_or_else(|| user_stops(&config, key));
                 config["userStopsOff"] = USER_STOPS.iter().map(|(key, _)| *key).filter(|key| !stops(key)).collect();
@@ -3867,7 +3875,8 @@ fn settings_request(method: &str, params: &Value) -> Reply {
                     false => config["permissions"]["mode"] = json!("auto"),
                 }
             }
-            let engines_changed = params["defaultEngineID"].is_string() || params["quotaFallback"].is_string();
+            let engines_changed =
+                params["defaultEngineID"].is_string() || params["quotaFallback"].is_string() || params["subAgentEngineID"].is_string();
             if let Some(engine) = params["defaultEngineID"].as_str() {
                 match engine {
                     "" => {
@@ -4282,6 +4291,11 @@ impl Brain {
         self.pending.lock().unwrap().clear();
     }
 
+    /// 不要这条了：真的关掉。不关的话，握手只是慢了的大脑等会儿又握上，它那边连着两条，事件跟着来两份
+    fn cut(&self) {
+        let _ = self.writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
+    }
+
     fn write(&self, message: &Value) -> bool {
         let mut writer = self.writer.lock().unwrap();
         // 一次写完：writeln 直接写是一小截一小截的，后面的要等对方回执（Linux 上每条晚 40 毫秒，20 毫秒一条的录音越攒越多）
@@ -4442,7 +4456,10 @@ fn connect_brain(entry: &Value, wait: Duration) -> Result<Arc<Brain>, String> {
             disconnected(&brain);
         });
     }
-    ready.recv_timeout(wait).map_err(|_| "EDITH 没握手".to_string())?;
+    ready.recv_timeout(wait).map_err(|_| {
+        brain.cut();
+        "EDITH 没握手".to_string()
+    })?;
     Ok(brain)
 }
 
@@ -6882,7 +6899,10 @@ fn serve_attach(entry: &Value, wait: Duration) -> Result<(), String> {
                 }
             });
         }
-        ready.recv_timeout(wait).map_err(|_| "大脑没握手".to_string())?;
+        ready.recv_timeout(wait).map_err(|_| {
+            brain.cut();
+            "大脑没握手".to_string()
+        })?;
         SERVED.lock().unwrap().insert(workspace.clone(), brain);
         serve_log("brain", &format!("连上了 {workspace} 的大脑"));
         Ok(())

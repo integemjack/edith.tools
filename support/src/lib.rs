@@ -86,9 +86,15 @@ impl FakeBrain {
         FakeBrain { address, token, links }
     }
 
-    /// 等下一条连进来的连接
+    /// 等下一条连进来的连接；等得太久、对面已经关掉又重连的不算（机器很慢时排在前面的可能是它）
     pub fn accept(&self, seconds: u64) -> Option<Link> {
-        self.links.recv_timeout(Duration::from_secs(seconds)).ok()
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        loop {
+            let mut link = self.links.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()?;
+            if !link.closed(0) {
+                return Some(link);
+            }
+        }
     }
 
     /// 同 spawn，但它的标准错误接到一根马上关掉的管子上（像大脑被强行结束后那样：日志写不出去）
@@ -178,14 +184,14 @@ impl Link {
     /// 连接断了（对面关了）
     pub fn closed(&mut self, seconds: u64) -> bool {
         let deadline = Instant::now() + Duration::from_secs(seconds);
-        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-            match self.messages.recv_timeout(left) {
+        loop {
+            // 0 秒也要看一眼
+            match self.messages.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(message) => self.backlog.push(message),
                 Err(mpsc::RecvTimeoutError::Disconnected) => return true,
                 Err(mpsc::RecvTimeoutError::Timeout) => return false,
             }
         }
-        false
     }
 
     /// 发请求（不等）；返回编号

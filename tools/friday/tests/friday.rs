@@ -1309,6 +1309,15 @@ fn settings_mcp_and_memory() {
     assert_eq!([fallback(&mut client, "别的"), fallback(&mut client, "wait")], [json!("switch"), json!("wait")]);
     assert_eq!(fallback(&mut client, "switch"), json!("switch"));
 
+    // 子智能体用哪个模型：缺省和对话一样，记在 config.json（大脑照它来）；空的是改回去
+    let staff =
+        |client: &mut Client, id: &str| client.request("settings.update", json!({ "subAgentEngineID": id }))["subAgentEngineID"].clone();
+    assert_eq!(client.request("settings.get", json!({}))["subAgentEngineID"], "");
+    assert_eq!(staff(&mut client, "auto"), json!("auto"));
+    let kept = || serde_json::from_str::<Value>(&std::fs::read_to_string(home.join("config.json")).unwrap()).unwrap();
+    assert_eq!(kept()["subAgentEngineID"], "auto");
+    assert_eq!((staff(&mut client, ""), kept().get("subAgentEngineID").is_none()), (json!(""), true));
+
     // 设置 › 智能体：改 EDITH 的 config.json（别的键留着）
     std::fs::write(home.join("config.json"), json!({ "model": "m1", "apiKey": "k" }).to_string()).unwrap();
     let opened = client.request("config.subscribe", json!({}));
@@ -5173,6 +5182,34 @@ fn listens_with_an_online_service() {
     let words = rig.take_turn("t1");
     assert!(words.contains("第 3 句。") && !words.contains("发来一个"), "{words}");
     rig.finish("t1", "好");
+}
+
+/// 大脑忙得没空握手：常驻那份不等了、重连时，原来那条要关掉。不关的话大脑缓过来又握上，同一个大脑连着两条，事件来两份
+#[test]
+fn a_brain_slow_to_shake_hands_is_not_attached_twice() {
+    let home = scratch("friday-slow-brain");
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    write_session(&home, &work);
+    let brain = FakeBrain::new();
+    register(&home, &brain, &work);
+    let mut client = Client::start_with(&home, &work, &[("EDITH_FRIDAY_HUB_IDLE", "60")]);
+    let _hello = client.send("hello", json!({ "protocol": 1 }));
+    let shake = json!({ "protocolVersion": "1", "brain": { "name": "EDITH", "version": "test" }, "name": "", "focus": "s1" });
+    // 常驻那份的下一条连接，只握到一半；网关自己那条照常接着
+    let mut kept = Vec::new();
+    let mut half = || loop {
+        let mut link = brain.accept(60).expect("常驻的那份没来连");
+        if link.request("initialize", shake.clone())["result"]["name"] == "friday" {
+            return link;
+        }
+        link.send(json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }));
+        kept.push(link);
+    };
+    assert!(half().closed(20), "不等了的那条还连着");
+    let mut again = half();
+    again.send(json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }));
+    assert!(again.wait_for(20, |message| message["method"] == "sessions.list").is_some() && !again.closed(0));
 }
 
 /// 助手发文件给用户（send_file）：在聊天工具里说的发回那个聊天，桌面端说的带 to_chat 才发；挂在那条回复上。
