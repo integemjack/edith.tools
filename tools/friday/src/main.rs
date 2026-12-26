@@ -27139,7 +27139,7 @@ mod voice {
             Some("speech_start") => {
                 let duck = with(generation, |voice| {
                     voice.hearing = true;
-                    let duck = voice.speaking && !voice.ducked;
+                    let duck = (voice.speaking || voice.playing) && !voice.ducked;
                     voice.ducked |= duck;
                     duck
                 });
@@ -27214,7 +27214,8 @@ mod voice {
                         voice.state = "listening".into();
                     }
                 }
-                std::mem::take(&mut voice.ducked)
+                // 你还在说：先压着，听完再定（放出来的话后半句就听不见了）
+                !voice.hearing && std::mem::take(&mut voice.ducked)
             });
             if unduck == Some(true) {
                 emit("voice.duck", json!({ "on": false }));
@@ -27540,7 +27541,8 @@ mod voice {
     /// 说完一句：交给大脑（在回话的话就是插话：念着的停下，补充进这一轮）；data 记在用户那条上（声纹相似度、摄像头的画面）
     fn submit(generation: u64, said: &str, data: Value) {
         let interrupting = with(generation, |voice| {
-            let busy = voice.speaking || voice.turn.is_some();
+            // 写完了、合成完了，声音还没放完的也算（同 Friday 的 speakingNow）
+            let busy = voice.speaking || voice.turn.is_some() || voice.playing || voice.ducked;
             voice.muted = voice.turn.is_some() && voice.streaming;
             voice.state = "thinking".into();
             voice.speaking = true;

@@ -5730,8 +5730,28 @@ fn talks_through_the_clients_own_ear_and_mouth() {
     rig.client.request("voice.playing", json!({ "playing": false }));
     rig.client.event("voice.state", |p| p["state"] == "listening");
 
+    // 你还在说，它那边写完、合成完了：先不放出来。咳了一声的接着念，是说事的就不念了
+    for (turn, said) in [("a", "跑一下"), ("b", "跑完了吗")] {
+        hears(&mut rig, "final", said);
+        rig.take_turn(turn);
+        rig.push(turn, "text", json!({ "text": "跑完了。" }));
+        assert_eq!(speaks(&mut rig), "跑完了。");
+        hears(&mut rig, "speech_start", "");
+        rig.client.event("voice.duck", |p| p["on"] == true);
+        rig.finish(turn, "跑完了。");
+        assert_eq!(speaks(&mut rig), "flush");
+        rig.client.request("voice.spoken", json!({ "type": "done" }));
+        if turn == "a" {
+            hears(&mut rig, "speech_end", "");
+            rig.client.event("voice.duck", |p| p["on"] == false);
+        }
+    }
+
     // 它还在想、在写的时候又开口：先停一停，听完是插话就不念前面的了
     hears(&mut rig, "final", "再跑一遍测试");
+    assert_eq!(speaks(&mut rig), "cancel");
+    rig.client.event("voice.clearAudio", |_| true);
+    rig.client.event("voice.duck", |p| p["on"] == false);
     rig.take_turn("t2");
     rig.push("t2", "text", json!({ "text": "这就跑。" }));
     assert_eq!(speaks(&mut rig), "这就跑。");
