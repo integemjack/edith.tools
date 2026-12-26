@@ -3556,7 +3556,7 @@ fn assistant_permission_switches() {
     let names = client.request("assistant.commands", json!({}))["commands"].clone();
     let names: Vec<&str> = names.as_array().unwrap().iter().filter_map(|command| command["name"].as_str()).collect();
     assert!(
-        names.starts_with(&["help", "status", "sessions", "stop", "new", "model", "mode", "thinking"]) && names.contains(&"看看"),
+        names.starts_with(&["help", "status", "sessions", "stop", "new", "loop", "model", "mode", "thinking"]) && names.contains(&"看看"),
         "{names:?}"
     );
     let asked = client.request("assistant.say", json!({ "text": "/sessions" }))["entry"].clone();
@@ -5570,6 +5570,69 @@ fn the_rest_of_friday_moves_in() {
     let again = list(&mut rig);
     let settings = again.iter().find(|one| one["kind"] == "assistant").unwrap();
     assert_eq!((&settings["careful"], &settings["text"]), (&json!(true), &json!("名字")));
+}
+
+/// 直接打「/loop …」（同 Friday，qt/docs/LOOPS.md）：不经过助手就建、列、停，算用户建的；问答记在助手页上，
+/// 到点交给助手，回到打它的地方（聊天工具、助手页）
+#[test]
+fn loops_can_be_typed_to_the_assistant() {
+    let mut rig = Rig::new("friday-typed-loops");
+    rig.add("telegram", "7");
+    let log = rig.log.clone();
+    let count = |what: &str| sent(&log, "sendMessage").iter().filter(|body| body.to_string().contains(what)).count();
+    let wait = |what: &str| {
+        assert!(edith_tools_support::wait_until(10, || count(what) > 0), "没发到 {what}：{:?}", log.lock().unwrap());
+    };
+    let mut id = 0;
+    let mut type_in = |words: &str| {
+        id += 1;
+        rig.updates
+            .lock()
+            .unwrap()
+            .push(json!({ "update_id": id, "message": { "message_id": 10 + id, "chat": { "id": 7, "type": "private" },
+            "from": { "id": 7, "first_name": "小王" }, "text": words } }));
+    };
+    // 定点的：回一句就行，不惊动助手
+    type_in("/loop 每天9:00 提醒喝水");
+    wait("建好了定时任务 #1（每天 9:00）：提醒喝水");
+    // 间隔的：先答，再马上做第一次，做完的回到 Telegram
+    type_in("/loop@edith_bot 2h 看看磁盘");
+    wait("建好了定时任务 #2");
+    let said = rig.take_turn("t1");
+    assert!(said.contains("看看磁盘") && !said.contains("/loop done"), "用户建的只有用户能停：{said}");
+    rig.finish("t1", "磁盘还剩一半");
+    wait("磁盘还剩一半");
+    let tasks = rig.client.request("loops.list", json!({}))["tasks"].clone();
+    let shape = |task: &Value| [&task["target"], &task["source"], &task["createdBy"]].map(|v| v.as_str().unwrap_or("").to_string());
+    assert_eq!(shape(&tasks[0]), ["assistant", "telegram", "user"]);
+    assert_eq!(shape(&tasks[1]), ["assistant", "telegram", "user"]);
+
+    // 助手页上打：回在页上，聊天工具里没有
+    let told = |rig: &mut Rig, words: &str| {
+        let asked = rig.client.request("assistant.say", json!({ "text": words }))["entry"].clone();
+        assert!(asked["text"] == words && asked["data"]["command"] == true, "{asked}");
+        let answer =
+            rig.client.event("assistant.entry", |params| params["entry"]["kind"] == "assistant" && params["entry"]["source"] == "desktop");
+        answer["params"]["entry"]["text"].as_str().unwrap_or("").to_string()
+    };
+    let said = told(&mut rig, "/loop 30m 看 CI");
+    assert!(said.starts_with("建好了定时任务 #3（每 30 分钟）：看 CI。现在先做第一次"), "{said}");
+    assert!(rig.take_turn("t2").contains("看 CI"));
+    rig.finish("t2", "## 结果\n**CI 是绿的**");
+    let shown = rig
+        .client
+        .event("assistant.entry", |params| params["entry"]["kind"] == "assistant" && params["entry"]["text"] == "## 结果\n**CI 是绿的**");
+    assert_eq!(shown["params"]["entry"]["source"], "desktop");
+    let said = told(&mut rig, "/loop");
+    assert!(["#1", "#2", "#3", "（3 个）", "上次：结果 CI 是绿的"].iter().all(|part| said.contains(part)), "{said}");
+    let said = told(&mut rig, "/loop stop 全部");
+    assert_eq!(said, "停掉了定时任务 #1、#2、#3。");
+    assert_eq!((count("CI"), rig.client.request("loops.list", json!({}))["tasks"].clone()), (0, json!([])));
+    // 写得不对的说用法；助手关着建不了，列和停照样行
+    assert!(told(&mut rig, "/loop 每天25:00 喝水").starts_with("没建成："));
+    rig.client.request("assistant.settings.update", json!({ "enabled": false }));
+    assert_eq!(told(&mut rig, "/loop 每天9:00 喝水"), "没建成：助手关着，到点没人做。先打开助手再说。");
+    assert!(told(&mut rig, "/loop").starts_with("这里还没有定时任务"));
 }
 
 /// 跟助手说「每天 9 点提醒我」（loop 工具）：到点交给助手，回复回到说的那个聊天工具；清空历史换了一段会话照样做。

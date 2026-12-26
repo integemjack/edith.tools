@@ -6613,7 +6613,7 @@ fn serve_act(params: &Value, brain: &Brain) -> Value {
         }
         let command = arguments.get("command").and_then(Value::as_str).unwrap_or("").trim();
         let command = if loops::is_command(command) { command.to_string() } else { format!("/loop {command}") };
-        return json!({ "text": loops::handle(&command, session, "agent", true), "ok": true });
+        return json!({ "text": loops::handle(&command, session, "agent", "", true), "ok": true });
     }
     if assistant::is_action(action) {
         let (ok, text) = assistant::act(action, &arguments);
@@ -12382,7 +12382,7 @@ mod loops {
                 parts.push(format!("下次 {}", when(next, now)));
             }
             if !self.last_result.is_empty() {
-                parts.push(format!("上次：{}", brief(&self.last_result, 60)));
+                parts.push(format!("上次：{}", brief(&crate::channels::plain_text(&self.last_result), 60)));
             }
             parts.join(" · ")
         }
@@ -12487,7 +12487,7 @@ mod loops {
     }
 
     /// 交给助手的任务记这个，不记它那段会话的编号：清空历史会换一段（存成 target: assistant，同 Friday）
-    const ASSISTANT: &str = "#assistant";
+    pub const ASSISTANT: &str = "#assistant";
 
     /// 这段会话的任务记在哪
     fn place(conversation: &str) -> String {
@@ -12607,9 +12607,10 @@ mod loops {
         with(|loops| loops.tasks.iter().any(|task| !task.paused || task.running()))
     }
 
-    /// 处理一条「/loop …」：建、列、停；回给人看的。conversation：在哪段会话里打的；by：user / agent。
+    /// 处理一条「/loop …」：建、列、停；回给人看的。conversation：在哪段会话里打的；by：user / agent；
+    /// source：跟助手说的，是在哪个聊天工具里说的（到点回到那里）。
     /// kick：刚建的马上看一次（网关交来的不：它先把问答记进会话，再叫 loops.tick）
-    pub fn handle(text: &str, conversation: &str, by: &str, kick: bool) -> String {
+    pub fn handle(text: &str, conversation: &str, by: &str, source: &str, kick: bool) -> String {
         let now = Utc::now();
         let command = match parse(text, now) {
             Ok(command) => command,
@@ -12618,8 +12619,11 @@ mod loops {
         let conversation = place(conversation);
         let (by, source) = match by {
             "agent" if conversation == ASSISTANT => ("assistant", crate::assistant::told_from()),
-            _ => (by, String::new()),
+            _ => (by, source.to_string()),
         };
+        if by == "user" && conversation == ASSISTANT && matches!(command, Command::Create(..)) && !crate::assistant::enabled() {
+            return "没建成：助手关着，到点没人做。先打开助手再说。".into();
+        }
         let reply = with(|loops| {
             let owns = |task: &Task| task.conversation == conversation;
             match command {
@@ -12760,7 +12764,7 @@ mod loops {
     }
 
     /// 到点的跑起来
-    fn tick() {
+    pub fn tick() {
         let now = Utc::now();
         let mut missed = Vec::new();
         let due: Vec<Task> = with(|loops| {
@@ -13062,7 +13066,7 @@ mod loops {
             "loops.command" => {
                 let text = params["text"].as_str().unwrap_or("");
                 let conversation = params["conversationID"].as_str().unwrap_or("");
-                return Ok(json!({ "reply": handle(text, conversation, params["by"].as_str().unwrap_or("user"), false) }));
+                return Ok(json!({ "reply": handle(text, conversation, params["by"].as_str().unwrap_or("user"), "", false) }));
             }
             "loops.tick" => {
                 std::thread::spawn(tick);
@@ -36157,7 +36161,11 @@ mod assistant {
                 if let Some(answer) = crate::channels::page_command(words, &attachments) {
                     let item = command_input(words, source, &attachments);
                     let source = source.to_string();
-                    std::thread::spawn(move || command_reply(&answer(), &source));
+                    std::thread::spawn(move || {
+                        command_reply(&answer(), &source);
+                        // 刚建的定时任务，第一次现在就做的
+                        crate::loops::tick();
+                    });
                     return Ok(json!({ "entry": item }));
                 }
                 say(words, source, &attachments).map(|entry| json!({ "entry": entry }))
@@ -38410,12 +38418,13 @@ mod channels {
     /// 点了「接着做」：这个会话里下一句直接发给那段会话（5 分钟内）
     static PENDING_DIRECT: LazyLock<Mutex<HashMap<String, (String, Instant)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
     /// 渠道里能用的命令
-    const COMMANDS: [(&str, &str); 9] = [
+    const COMMANDS: [(&str, &str); 10] = [
         ("help", "看能做什么"),
         ("status", "各会话现在怎么样"),
         ("sessions", "列出会话和短号"),
         ("stop", "停下一段会话：/stop #短号"),
         ("new", "新开一个会话去做：/new 要做的事"),
+        ("loop", "定时让我做：/loop 每天9:00 要做的事。单打 /loop 列出来，/loop stop 编号 停掉"),
         ("model", "看、换替你开的会话用的模型：/model 编号或名字"),
         ("mode", "看、换替你开的会话派不派子智能体：/mode 编号或名字"),
         ("thinking", "看、换替你开的会话想多深：/thinking 关 | 低 | 中 | 高"),
@@ -38449,8 +38458,9 @@ mod channels {
             || crate::commands::find(name, &crate::default_directory()).is_some()
     }
 
-    /// 不用问助手、直接答得了的命令：答什么；要交给助手的、不认得的是 None。chat：聊天工具里发来的
-    fn answer(name: &str, argument: &str, all: &[(String, String)], chat: bool, files: &[String]) -> Option<String> {
+    /// 不用问助手、直接答得了的命令：答什么；要交给助手的、不认得的是 None。from：哪个聊天工具里发来的（助手页上打的是空的）
+    fn answer(name: &str, argument: &str, all: &[(String, String)], from: &str, files: &[String]) -> Option<String> {
+        let chat = !from.is_empty();
         Some(match name {
             "help" | "start" => {
                 let mut lines = vec!["直接说话就是跟 Friday 的助手说：派活、问进度都行。".to_string()];
@@ -38468,6 +38478,8 @@ mod channels {
             "status" => crate::assistant::status_summary(),
             "sessions" => crate::assistant::sessions_list(),
             "stop" => crate::assistant::stop_session(argument, chat),
+            // 到点交给助手，回到这里说的地方；间隔的第一次等这句答完再做（答的人叫 loops::tick）
+            "loop" => crate::loops::handle(&format!("/loop {argument}"), crate::loops::ASSISTANT, "user", from, false),
             "model" => crate::assistant::model_command(argument),
             "mode" => crate::assistant::mode_command(argument),
             "thinking" => crate::assistant::thinking_command(argument),
@@ -38503,7 +38515,7 @@ mod channels {
             return None;
         }
         let (name, argument, files) = (name.to_string(), argument.to_string(), files.to_vec());
-        Some(move || answer(&name, &argument, &page_commands(), false, &files).unwrap_or_default())
+        Some(move || answer(&name, &argument, &page_commands(), "", &files).unwrap_or_default())
     }
 
     /// 渠道层自己回的话（命令、绑定、收不了的消息、按钮取回的内容…）：发过去，也记成助手的一条、发没发成记回去
@@ -38981,11 +38993,14 @@ mod channels {
         // 命令文件要开会话（可能要等大脑起来）：别卡着收消息的线程
         if !COMMANDS.iter().any(|(known, _)| *known == name) && name != "start" {
             let [id, chat, name, argument] = [id, chat, name, argument].map(str::to_string);
-            std::thread::spawn(move || reply(&id, &chat, &answer(&name, &argument, &[], true, &[]).unwrap_or_default()));
+            std::thread::spawn(move || reply(&id, &chat, &answer(&name, &argument, &[], &id, &[]).unwrap_or_default()));
             return true;
         }
-        if let Some(words) = answer(name, argument, &commands(), true, &[]) {
+        if let Some(words) = answer(name, argument, &commands(), id, &[]) {
             reply(id, chat, &words);
+            if name == "loop" {
+                std::thread::spawn(crate::loops::tick);
+            }
             return true;
         }
         match name {

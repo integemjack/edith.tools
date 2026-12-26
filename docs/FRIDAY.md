@@ -113,6 +113,7 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
 - **定时任务**（`/loop`，`loops.*`）：会话里打 `/loop …` 不交给模型——常驻的那份建、列、停，问答记进会话（EDITH 的 `note`）；
   到点把 loop.run 提示词交给那段会话的大脑（排在手上这一轮之后，照会话选的档位；大脑没在跑就起），这一轮的回答就是这次的结果，
   自己定节奏的按 `/loop next`，智能体建的 `/loop done` 就结束，用户建的只有用户能停；错过的 12 小时内补一次。
+  跟助手说话时也能直接打 `/loop …`（助手页、聊天工具；`channels::COMMANDS`）：不经过助手，算用户建的，到点交给助手、回到打它的地方；助手关着时建不了，列和停照样行。
   主智能体的 `loop` 动作（最多 5 个、一天 24 次，子 Agent 不给）。存在 `~/.edith/friday/loops.json`；有没暂停的任务时常驻的那份不退。
   大脑中途没了的那次马上算没做成；只做一次的没做成（错过、没发出去、断了）就暂停着留下，不删。
   `loops.setStartup {on}` 开机（登录）后自己起 `edith-friday serve`，状态里 `startup` 是开着没有：Mac 写 LaunchAgents，Linux 写 crontab 的 @reboot
@@ -312,10 +313,10 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
     `{type: "send", chatKey, text, replyTo, buttons}`，入 `{type: "message", chatKey, senderID, senderName, text, group, replyTo}`）。配置在
     `assistant/channels.json`，token 存 EDITH 的密钥库（`SCHAT_BOT_TOKEN`、`TELEGRAM_BOT_TOKEN`，第二个起带序号）。绑定码（`bindCode`，6 位、30 分钟）：
     在聊天工具里给机器人发「/bind 绑定码」成为主人，在群里发就是推送的去处；只听主人的私聊。主人的话交给助手（来源是渠道 id），回复回到最近
-    说话的那个聊天、在想时「正在输入」；/help /status /sessions /stop /new 直接答；图片、视频、文件下载好当附件，语音先听写；回执和助手主动说的
+    说话的那个聊天、在想时「正在输入」；/help /status /sessions /stop /new /loop 直接答；图片、视频、文件下载好当附件，语音先听写；回执和助手主动说的
     推到开了「通知」的渠道的主人和群（回执带「接着做…」按钮、记着 #短号：引用回复它 = 直接发给那段会话）。都按纯文本渲染、超长切条。助手关着时渠道都停。
     **发到聊天工具的话助手页上都看得到**（同 Friday 2026-12-05，Friday 仓库 qt/docs/ASSISTANT.md §1.1、§7.2；用户「我明明在电脑前，你非要我看手机」）：
-    渠道层直接答的命令（/help /status /sessions /stop /voiceprint、不带内容的 /new）和 /bind 这句记成用户的一条、渠道层自己回的话（命令的回复、绑定、
+    渠道层直接答的命令（/help /status /sessions /stop /loop /voiceprint、不带内容的 /new）和 /bind 这句记成用户的一条、渠道层自己回的话（命令的回复、绑定、
     收不了的消息、没交给助手、按钮「接着做」「看看现在」、卡片答完的结果、P2P 文字里自己回的）记成助手的一条，都带 `data.command`
     （`assistant::command_input` / `command_reply`，只记日志、不叫醒大脑）；语音没发出去、合成不了这类提示记成说明（`channels::hint`，去掉外面的全角括号）。
     回复、渠道层回的话、推出去的助手主动说的，发没发成记回那条：`data.delivery[渠道 id] = {ok, error}`（`assistant::mark_delivered`；
