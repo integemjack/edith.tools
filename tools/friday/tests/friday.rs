@@ -3889,14 +3889,16 @@ fn sent_messages_follow_the_outcome(kind: &str) {
             json!({ "id": SESSION, "cwd": work, "working": working, "turn": { "id": "t1", "text": "做个登录页" }, "waiting": waiting });
         reply(link, &asked, json!([one]));
     };
-    let mut resident = None;
-    for _ in 0..2 {
+    // 机器慢时网关会多连一次：两种都来了才算
+    let (mut resident, mut gate) = (None, false);
+    while resident.is_none() || !gate {
         let mut link = brain.accept(15).expect("少了一条连接");
         let hello = link.handshake(json!({ "name": "EDITH", "version": "test" }));
         if hello["name"] == "friday" {
             resident_link(&mut link, json!([]));
             resident = Some(link);
         } else {
+            gate = true;
             let list = link.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
             reply(&mut link, &list, json!([]));
             let agents = link.wait_for(10, |message| message["method"] == "agents.list").unwrap();
