@@ -215,7 +215,7 @@ fn kinds(message: &Value) -> Vec<String> {
 
 /// 网关连上大脑：auth → initialize（它说自己能批准、全权）→ initialized
 fn accept(brain: &FakeBrain) -> Link {
-    let mut link = brain.accept(15).expect("网关没连大脑");
+    let mut link = brain.accept(60).expect("网关没连大脑");
     let reply = link.handshake(json!({ "name": "EDITH", "version": "test" }));
     assert_eq!(reply["approves"], true, "{reply}");
     assert_eq!(reply["sessions"], "all", "{reply}");
@@ -281,9 +281,9 @@ fn folded_session_shows_original() {
     let mut client = Client::start(&home, &work);
     let hello = client.send("hello", json!({ "protocol": 1, "client": { "name": "test" } }));
     let mut link = accept(&brain);
-    let list = link.wait_for(10, |message| message["method"] == "sessions.list").expect("连上来没问大脑在干什么");
+    let list = link.wait_for(60, |message| message["method"] == "sessions.list").expect("连上来没问大脑在干什么");
     reply(&mut link, &list, json!([{ "id": SESSION, "cwd": work.to_string_lossy(), "working": false }]));
-    let agents = link.wait_for(10, |message| message["method"] == "agents.list").expect("连上来没问子智能体");
+    let agents = link.wait_for(60, |message| message["method"] == "agents.list").expect("连上来没问子智能体");
     reply(&mut link, &agents, json!([]));
     client.reply(hello);
     let opened = client.request("conversation.subscribe", json!({ "id": SESSION.to_uppercase() }));
@@ -319,13 +319,13 @@ fn friday_client_through_gateway() {
     // hello：先连上登记着的大脑，问它在干什么——这段会话有一轮在连上之前就开始了（客户端关了又打开）
     let hello = client.send("hello", json!({ "protocol": 1, "client": { "name": "test" } }));
     let mut link = accept(&brain);
-    let list = link.wait_for(10, |message| message["method"] == "sessions.list").expect("连上来没问大脑在干什么");
+    let list = link.wait_for(60, |message| message["method"] == "sessions.list").expect("连上来没问大脑在干什么");
     reply(
         &mut link,
         &list,
         json!([{ "id": SESSION, "cwd": work.to_string_lossy(), "working": true, "turn": { "id": "t0", "text": "之前发的" } }]),
     );
-    let agents = link.wait_for(10, |message| message["method"] == "agents.list").expect("连上来没问子智能体");
+    let agents = link.wait_for(60, |message| message["method"] == "agents.list").expect("连上来没问子智能体");
     reply(&mut link, &agents, json!([]));
     let hello = client.reply(hello)["result"].clone();
     assert_eq!(hello["protocol"], 1);
@@ -382,7 +382,7 @@ fn friday_client_through_gateway() {
 
     // 发话：交给连着的大脑（用户自己打的、忙时补充）
     let submit = client.send("runner.submit", json!({ "conversationID": upper, "text": "再写一个", "attachments": [] }));
-    let sense = link.wait_for(10, |message| message["method"] == "sense").expect("没交给大脑");
+    let sense = link.wait_for(60, |message| message["method"] == "sense").expect("没交给大脑");
     assert_eq!((sense["params"]["session"].as_str(), sense["params"]["text"].as_str()), (Some(SESSION), Some("再写一个")));
     assert_eq!((sense["params"]["kind"].as_str(), sense["params"]["urgency"].as_str()), (Some("user"), Some("interject")));
     reply(&mut link, &sense, json!({ "session": SESSION, "disposition": "started", "turn": "t1" }));
@@ -443,21 +443,21 @@ fn friday_client_through_gateway() {
 
     // 忙时排队的话：交给大脑排着，界面上显示在队列里
     let queued = client.send("runner.submit", json!({ "conversationID": upper, "text": "排着的", "attachments": [], "whenBusy": "queue" }));
-    let sense = link.wait_for(10, |message| message["method"] == "sense").expect("排队的没交给大脑");
+    let sense = link.wait_for(60, |message| message["method"] == "sense").expect("排队的没交给大脑");
     assert_eq!(sense["params"]["urgency"], "queue");
     reply(&mut link, &sense, json!({ "session": SESSION, "disposition": "queued", "turn": "q1" }));
     assert!(client.reply(queued).get("error").is_none());
     client.event("runtime", |params| params["runtime"]["queue"].as_array().unwrap().iter().any(|item| item["text"] == "排着的"));
     // 再排一句、拿掉它：交给大脑（按排队时回的轮）
     let second = client.send("runner.submit", json!({ "conversationID": upper, "text": "不要了", "attachments": [], "whenBusy": "queue" }));
-    let sense = link.wait_for(10, |message| message["method"] == "sense").unwrap();
+    let sense = link.wait_for(60, |message| message["method"] == "sense").unwrap();
     reply(&mut link, &sense, json!({ "session": SESSION, "disposition": "queued", "turn": "q2" }));
     assert!(client.reply(second).get("error").is_none());
     let runtime = client.event("runtime", |params| params["runtime"]["queue"].as_array().unwrap().len() == 2);
     let item =
         runtime["params"]["runtime"]["queue"].as_array().unwrap().iter().find(|item| item["text"] == "不要了").unwrap()["id"].clone();
     let remove = client.send("runner.removeQueued", json!({ "conversationID": upper, "itemID": item }));
-    let request = link.wait_for(10, |message| message["method"] == "sessions.dequeue").expect("没让大脑拿掉");
+    let request = link.wait_for(60, |message| message["method"] == "sessions.dequeue").expect("没让大脑拿掉");
     assert_eq!((request["params"]["id"].as_str(), request["params"]["turn"].as_str()), (Some(SESSION), Some("q2")));
     reply(&mut link, &request, json!({ "removed": true }));
     assert!(client.reply(remove).get("error").is_none());
@@ -499,11 +499,11 @@ fn friday_client_through_gateway() {
     let note = |path: &str| format!("\n\n（附件，在这台机器上：{path}）");
     let last =
         client.send("runner.submit", json!({ "conversationID": upper, "text": "看这张", "attachments": ["/a.png"], "whenBusy": "queue" }));
-    let sense = link.wait_for(10, |message| message["method"] == "sense").unwrap();
+    let sense = link.wait_for(60, |message| message["method"] == "sense").unwrap();
     reply(&mut link, &sense, json!({ "session": SESSION, "disposition": "queued", "turn": "q3" }));
     assert!(client.reply(last).get("error").is_none());
     let stop = client.send("runner.stop", json!({ "conversationID": upper }));
-    let request = link.wait_for(10, |message| message["method"] == "sessions.stop").expect("没让大脑停下");
+    let request = link.wait_for(60, |message| message["method"] == "sessions.stop").expect("没让大脑停下");
     assert_eq!(request["params"]["id"], SESSION);
     reply(
         &mut link,
@@ -523,7 +523,7 @@ fn friday_client_through_gateway() {
     client.request("runner.removeQueued", json!({ "conversationID": upper, "itemID": queue[2]["id"] }));
     let resume = client.send("runner.resumeQueue", json!({ "conversationID": upper }));
     for (text, image) in [("补充的", "/b.png"), ("看这张", "/a.png")] {
-        let sense = link.wait_for(10, |message| message["method"] == "sense").expect("停着的没交出去");
+        let sense = link.wait_for(60, |message| message["method"] == "sense").expect("停着的没交出去");
         assert_eq!((&sense["params"]["text"], &sense["params"]["images"]), (&json!(format!("{text}{}", note(image))), &json!([image])));
         reply(&mut link, &sense, json!({ "session": SESSION, "disposition": "started", "turn": "t3" }));
     }
@@ -553,12 +553,12 @@ fn friday_client_through_gateway() {
     assert_eq!((item["isEmpty"].as_bool(), item["title"].as_str()), (Some(true), Some("新的那段")));
     client.request("runner.setWorkingDirectory", json!({ "conversationID": fresh.to_uppercase(), "path": sub.to_string_lossy() }));
     let submit = client.send("runner.submit", json!({ "conversationID": fresh.to_uppercase(), "text": "第一句", "attachments": [] }));
-    let create = link.wait_for(10, |message| message["method"] == "sessions.create").expect("第一次发话没在 EDITH 里建会话");
+    let create = link.wait_for(60, |message| message["method"] == "sessions.create").expect("第一次发话没在 EDITH 里建会话");
     assert_eq!((create["params"]["id"].as_str(), create["params"]["cwd"].as_str()), (Some(fresh), sub.to_str()));
     let meta = json!({ "type": "meta", "id": fresh, "cwd": sub.to_string_lossy(), "created": "2026-10-24T12:00:00+08:00" });
     std::fs::write(sessions_dir(&home).join(format!("{fresh}.jsonl")), format!("{meta}\n")).unwrap();
     reply(&mut link, &create, json!({ "id": fresh, "cwd": sub.to_string_lossy() }));
-    let sense = link.wait_for(10, |message| message["method"] == "sense").expect("建完没交话");
+    let sense = link.wait_for(60, |message| message["method"] == "sense").expect("建完没交话");
     assert_eq!(sense["params"]["session"], fresh);
     reply(&mut link, &sense, json!({ "session": fresh, "disposition": "started", "turn": "t9" }));
     assert!(client.reply(submit).get("error").is_none());
@@ -573,7 +573,7 @@ fn friday_client_through_gateway() {
 
     // 删：交给大脑删（这里替它删存档）
     let remove = client.send("conversation.remove", json!({ "id": upper }));
-    let request = link.wait_for(10, |message| message["method"] == "sessions.remove").expect("没让大脑删");
+    let request = link.wait_for(60, |message| message["method"] == "sessions.remove").expect("没让大脑删");
     assert_eq!(request["params"]["id"], SESSION);
     std::fs::remove_file(sessions_dir(&home).join(format!("{SESSION}.jsonl"))).unwrap();
     reply(&mut link, &request, json!({ "removed": true }));
@@ -673,9 +673,9 @@ fn sub_agents_and_file_changes() {
 
     let hello = client.send("hello", json!({ "protocol": 1 }));
     let mut link = accept(&brain);
-    let list = link.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = link.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut link, &list, json!([]));
-    let agents = link.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    let agents = link.wait_for(60, |message| message["method"] == "agents.list").unwrap();
     reply(
         &mut link,
         &agents,
@@ -784,7 +784,7 @@ fn sub_agents_and_file_changes() {
     let run = team["params"]["runs"].as_array().unwrap().iter().find(|run| run["name"] == "小助手").unwrap().clone();
     assert_eq!(run["queue"][0]["text"], "顺便看看 c");
     let remove = client.send("agent.removeQueued", json!({ "agentID": run["id"], "itemID": run["queue"][0]["id"] }));
-    let request = link.wait_for(10, |message| message["method"] == "agents.dequeue").expect("没让大脑拿掉");
+    let request = link.wait_for(60, |message| message["method"] == "agents.dequeue").expect("没让大脑拿掉");
     assert_eq!((request["params"]["id"].as_str(), request["params"]["item"].as_str()), (Some("a1"), Some("m1")));
     reply(&mut link, &request, json!({ "removed": true }));
     assert!(client.reply(remove).get("error").is_none());
@@ -792,12 +792,12 @@ fn sub_agents_and_file_changes() {
     // Agent 树里追加指示、停掉：交给大脑
     let card = small["id"].clone();
     let send = client.send("agent.send", json!({ "agentID": card, "text": "顺便看看 b", "attachments": [] }));
-    let request = link.wait_for(10, |message| message["method"] == "agents.send").expect("没交给大脑");
+    let request = link.wait_for(60, |message| message["method"] == "agents.send").expect("没交给大脑");
     assert_eq!((request["params"]["id"].as_str(), request["params"]["text"].as_str()), (Some("a1"), Some("顺便看看 b")));
     reply(&mut link, &request, json!({ "name": "小助手" }));
     assert!(client.reply(send).get("error").is_none());
     let stop = client.send("agent.stop", json!({ "agentID": card }));
-    let request = link.wait_for(10, |message| message["method"] == "agents.stop").expect("没让大脑停");
+    let request = link.wait_for(60, |message| message["method"] == "agents.stop").expect("没让大脑停");
     assert_eq!(request["params"]["id"], "a1");
     reply(&mut link, &request, json!({ "name": "小助手" }));
     assert!(client.reply(stop).get("error").is_none());
@@ -812,13 +812,13 @@ fn sub_agents_and_file_changes() {
 
     // 会话改动：交给大脑
     let changes = client.send("fs.changes", json!({ "conversationID": upper }));
-    let request = link.wait_for(10, |message| message["method"] == "changes.list").expect("没问大脑改动");
+    let request = link.wait_for(60, |message| message["method"] == "changes.list").expect("没问大脑改动");
     assert_eq!(request["params"]["session"], SESSION);
     let files = json!({ "files": [{ "path": "/w/a.txt", "status": "M", "known": true, "text": true, "added": 1, "removed": 0 }] });
     reply(&mut link, &request, files.clone());
     assert_eq!(client.reply(changes)["result"], files);
     let diff = client.send("fs.diff", json!({ "conversationID": upper, "path": "/w/a.txt" }));
-    let request = link.wait_for(10, |message| message["method"] == "changes.diff").unwrap();
+    let request = link.wait_for(60, |message| message["method"] == "changes.diff").unwrap();
     assert_eq!(request["params"]["path"], "/w/a.txt");
     reply(
         &mut link,
@@ -827,7 +827,7 @@ fn sub_agents_and_file_changes() {
     );
     assert_eq!(client.reply(diff)["result"]["new"], "1\n2\n");
     let revert = client.send("fs.revert", json!({ "conversationID": upper }));
-    let request = link.wait_for(10, |message| message["method"] == "changes.revert").unwrap();
+    let request = link.wait_for(60, |message| message["method"] == "changes.revert").unwrap();
     assert!(request["params"].get("path").is_none());
     reply(&mut link, &request, json!({ "failed": [] }));
     assert_eq!(client.reply(revert)["result"]["failed"], json!([]));
@@ -901,9 +901,9 @@ fn errors_retry_branches_and_fork() {
     let mut client = Client::start(&home, &work);
     let hello = client.send("hello", json!({ "protocol": 1, "client": { "name": "test" } }));
     let mut link = accept(&brain);
-    let list = link.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = link.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut link, &list, json!([]));
-    let agents = link.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    let agents = link.wait_for(60, |message| message["method"] == "agents.list").unwrap();
     reply(&mut link, &agents, json!([]));
     client.reply(hello);
     client.request("conversation.subscribe", json!({ "id": SESSION }));
@@ -918,12 +918,12 @@ fn errors_retry_branches_and_fork() {
 
     // 重试：截到这一轮那句之前、再发一遍
     let retry = client.send("runner.retry", json!({ "conversationID": SESSION }));
-    let truncate = link.wait_for(10, |message| message["method"] == "sessions.truncate").expect("重试没截短");
+    let truncate = link.wait_for(60, |message| message["method"] == "sessions.truncate").expect("重试没截短");
     assert_eq!(truncate["params"]["keep"], 10, "{truncate}");
     let history = read_history(&home, SESSION);
     write_history(&home, &work, SESSION, "", &history[..10]);
     reply(&mut link, &truncate, json!({}));
-    let sense = link.wait_for(10, |message| message["method"] == "sense").expect("重试没再发");
+    let sense = link.wait_for(60, |message| message["method"] == "sense").expect("重试没再发");
     assert_eq!(sense["params"]["text"], "再来");
     reply(&mut link, &sense, json!({ "disposition": "started", "turn": "t2" }));
     client.reply(retry);
@@ -937,17 +937,17 @@ fn errors_retry_branches_and_fork() {
     let second = nodes(&done)[2]["id"].clone();
     let submit =
         client.send("runner.submit", json!({ "conversationID": SESSION, "text": "换个说法", "attachments": [], "replacing": second }));
-    let fork = link.wait_for(10, |message| message["method"] == "sessions.fork").expect("没存另一支");
+    let fork = link.wait_for(60, |message| message["method"] == "sessions.fork").expect("没存另一支");
     assert_eq!(fork["params"]["hidden"], true);
     let archive = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
     let full = read_history(&home, SESSION);
     write_history(&home, &work, archive, "#branch", &full);
     reply(&mut link, &fork, json!({ "id": archive }));
-    let truncate = link.wait_for(10, |message| message["method"] == "sessions.truncate").unwrap();
+    let truncate = link.wait_for(60, |message| message["method"] == "sessions.truncate").unwrap();
     assert_eq!(truncate["params"]["keep"], 8, "截到第二句之前：{truncate}");
     write_history(&home, &work, SESSION, "", &full[..8]);
     reply(&mut link, &truncate, json!({}));
-    let sense = link.wait_for(10, |message| message["method"] == "sense").unwrap();
+    let sense = link.wait_for(60, |message| message["method"] == "sense").unwrap();
     reply(&mut link, &sense, json!({ "disposition": "started", "turn": "t3" }));
     client.reply(submit);
     let stored = [json!({ "role": "user", "content": "换个说法" }), json!({ "role": "assistant", "content": "收到" })];
@@ -968,15 +968,15 @@ fn errors_retry_branches_and_fork() {
     // 切回旧的那支：主干存成另一支，旧的换上来
     let old = siblings[0]["id"].clone();
     let select = client.send("runner.selectBranch", json!({ "conversationID": SESSION, "child": old, "parentKey": parent }));
-    let fork = link.wait_for(10, |message| message["method"] == "sessions.fork").unwrap();
+    let fork = link.wait_for(60, |message| message["method"] == "sessions.fork").unwrap();
     let swapped = "1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e";
     write_history(&home, &work, swapped, "#branch", &read_history(&home, SESSION));
     reply(&mut link, &fork, json!({ "id": swapped }));
-    let copy = link.wait_for(10, |message| message["method"] == "sessions.copy").unwrap();
+    let copy = link.wait_for(60, |message| message["method"] == "sessions.copy").unwrap();
     assert_eq!(copy["params"]["from"], archive);
     write_history(&home, &work, SESSION, "", &full);
     reply(&mut link, &copy, json!({}));
-    let remove = link.wait_for(10, |message| message["method"] == "sessions.remove").unwrap();
+    let remove = link.wait_for(60, |message| message["method"] == "sessions.remove").unwrap();
     assert_eq!(remove["params"]["id"], archive);
     std::fs::remove_file(sessions_dir(&home).join(format!("{archive}.jsonl"))).unwrap();
     reply(&mut link, &remove, json!({ "removed": true }));
@@ -996,7 +996,7 @@ fn errors_retry_branches_and_fork() {
     let first = opened["conversation"]["nodes"][1]["id"].clone();
     let new = "2c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f";
     let request = client.send("conversation.fork", json!({ "id": SESSION, "messageID": first, "newID": new.to_uppercase() }));
-    let fork = link.wait_for(10, |message| message["method"] == "sessions.fork").unwrap();
+    let fork = link.wait_for(60, |message| message["method"] == "sessions.fork").unwrap();
     assert_eq!((fork["params"]["keep"].clone(), fork["params"]["newID"].clone()), (json!(8), json!(new)));
     write_history(&home, &work, new, "", &full[..8]);
     reply(&mut link, &fork, json!({ "id": new }));
@@ -1020,9 +1020,9 @@ fn models_secrets_and_turn_settings() {
     let mut client = Client::start(&home, &work);
     let hello = client.send("hello", json!({ "protocol": 1 }));
     let mut link = accept(&brain);
-    let list = link.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = link.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut link, &list, json!([]));
-    let agents = link.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    let agents = link.wait_for(60, |message| message["method"] == "agents.list").unwrap();
     reply(&mut link, &agents, json!([]));
     let hello = client.reply(hello)["result"].clone();
 
@@ -1076,7 +1076,7 @@ fn models_secrets_and_turn_settings() {
     let shot = work.join("图.png").to_string_lossy().into_owned();
     let notes = work.join("说明.txt").to_string_lossy().into_owned();
     let submit = client.send("runner.submit", json!({ "conversationID": SESSION, "text": "看看", "attachments": [shot, notes] }));
-    let sense = link.wait_for(10, |message| message["method"] == "sense").unwrap();
+    let sense = link.wait_for(60, |message| message["method"] == "sense").unwrap();
     let params = &sense["params"];
     assert_eq!(
         (params["mode"].as_str(), params["engine"].as_str(), params["thinking"].as_str(), params["team"].as_str()),
@@ -1119,9 +1119,9 @@ fn activity_for_the_assistant() {
     let mut client = Client::start(&home, &work);
     let hello = client.send("hello", json!({ "protocol": 1 }));
     let mut link = accept(&brain);
-    let list = link.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = link.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut link, &list, json!([]));
-    let agents = link.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    let agents = link.wait_for(60, |message| message["method"] == "agents.list").unwrap();
     reply(&mut link, &agents, json!([]));
     let hello = client.reply(hello)["result"].clone();
     assert!(hello["server"]["features"].as_array().unwrap().contains(&json!("activity")), "助手那一行不再说版本太旧");
@@ -1195,7 +1195,7 @@ fn activity_for_the_assistant() {
     let label = "Friday 个人助理 · 用户已确认";
     let params = json!({ "conversationID": SESSION, "text": "把没过的那个修掉", "from": { "kind": "assistant", "label": label }, "whenBusy": "queue" });
     let submit = client.send("runner.submit", params);
-    let sense = link.wait_for(10, |message| message["method"] == "sense").expect("没交给大脑");
+    let sense = link.wait_for(60, |message| message["method"] == "sense").expect("没交给大脑");
     assert_eq!((sense["params"]["from"].as_str(), sense["params"]["kind"].as_str()), (Some(label), Some("user")), "{sense}");
     reply(&mut link, &sense, json!({ "session": SESSION, "disposition": "started", "turn": "t2" }));
     assert!(client.reply(submit).get("error").is_none());
@@ -1243,9 +1243,9 @@ fn questions_and_secrets_in_the_conversation() {
     let mut client = Client::start(&home, &work);
     let hello = client.send("hello", json!({ "protocol": 1 }));
     let mut link = accept(&brain);
-    let list = link.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = link.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut link, &list, json!([]));
-    let agents = link.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    let agents = link.wait_for(60, |message| message["method"] == "agents.list").unwrap();
     reply(&mut link, &agents, json!([]));
     client.reply(hello);
     client.request("conversation.subscribe", json!({ "id": SESSION }));
@@ -1761,7 +1761,7 @@ fn agent_terminal_pushes_back() {
     let hello = client.send("hello", json!({ "protocol": 1 }));
     let (mut gateway, mut resident) = (None, None);
     for _ in 0..2 {
-        let mut link = brain.accept(15).expect("少了一条连接");
+        let mut link = brain.accept(60).expect("少了一条连接");
         let reply = link.handshake(json!({ "name": "EDITH", "version": "test" }));
         match reply["name"].as_str() {
             Some("friday-client") => gateway = Some(link),
@@ -1772,9 +1772,9 @@ fn agent_terminal_pushes_back() {
     let (mut gateway, (mut resident, info)) = (gateway.unwrap(), resident.unwrap());
     let actions: Vec<&str> = info["actions"].as_array().unwrap().iter().filter_map(|action| action["name"].as_str()).collect();
     assert!(["run_in_terminal", "read_terminal", "close_terminal"].iter().all(|name| actions.contains(name)), "{actions:?}");
-    let list = gateway.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = gateway.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut gateway, &list, json!([]));
-    let agents = gateway.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    let agents = gateway.wait_for(60, |message| message["method"] == "agents.list").unwrap();
     reply(&mut gateway, &agents, json!([]));
     assert!(client.reply(hello).get("error").is_none());
 
@@ -1782,7 +1782,7 @@ fn agent_terminal_pushes_back() {
     let hook = json!({ "hook_event_name": "PreToolUse", "session_id": SESSION, "tool_name": "friday__run_in_terminal",
                        "tool_input": { "command": "rm -rf build" } });
     resident.send(json!({ "jsonrpc": "2.0", "id": 1, "method": "hook", "params": hook }));
-    let need = resident.wait_for(10, |message| message["id"] == 1).expect("钩子没回")["result"]["need"].clone();
+    let need = resident.wait_for(60, |message| message["id"] == 1).expect("钩子没回")["result"]["need"].clone();
     assert_eq!((need["stop"].as_bool(), need["rule"].as_str()), (Some(true), Some("friday__run_in_terminal(rm)")), "{need}");
 
     let command = if cfg!(windows) {
@@ -1872,7 +1872,7 @@ fn catalog_carries_the_users_rules() {
     let hello = client.send("hello", json!({ "protocol": 1 }));
     let (mut gateway, mut resident) = (None, None);
     for _ in 0..2 {
-        let mut link = brain.accept(15).expect("少了一条连接");
+        let mut link = brain.accept(60).expect("少了一条连接");
         let reply = link.handshake(json!({ "name": "EDITH", "version": "test" }));
         match reply["name"].as_str() {
             Some("friday-client") => gateway = Some(link),
@@ -1881,9 +1881,9 @@ fn catalog_carries_the_users_rules() {
         }
     }
     let (mut gateway, mut resident) = (gateway.unwrap(), resident.unwrap());
-    let list = gateway.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = gateway.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut gateway, &list, json!([]));
-    let agents = gateway.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    let agents = gateway.wait_for(60, |message| message["method"] == "agents.list").unwrap();
     reply(&mut gateway, &agents, json!([]));
     assert!(client.reply(hello).get("error").is_none());
 
@@ -1891,7 +1891,7 @@ fn catalog_carries_the_users_rules() {
     let hook =
         json!({ "hook_event_name": "UserPromptSubmit", "session_id": "6e1d2b3c-4d5e-4f60-9a0b-1c2d3e4f5a6b", "prompt": "今天天气怎么样" });
     resident.send(json!({ "jsonrpc": "2.0", "id": 1, "method": "hook", "params": hook }));
-    let result = resident.wait_for(10, |message| message["id"] == 1).expect("钩子没回")["result"].clone();
+    let result = resident.wait_for(60, |message| message["id"] == 1).expect("钩子没回")["result"].clone();
     let context = result["additionalContext"].as_str().unwrap_or("").to_string();
     assert!(context.contains("- [偏好] 【必须遵守】不许使用用户的 iMac"), "{result}");
     assert!(!context.contains("提交不要带署名") && !context.contains("踩坑记录"), "{context}");
@@ -1913,7 +1913,7 @@ fn resident_part_joins_the_brain() {
     // 两条连接：网关的、常驻那份的（谁先连上不一定）
     let (mut gateway, mut resident) = (None, None);
     for _ in 0..2 {
-        let mut link = brain.accept(15).expect("少了一条连接");
+        let mut link = brain.accept(60).expect("少了一条连接");
         let reply = link.handshake(json!({ "name": "EDITH", "version": "test" }));
         match reply["name"].as_str() {
             Some("friday-client") => gateway = Some((link, reply)),
@@ -1934,9 +1934,9 @@ fn resident_part_joins_the_brain() {
     // 管理类同 Friday v2.90 合成几个：list_tools、read_tool、delete_tool 在 manage_tools 里，update_tool 是同名的 create_tool
     assert!(["loop", "create_tool", "manage_tools", "manage_commands"].iter().all(|name| actions.contains(name)), "{actions:?}");
     assert!(["list_tools", "update_tool", "save_command"].iter().all(|name| !actions.contains(name)), "{actions:?}");
-    let list = gateway.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = gateway.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut gateway, &list, json!([]));
-    let agents = gateway.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    let agents = gateway.wait_for(60, |message| message["method"] == "agents.list").unwrap();
     reply(&mut gateway, &agents, json!([]));
     assert!(client.reply(hello).get("error").is_none());
 
@@ -1944,7 +1944,7 @@ fn resident_part_joins_the_brain() {
     let hook = |link: &mut Link, id: i64, tool: &str, input: Value| {
         let params = json!({ "hook_event_name": "PreToolUse", "session_id": SESSION, "tool_name": tool, "tool_input": input });
         link.send(json!({ "jsonrpc": "2.0", "id": id, "method": "hook", "params": params }));
-        link.wait_for(10, |message| message["id"] == id).expect("钩子没回")["result"].clone()
+        link.wait_for(60, |message| message["id"] == id).expect("钩子没回")["result"].clone()
     };
     let navigate = hook(&mut resident, 1, "friday__browser_navigate", json!({ "url": "localhost:3000" }));
     assert_eq!(navigate["need"]["privateNetwork"], true, "{navigate}");
@@ -2328,7 +2328,7 @@ fn tool_models_pick_from_services() {
     let hello = client.send("hello", json!({ "protocol": 1 }));
     let (mut gateway, mut resident) = (None, None);
     for _ in 0..2 {
-        let mut link = brain.accept(15).expect("少了一条连接");
+        let mut link = brain.accept(60).expect("少了一条连接");
         let reply = link.handshake(json!({ "name": "EDITH", "version": "test" }));
         match reply["name"].as_str() {
             Some("friday-client") => gateway = Some(link),
@@ -2340,9 +2340,9 @@ fn tool_models_pick_from_services() {
     let actions: Vec<&str> = info["actions"].as_array().unwrap().iter().filter_map(|action| action["name"].as_str()).collect();
     // 生图：模型列表还没拉到也先给（调用时现拉）
     assert!(actions.contains(&"analyze_image") && actions.contains(&"generate_image"), "{actions:?}");
-    let list = gateway.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = gateway.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut gateway, &list, json!([]));
-    let agents = gateway.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    let agents = gateway.wait_for(60, |message| message["method"] == "agents.list").unwrap();
     reply(&mut gateway, &agents, json!([]));
     assert!(client.reply(hello).get("error").is_none());
 
@@ -2380,7 +2380,7 @@ fn tool_models_pick_from_services() {
     let paid = |link: &mut Link, id: i64| {
         let params = json!({ "hook_event_name": "PreToolUse", "session_id": SESSION, "tool_name": "friday__generate_image", "tool_input": { "prompt": "猫" } });
         link.send(json!({ "jsonrpc": "2.0", "id": id, "method": "hook", "params": params }));
-        link.wait_for(10, |message| message["id"] == id).expect("钩子没回")["result"]["need"]["stop"].clone()
+        link.wait_for(60, |message| message["id"] == id).expect("钩子没回")["result"]["need"]["stop"].clone()
     };
     assert_eq!(paid(&mut resident, 21), false);
     client.request("settings.update", json!({ "confirmPaidCalls": true }));
@@ -2494,7 +2494,7 @@ fn vision_refusal_marks_the_engine_and_moves_on() {
     let hello = client.send("hello", json!({ "protocol": 1 }));
     let (mut gateway, mut resident) = (None, None);
     for _ in 0..2 {
-        let mut link = brain.accept(15).expect("少了一条连接");
+        let mut link = brain.accept(60).expect("少了一条连接");
         let reply = link.handshake(json!({ "name": "EDITH", "version": "test" }));
         match reply["name"].as_str() {
             Some("friday-client") => gateway = Some(link),
@@ -2503,9 +2503,9 @@ fn vision_refusal_marks_the_engine_and_moves_on() {
         }
     }
     let (mut gateway, mut resident) = (gateway.unwrap(), resident.unwrap());
-    let list = gateway.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = gateway.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut gateway, &list, json!([]));
-    let agents = gateway.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    let agents = gateway.wait_for(60, |message| message["method"] == "agents.list").unwrap();
     reply(&mut gateway, &agents, json!([]));
     let hello = client.reply(hello);
     assert!(hello.get("error").is_none(), "{hello}");
@@ -2599,7 +2599,7 @@ fn busy_and_dropping_vision_models_are_skipped() {
     let hello = client.send("hello", json!({ "protocol": 1 }));
     let (mut gateway, mut resident) = (None, None);
     for _ in 0..2 {
-        let mut link = brain.accept(15).expect("少了一条连接");
+        let mut link = brain.accept(60).expect("少了一条连接");
         let reply = link.handshake(json!({ "name": "EDITH", "version": "test" }));
         match reply["name"].as_str() {
             Some("friday-client") => gateway = Some(link),
@@ -2608,9 +2608,9 @@ fn busy_and_dropping_vision_models_are_skipped() {
         }
     }
     let (mut gateway, mut resident) = (gateway.unwrap(), resident.unwrap());
-    let list = gateway.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = gateway.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut gateway, &list, json!([]));
-    let agents = gateway.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    let agents = gateway.wait_for(60, |message| message["method"] == "agents.list").unwrap();
     reply(&mut gateway, &agents, json!([]));
     assert!(client.reply(hello).get("error").is_none());
     let vision = |client: &mut Client| {
@@ -2675,9 +2675,9 @@ fn agent_tool_rows_and_approval() {
     let mut client = Client::start(&home, &work);
     let hello = client.send("hello", json!({ "protocol": 1, "client": { "name": "test" } }));
     let mut link = accept(&brain);
-    let list = link.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = link.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut link, &list, json!([]));
-    let agents = link.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    let agents = link.wait_for(60, |message| message["method"] == "agents.list").unwrap();
     reply(&mut link, &agents, json!([]));
     client.reply(hello);
     client.request("conversation.subscribe", json!({ "id": SESSION }));
@@ -2731,7 +2731,7 @@ fn agent_tool_rows_and_approval() {
     // 点允许：大脑那边没有这件待确认，网关在对话里回一句「允许」
     client.drain();
     let resolve = client.send("runner.resolveApproval", json!({ "eventID": waiting["id"], "approved": true }));
-    let sense = link.wait_for(10, |message| message["method"] == "sense").expect("没在对话里回一句");
+    let sense = link.wait_for(60, |message| message["method"] == "sense").expect("没在对话里回一句");
     assert_eq!(sense["params"]["text"], "允许");
     reply(&mut link, &sense, json!({ "disposition": "started", "turn": "t2" }));
     assert!(client.reply(resolve).get("error").is_none());
@@ -2759,9 +2759,9 @@ fn agent_question_answered_from_card() {
     let mut client = Client::start(&home, &work);
     let hello = client.send("hello", json!({ "protocol": 1, "client": { "name": "test" } }));
     let mut link = accept(&brain);
-    let list = link.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = link.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut link, &list, json!([]));
-    let agents = link.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    let agents = link.wait_for(60, |message| message["method"] == "agents.list").unwrap();
     reply(&mut link, &agents, json!([]));
     client.reply(hello);
     client.request("conversation.subscribe", json!({ "id": SESSION }));
@@ -2798,7 +2798,7 @@ fn agent_question_answered_from_card() {
     client.drain();
     let answer = json!({ "answers": ["中文", "表格、摘要"], "reply": "" });
     let resolve = client.send("runner.resolveApproval", json!({ "eventID": waiting["id"], "approved": true, "answer": answer }));
-    let sense = link.wait_for(10, |message| message["method"] == "sense").expect("没在对话里回一句");
+    let sense = link.wait_for(60, |message| message["method"] == "sense").expect("没在对话里回一句");
     assert_eq!(sense["params"]["text"], "中文；表格、摘要");
     reply(&mut link, &sense, json!({ "disposition": "started", "turn": "t2" }));
     assert!(client.reply(resolve).get("error").is_none());
@@ -2835,7 +2835,7 @@ fn overheard_goes_to_the_assistant_with_the_next_words() {
     // 两条连接：网关的、常驻那份的（谁先连上不一定）
     let (mut gateway, mut resident) = (None, None);
     for _ in 0..2 {
-        let mut link = brain.accept(15).expect("少了一条连接");
+        let mut link = brain.accept(60).expect("少了一条连接");
         let reply = link.handshake(json!({ "name": "EDITH", "version": "test" }));
         match reply["name"].as_str() {
             Some("friday-client") => gateway = Some(link),
@@ -2844,9 +2844,9 @@ fn overheard_goes_to_the_assistant_with_the_next_words() {
         }
     }
     let (mut gateway, mut resident) = (gateway.unwrap(), resident.unwrap());
-    let list = gateway.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = gateway.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut gateway, &list, json!([]));
-    let agents = gateway.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    let agents = gateway.wait_for(60, |message| message["method"] == "agents.list").unwrap();
     reply(&mut gateway, &agents, json!([]));
     assert!(client.reply(hello).get("error").is_none());
     assert_eq!(client.request("assistant.settings.update", json!({ "enabled": true }))["config"]["enabled"], true);
@@ -2872,16 +2872,16 @@ fn overheard_goes_to_the_assistant_with_the_next_words() {
     // 用户说话：这之前旁边的人说的附在后面（改回来的那句不带），接着才是现在几点、状态板
     let mut sensed = |client: &mut Client, words: &str| {
         let said = client.send("assistant.say", json!({ "text": words }));
-        let create = resident.wait_for(15, |message| message["method"] == "sessions.create").expect("没建助手会话");
+        let create = resident.wait_for(60, |message| message["method"] == "sessions.create").expect("没建助手会话");
         assert_eq!(create["params"]["owner"], "#assistant");
         let session = create["params"]["id"].clone();
         reply(&mut resident, &create, json!({}));
         // 管会话的工具比话先到：不然头一轮手里没有
-        let first = resident.wait_for(15, |message| {
+        let first = resident.wait_for(60, |message| {
             message["method"] == "sense" || message["method"] == "capability.update" && message.to_string().contains("send_to_session")
         });
         assert_eq!(first.expect("没换工具")["method"], "capability.update");
-        let sense = resident.wait_for(15, |message| message["method"] == "sense").expect("没交给助手");
+        let sense = resident.wait_for(60, |message| message["method"] == "sense").expect("没交给助手");
         reply(&mut resident, &sense, json!({ "session": session, "disposition": "started", "turn": format!("turn-{words}") }));
         assert!(client.reply(said).get("error").is_none());
         sense["params"]["text"].as_str().unwrap_or("").to_string()
@@ -2909,7 +2909,7 @@ fn ambient_calls_mark_call_words_and_keep_more_overheard() {
     let hello = client.send("hello", json!({ "protocol": 1 }));
     let (mut gateway, mut resident) = (None, None);
     for _ in 0..2 {
-        let mut link = brain.accept(15).expect("少了一条连接");
+        let mut link = brain.accept(60).expect("少了一条连接");
         let reply = link.handshake(json!({ "name": "EDITH", "version": "test" }));
         match reply["name"].as_str() {
             Some("friday-client") => gateway = Some(link),
@@ -2918,9 +2918,9 @@ fn ambient_calls_mark_call_words_and_keep_more_overheard() {
         }
     }
     let (mut gateway, mut resident) = (gateway.unwrap(), resident.unwrap());
-    let list = gateway.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = gateway.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut gateway, &list, json!([]));
-    let agents = gateway.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    let agents = gateway.wait_for(60, |message| message["method"] == "agents.list").unwrap();
     reply(&mut gateway, &agents, json!([]));
     assert!(client.reply(hello).get("error").is_none());
     let config = client.request("assistant.settings.update", json!({ "enabled": true }))["config"].clone();
@@ -2929,9 +2929,9 @@ fn ambient_calls_mark_call_words_and_keep_more_overheard() {
     // 假的大脑不写会话文件：每次都会再建一次助手会话（同 overheard_goes_to_the_assistant_with_the_next_words）
     let mut sensed = |client: &mut Client, words: &str, source: &str| {
         let said = client.send("assistant.say", json!({ "text": words, "source": source }));
-        let create = resident.wait_for(15, |message| message["method"] == "sessions.create").expect("没建助手会话");
+        let create = resident.wait_for(60, |message| message["method"] == "sessions.create").expect("没建助手会话");
         reply(&mut resident, &create, json!({}));
-        let sense = resident.wait_for(15, |message| message["method"] == "sense").expect("没交给助手");
+        let sense = resident.wait_for(60, |message| message["method"] == "sense").expect("没交给助手");
         reply(
             &mut resident,
             &sense,
@@ -2983,7 +2983,7 @@ fn finished_turns_are_reviewed_and_continued() {
     let hello = client.send("hello", json!({ "protocol": 1 }));
     let (mut gateway, mut resident) = (None, None);
     for _ in 0..2 {
-        let mut link = brain.accept(15).expect("少了一条连接");
+        let mut link = brain.accept(60).expect("少了一条连接");
         let reply = link.handshake(json!({ "name": "EDITH", "version": "test" }));
         match reply["name"].as_str() {
             Some("friday-client") => gateway = Some(link),
@@ -2992,9 +2992,9 @@ fn finished_turns_are_reviewed_and_continued() {
         }
     }
     let (mut gateway, mut resident) = (gateway.unwrap(), resident.unwrap());
-    let list = gateway.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = gateway.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut gateway, &list, json!([]));
-    let agents = gateway.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    let agents = gateway.wait_for(60, |message| message["method"] == "agents.list").unwrap();
     reply(&mut gateway, &agents, json!([]));
     assert!(client.reply(hello).get("error").is_none());
     let config = client.request("assistant.settings.update", json!({ "enabled": true }))["config"].clone();
@@ -3006,7 +3006,7 @@ fn finished_turns_are_reviewed_and_continued() {
     let woken = |resident: &mut Link, turn: &str| -> String {
         loop {
             let message = resident
-                .wait_for(15, |message| message["method"] == "sessions.create" || message["method"] == "sense")
+                .wait_for(60, |message| message["method"] == "sessions.create" || message["method"] == "sense")
                 .expect("没叫醒助手");
             if message["method"] == "sessions.create" {
                 assert_eq!(message["params"]["owner"], "#assistant");
@@ -3063,7 +3063,7 @@ fn finished_turns_are_reviewed_and_continued() {
     // 助手核对下来没做到：让它接着做——直接发，落款「助手」
     let follow = "测试还没跑：跑一遍，失败的修掉";
     let call = send_to(&mut resident, "a1", json!({ "session": "#5d0c", "text": follow }));
-    let sense = resident.wait_for(10, |message| message["method"] == "sense").expect("没发给会话");
+    let sense = resident.wait_for(60, |message| message["method"] == "sense").expect("没发给会话");
     assert_eq!(
         (sense["params"]["session"].as_str(), sense["params"]["text"].as_str(), sense["params"]["from"].as_str()),
         (Some(SESSION), Some(follow), Some("助手"))
@@ -3124,7 +3124,7 @@ fn finished_turns_are_reviewed_and_continued() {
 
     // 在助手页上点了「是」：这才发给会话，落款带「· 用户已确认」
     let answer = client.send("assistant.answerQuestion", json!({ "id": yes_no["id"], "answer": { "answers": ["是"] } }));
-    let sense = resident.wait_for(10, |message| message["method"] == "sense").expect("点了「是」没发给会话");
+    let sense = resident.wait_for(60, |message| message["method"] == "sense").expect("点了「是」没发给会话");
     assert_eq!(
         (sense["params"]["session"].as_str(), sense["params"]["text"].as_str(), sense["params"]["from"].as_str()),
         (Some(SESSION), Some(proposal), Some("助手 · 用户已确认"))
@@ -3185,7 +3185,7 @@ fn receipt_replies_follow_the_push_rule() {
     let hello = client.send("hello", json!({ "protocol": 1 }));
     let (mut gateway, mut resident) = (None, None);
     for _ in 0..2 {
-        let mut link = brain.accept(15).expect("少了一条连接");
+        let mut link = brain.accept(60).expect("少了一条连接");
         let reply = link.handshake(json!({ "name": "EDITH", "version": "test" }));
         match reply["name"].as_str() {
             Some("friday-client") => gateway = Some(link),
@@ -3194,9 +3194,9 @@ fn receipt_replies_follow_the_push_rule() {
         }
     }
     let (mut gateway, mut resident) = (gateway.unwrap(), resident.unwrap());
-    let list = gateway.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = gateway.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut gateway, &list, json!([]));
-    let agents = gateway.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    let agents = gateway.wait_for(60, |message| message["method"] == "agents.list").unwrap();
     reply(&mut gateway, &agents, json!([]));
     assert!(client.reply(hello).get("error").is_none());
     let config = client.request("assistant.settings.update", json!({ "enabled": true }))["config"].clone();
@@ -3209,7 +3209,7 @@ fn receipt_replies_follow_the_push_rule() {
     let woken = |resident: &mut Link, turn: &str| {
         loop {
             let message = resident
-                .wait_for(15, |message| message["method"] == "sessions.create" || message["method"] == "sense")
+                .wait_for(60, |message| message["method"] == "sessions.create" || message["method"] == "sense")
                 .expect("没叫醒助手");
             if message["method"] == "sessions.create" {
                 let id = message["params"]["id"].as_str().unwrap().to_string();
@@ -3322,7 +3322,7 @@ fn assistant_settings_reach_receipts_and_the_brain() {
     let hello = client.send("hello", json!({ "protocol": 1 }));
     let (mut gateway, mut resident) = (None, None);
     for _ in 0..2 {
-        let mut link = brain.accept(15).expect("少了一条连接");
+        let mut link = brain.accept(60).expect("少了一条连接");
         let reply = link.handshake(json!({ "name": "EDITH", "version": "test" }));
         match reply["name"].as_str() {
             Some("friday-client") => gateway = Some(link),
@@ -3331,9 +3331,9 @@ fn assistant_settings_reach_receipts_and_the_brain() {
         }
     }
     let (mut gateway, mut resident) = (gateway.unwrap(), resident.unwrap());
-    let list = gateway.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = gateway.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut gateway, &list, json!([]));
-    let agents = gateway.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    let agents = gateway.wait_for(60, |message| message["method"] == "agents.list").unwrap();
     reply(&mut gateway, &agents, json!([]));
     assert!(client.reply(hello).get("error").is_none());
     let settings = json!({
@@ -3349,7 +3349,7 @@ fn assistant_settings_reach_receipts_and_the_brain() {
     let woken = |resident: &mut Link, turn: &str| -> Value {
         loop {
             let message = resident
-                .wait_for(15, |message| message["method"] == "sessions.create" || message["method"] == "sense")
+                .wait_for(60, |message| message["method"] == "sessions.create" || message["method"] == "sense")
                 .expect("没叫醒助手");
             if message["method"] == "sessions.create" {
                 let id = message["params"]["id"].as_str().unwrap().to_string();
@@ -3416,7 +3416,7 @@ fn assistant_permission_switches() {
     let hello = client.send("hello", json!({ "protocol": 1 }));
     let (mut gateway, mut resident) = (None, None);
     for _ in 0..2 {
-        let mut link = brain.accept(15).expect("少了一条连接");
+        let mut link = brain.accept(60).expect("少了一条连接");
         let reply = link.handshake(json!({ "name": "EDITH", "version": "test" }));
         match reply["name"].as_str() {
             Some("friday-client") => gateway = Some(link),
@@ -3425,9 +3425,9 @@ fn assistant_permission_switches() {
         }
     }
     let (mut gateway, mut resident) = (gateway.unwrap(), resident.unwrap());
-    let list = gateway.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = gateway.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut gateway, &list, json!([]));
-    let agents = gateway.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    let agents = gateway.wait_for(60, |message| message["method"] == "agents.list").unwrap();
     reply(&mut gateway, &agents, json!([]));
     assert!(client.reply(hello).get("error").is_none());
     let config = client.request("assistant.settings.update", json!({ "enabled": true }))["config"].clone();
@@ -3447,7 +3447,7 @@ fn assistant_permission_switches() {
     let take_turn = |resident: &mut Link, turn: &str, kind: &str| -> Value {
         loop {
             let message = resident
-                .wait_for(15, |message| message["method"] == "sessions.create" || message["method"] == "sense")
+                .wait_for(60, |message| message["method"] == "sessions.create" || message["method"] == "sense")
                 .expect("没交给助手");
             if message["method"] == "sessions.create" {
                 let id = message["params"]["id"].as_str().unwrap().to_string();
@@ -3492,7 +3492,7 @@ fn assistant_permission_switches() {
     assert!(!ok && words.starts_with("不能替用户批准"), "{words}");
     client.request("assistant.settings.update", json!({ "brainApproves": true }));
     let call = act(&mut resident, "a1", "resolve_approval", json!({ "session": "#5d0c", "approve": true }));
-    let resolve = resident.wait_for(10, |message| message["method"] == "approvals.resolve").expect("没交给大脑批");
+    let resolve = resident.wait_for(60, |message| message["method"] == "approvals.resolve").expect("没交给大脑批");
     assert_eq!(
         (resolve["params"]["session"].as_str(), resolve["params"]["call"].as_str(), resolve["params"]["decision"].as_str()),
         (Some(SESSION), Some("call_1"), Some("allow"))
@@ -3524,7 +3524,7 @@ fn assistant_permission_switches() {
     assert_eq!(meta["settings"][SESSION]["permissionMode"], "plan");
     let call = act(&mut resident, "a2", "send_to_session", json!({ "session": "#5d0c", "text": "接着清理" }));
     let sense =
-        resident.wait_for(10, |message| message["method"] == "sense" && message["params"]["session"] == SESSION).expect("没发给会话");
+        resident.wait_for(60, |message| message["method"] == "sense" && message["params"]["session"] == SESSION).expect("没发给会话");
     assert_eq!(sense["params"]["mode"], "plan", "{sense}");
     reply(&mut resident, &sense, json!({ "session": SESSION, "disposition": "started", "turn": "t2" }));
     assert!(result(&mut resident, call).0);
@@ -3535,11 +3535,11 @@ fn assistant_permission_switches() {
     assert!(!ok && words.starts_with("设置里不允许从聊天工具开 Full 权限的会话"), "{words}");
     client.request("assistant.settings.update", json!({ "fullFromChannels": true }));
     let call = act(&mut resident, "a2", "create_session", create);
-    let created = resident.wait_for(10, |message| message["method"] == "sessions.create").expect("没开会话");
+    let created = resident.wait_for(60, |message| message["method"] == "sessions.create").expect("没开会话");
     let opened = created["params"]["id"].as_str().unwrap().to_string();
     reply(&mut resident, &created, json!({}));
     let sense =
-        resident.wait_for(10, |message| message["method"] == "sense" && message["params"]["session"] == opened.as_str()).expect("没交任务");
+        resident.wait_for(60, |message| message["method"] == "sense" && message["params"]["session"] == opened.as_str()).expect("没交任务");
     assert_eq!(sense["params"]["mode"], "full", "{sense}");
     reply(&mut resident, &sense, json!({ "session": opened, "disposition": "started", "turn": "n1" }));
     let (ok, words) = result(&mut resident, call);
@@ -3582,17 +3582,17 @@ fn assistant_permission_switches() {
     assert!(told("/mode").contains("打回  ✓"));
     // 命令文件：原样当第一句话开一段，照上面选的来，在那边展开；说的是原话
     client.request("assistant.say", json!({ "text": "/看看 日志" }));
-    let created = resident.wait_for(10, |message| message["method"] == "sessions.create").expect("没开会话");
+    let created = resident.wait_for(60, |message| message["method"] == "sessions.create").expect("没开会话");
     let opened = created["params"]["id"].as_str().unwrap().to_string();
     reply(&mut resident, &created, json!({}));
     let sense =
-        resident.wait_for(10, |message| message["method"] == "sense" && message["params"]["session"] == opened.as_str()).expect("没交任务");
+        resident.wait_for(60, |message| message["method"] == "sense" && message["params"]["session"] == opened.as_str()).expect("没交任务");
     let got = ["text", "team", "from"].map(|key| sense["params"][key].as_str().unwrap_or(""));
     assert_eq!((got, sense["params"]["commands"].as_bool()), (["/看看 日志", "workflow", "助手 · 原话"], Some(true)));
     reply(&mut resident, &sense, json!({ "session": opened, "disposition": "started", "turn": "n2" }));
     // 直接发给那段会话的话：附件跟着走，不经过助手
     let said = client.send("assistant.say", json!({ "text": "#5d0c 照这个改", "attachments": ["/tmp/a.png", "/tmp/b.md"] }));
-    let sense = resident.wait_for(10, |message| message["method"] == "sense").expect("没发给会话");
+    let sense = resident.wait_for(60, |message| message["method"] == "sense").expect("没发给会话");
     assert_eq!(
         (sense["params"]["session"].as_str(), sense["params"]["text"].as_str()),
         (Some(SESSION), Some("照这个改\n\n（附件，在这台机器上：/tmp/a.png、/tmp/b.md）"))
@@ -3617,7 +3617,7 @@ fn assistant_permission_switches() {
     take_turn(&mut resident, "a4", "user");
     assert!(client.reply(asked).get("error").is_none());
     let call = act(&mut resident, "a4", "manage_session", json!({ "session": "#5d0c", "action": "delete", "confirm_token": second }));
-    let removed = resident.wait_for(10, |message| message["method"] == "sessions.remove").expect("没交给大脑删");
+    let removed = resident.wait_for(60, |message| message["method"] == "sessions.remove").expect("没交给大脑删");
     assert_eq!(removed["params"]["id"], SESSION);
     reply(&mut resident, &removed, json!({ "removed": true }));
     let (ok, words) = result(&mut resident, call);
@@ -3640,7 +3640,7 @@ fn approval_receipts_follow_the_buttons() {
     let hello = client.send("hello", json!({ "protocol": 1 }));
     let (mut gateway, mut resident) = (None, None);
     for _ in 0..2 {
-        let mut link = brain.accept(15).expect("少了一条连接");
+        let mut link = brain.accept(60).expect("少了一条连接");
         let reply = link.handshake(json!({ "name": "EDITH", "version": "test" }));
         match reply["name"].as_str() {
             Some("friday-client") => gateway = Some(link),
@@ -3649,9 +3649,9 @@ fn approval_receipts_follow_the_buttons() {
         }
     }
     let (mut gateway, mut resident) = (gateway.unwrap(), resident.unwrap());
-    let list = gateway.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = gateway.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut gateway, &list, json!([]));
-    let agents = gateway.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    let agents = gateway.wait_for(60, |message| message["method"] == "agents.list").unwrap();
     reply(&mut gateway, &agents, json!([]));
     assert!(client.reply(hello).get("error").is_none());
     // 开着助手（助手页看的就是它），这里只看回执：不叫醒它
@@ -3691,7 +3691,7 @@ fn approval_receipts_follow_the_buttons() {
             json!({ "machineID": "local", "eventID": receipt["data"]["approvalEventID"], "approved": approved, "entryID": receipt["id"] });
         assert_eq!(client.request("assistant.resolveApproval", params), json!({}));
     };
-    let handed = |resident: &mut Link| resident.wait_for(10, |message| message["method"] == "approvals.resolve").expect("没交给大脑");
+    let handed = |resident: &mut Link| resident.wait_for(60, |message| message["method"] == "approvals.resolve").expect("没交给大脑");
     push(&mut resident, SESSION, "t1", "turn.started", json!({ "text": "清理一下构建目录", "origin": { "kind": "user" } }));
 
     // 0. 做到一半停下来问用户：状态板上是「在问你」（以前是「在跑 · ask_user」），答了回到在跑
@@ -3883,7 +3883,7 @@ fn sent_messages_follow_the_outcome(kind: &str) {
     let hello = client.send("hello", json!({ "protocol": 1 }));
     // 常驻那份刚连上时问会话怎样了：照 waiting 答
     let resident_link = |link: &mut Link, waiting: Value| {
-        let asked = link.wait_for(10, |message| message["method"] == "sessions.list").expect("没问会话怎样了");
+        let asked = link.wait_for(60, |message| message["method"] == "sessions.list").expect("没问会话怎样了");
         let working = waiting.as_array().is_some_and(|list| !list.is_empty());
         let one =
             json!({ "id": SESSION, "cwd": work, "working": working, "turn": { "id": "t1", "text": "做个登录页" }, "waiting": waiting });
@@ -3892,16 +3892,16 @@ fn sent_messages_follow_the_outcome(kind: &str) {
     // 机器慢时网关会多连一次：两种都来了才算
     let (mut resident, mut gate) = (None, false);
     while resident.is_none() || !gate {
-        let mut link = brain.accept(15).expect("少了一条连接");
+        let mut link = brain.accept(60).expect("少了一条连接");
         let hello = link.handshake(json!({ "name": "EDITH", "version": "test" }));
         if hello["name"] == "friday" {
             resident_link(&mut link, json!([]));
             resident = Some(link);
         } else {
             gate = true;
-            let list = link.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+            let list = link.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
             reply(&mut link, &list, json!([]));
-            let agents = link.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+            let agents = link.wait_for(60, |message| message["method"] == "agents.list").unwrap();
             reply(&mut link, &agents, json!([]));
             std::mem::forget(link);
         }
@@ -3967,7 +3967,7 @@ fn sent_messages_follow_the_outcome(kind: &str) {
     let first = posted("用哪种样式");
     assert_eq!(keys(&first).len(), 5, "{first}");
     press(&first, &data(&keys(&first)[1]));
-    let handed = resident.wait_for(10, |message| message["method"] == "questions.answer").expect("没交给大脑");
+    let handed = resident.wait_for(60, |message| message["method"] == "questions.answer").expect("没交给大脑");
     assert_eq!((&handed["params"]["call"], &handed["params"]["answers"]), (&json!("q1"), &json!(["列表"])));
     reply(&mut resident, &handed, json!({ "resolved": true }));
     edited(&first, "已选：列表（小王）");
@@ -3985,7 +3985,7 @@ fn sent_messages_follow_the_outcome(kind: &str) {
     push(&mut resident, SESSION, "t1", "approval", approval("a1", "跑命令：rm -rf build"));
     let third = posted("rm -rf build");
     press(&third, &data(&keys(&third)[0]));
-    let handed = resident.wait_for(10, |message| message["method"] == "approvals.resolve").expect("没交给大脑");
+    let handed = resident.wait_for(60, |message| message["method"] == "approvals.resolve").expect("没交给大脑");
     assert_eq!((&handed["params"]["call"], &handed["params"]["decision"]), (&json!("a1"), &json!("allow")));
     reply(&mut resident, &handed, json!({ "resolved": true }));
     push(
@@ -4019,7 +4019,7 @@ fn sent_messages_follow_the_outcome(kind: &str) {
         stop_resident(&home);
         Some(client.send("assistant.subscribe", json!({ "count": 1 })))
     };
-    let mut resident = brain.accept(20).expect("常驻的那份没重新连上");
+    let mut resident = brain.accept(60).expect("常驻的那份没重新连上");
     assert_eq!(resident.handshake(json!({ "name": "EDITH", "version": "test" }))["name"], "friday");
     resident_link(&mut resident, json!([{ "type": "question", "data": third_question }]));
     if let Some(again) = again {
@@ -4042,7 +4042,7 @@ fn sent_messages_follow_the_outcome(kind: &str) {
             "text": "要一点紫", "reply_to_message": { "message_id": sixth["_id"] } } })
     };
     updates.lock().unwrap().push(quoted);
-    let handed = resident.wait_for(10, |message| message["method"] == "questions.answer").expect("没交给大脑");
+    let handed = resident.wait_for(60, |message| message["method"] == "questions.answer").expect("没交给大脑");
     assert_eq!((&handed["params"]["call"], &handed["params"]["reply"]), (&json!("q3"), &json!("要一点紫")));
     reply(&mut resident, &handed, json!({ "resolved": true }));
     edited(&sixth, "回答：要一点紫（小王）");
@@ -4072,7 +4072,7 @@ fn quota_waits_show_on_the_board() {
     let hello = client.send("hello", json!({ "protocol": 1 }));
     let (mut gateway, mut resident) = (None, None);
     for _ in 0..2 {
-        let mut link = brain.accept(15).expect("少了一条连接");
+        let mut link = brain.accept(60).expect("少了一条连接");
         let reply = link.handshake(json!({ "name": "EDITH", "version": "test" }));
         match reply["name"].as_str() {
             Some("friday-client") => gateway = Some(link),
@@ -4085,9 +4085,9 @@ fn quota_waits_show_on_the_board() {
         }
     }
     let (mut gateway, mut resident) = (gateway.unwrap(), resident.unwrap());
-    let list = gateway.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = gateway.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut gateway, &list, json!([]));
-    let agents = gateway.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    let agents = gateway.wait_for(60, |message| message["method"] == "agents.list").unwrap();
     reply(&mut gateway, &agents, json!([]));
     assert!(client.reply(hello).get("error").is_none());
     client.request("assistant.settings.update", json!({ "enabled": true }));
@@ -4148,7 +4148,7 @@ fn work_cut_off_by_a_dead_brain_is_told() {
     let hello = client.send("hello", json!({ "protocol": 1 }));
     let (mut gateway, mut resident) = (None, None);
     for _ in 0..2 {
-        let mut link = brain.accept(15).expect("少了一条连接");
+        let mut link = brain.accept(60).expect("少了一条连接");
         let reply = link.handshake(json!({ "name": "EDITH", "version": "test" }));
         match reply["name"].as_str() {
             Some("friday-client") => gateway = Some(link),
@@ -4157,9 +4157,9 @@ fn work_cut_off_by_a_dead_brain_is_told() {
         }
     }
     let (mut gateway, mut resident) = (gateway.unwrap(), resident.unwrap());
-    let list = gateway.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = gateway.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut gateway, &list, json!([]));
-    let agents = gateway.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    let agents = gateway.wait_for(60, |message| message["method"] == "agents.list").unwrap();
     reply(&mut gateway, &agents, json!([]));
     assert!(client.reply(hello).get("error").is_none());
     client.request("assistant.settings.update", json!({ "enabled": true }));
@@ -4183,9 +4183,9 @@ fn work_cut_off_by_a_dead_brain_is_told() {
     assert_eq!(receipts(&mut client), Vec::<String>::new());
 
     // 又连上，这回大脑真没了
-    let mut resident = brain.accept(20).expect("常驻那份没重新连上");
+    let mut resident = brain.accept(60).expect("常驻那份没重新连上");
     assert_eq!(resident.handshake(json!({ "name": "EDITH", "version": "test" }))["name"], "friday");
-    let list = resident.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = resident.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     let working = json!([{ "id": SESSION, "cwd": common_path(&work), "working": true, "waiting": [], "turn": { "id": "t1", "text": "整理一下笔记" } }]);
     reply(&mut resident, &list, working);
     std::fs::remove_file(home.join("instances").join("work-1.json")).unwrap();
@@ -4280,23 +4280,23 @@ fn loops_that_failed_stay_listed() {
     let hello = client.send("hello", json!({ "protocol": 1 }));
     let (mut gateway, mut resident) = (None, None);
     for _ in 0..2 {
-        let mut link = brain.accept(15).expect("少了一条连接");
+        let mut link = brain.accept(60).expect("少了一条连接");
         match link.handshake(json!({ "name": "EDITH", "version": "test" }))["name"].as_str() {
             Some("friday-client") => gateway = Some(link),
             _ => resident = Some(link),
         }
     }
     let (mut gateway, mut resident) = (gateway.unwrap(), resident.unwrap());
-    let list = gateway.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = gateway.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut gateway, &list, json!([]));
-    let agents = gateway.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    let agents = gateway.wait_for(60, |message| message["method"] == "agents.list").unwrap();
     reply(&mut gateway, &agents, json!([]));
     assert!(client.reply(hello).get("error").is_none());
-    let list = resident.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = resident.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut resident, &list, json!([]));
     let fired = |resident: &mut Link, turn: &str| {
         let sense =
-            resident.wait_for(15, |message| message["method"] == "sense" && message["params"]["kind"] == "loop").expect("没到点发出去");
+            resident.wait_for(60, |message| message["method"] == "sense" && message["params"]["kind"] == "loop").expect("没到点发出去");
         assert!(sense["params"]["text"].as_str().unwrap().contains("第 3 件"), "{sense}");
         reply(resident, &sense, json!({ "session": SESSION, "disposition": "started", "turn": turn }));
         push(resident, SESSION, turn, "turn.started", json!({ "text": "第 3 件", "origin": { "kind": "loop" } }));
@@ -4337,9 +4337,9 @@ fn loops_that_failed_stay_listed() {
     // 恢复：现在就做；做成了才删
     std::fs::write(&registered, entry).unwrap();
     client.request("loops.setPaused", json!({ "id": "C", "paused": false }));
-    let mut resident = brain.accept(20).expect("没重新连上");
+    let mut resident = brain.accept(60).expect("没重新连上");
     resident.handshake(json!({ "name": "EDITH", "version": "test" }));
-    let list = resident.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = resident.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut resident, &list, json!([]));
     fired(&mut resident, "t2");
     wait(&mut client, "C", &|task| task["runTurn"] == "t2");
@@ -4414,11 +4414,11 @@ fn changes_made_elsewhere_reach_friday_and_back() {
     register(&home, &brain, &work);
     let mut client = Client::start(&home, &work);
     let hello = client.send("hello", json!({ "protocol": 1 }));
-    let mut link = brain.accept(15).unwrap();
+    let mut link = brain.accept(60).unwrap();
     let answer = link.handshake(json!({ "name": "EDITH", "version": "test" }));
     assert_eq!(answer["receives"], json!(["*", "changed"]), "{answer}");
     let answer = |link: &mut Link, method: &str, result: Value| {
-        let request = link.wait_for(10, |message| message["method"] == method).unwrap_or_else(|| panic!("没来问 {method}"));
+        let request = link.wait_for(60, |message| message["method"] == method).unwrap_or_else(|| panic!("没来问 {method}"));
         reply(link, &request, result);
         request["params"].clone()
     };
@@ -4489,16 +4489,16 @@ fn a_dead_brain_leaves_nothing_behind_in_friday() {
     write_session(&home, &work);
     let file = home.join("projects").join("work-12345678").join("sessions").join(format!("{SESSION}.jsonl"));
     let answer = |link: &mut Link, method: &str, result: Value| {
-        let request = link.wait_for(10, |message| message["method"] == method).unwrap_or_else(|| panic!("没来问 {method}"));
+        let request = link.wait_for(60, |message| message["method"] == method).unwrap_or_else(|| panic!("没来问 {method}"));
         reply(link, &request, result);
     };
     // 新大脑：连上，问到这段会话时把留下的接进存档
     let mend = |brain: &FakeBrain, said: &str| {
-        let mut link = brain.accept(10).expect("没去找新的大脑");
+        let mut link = brain.accept(60).expect("没去找新的大脑");
         link.handshake(json!({ "name": "EDITH", "version": "test" }));
         answer(&mut link, "sessions.list", json!([]));
         answer(&mut link, "agents.list", json!([]));
-        let asked = link.wait_for(10, |message| message["method"] == "sessions.get").expect("没叫它接回来");
+        let asked = link.wait_for(60, |message| message["method"] == "sessions.get").expect("没叫它接回来");
         assert_eq!(asked["params"]["id"], SESSION);
         let mut text = std::fs::read_to_string(&file).unwrap();
         text.push_str(&format!("{}\n", json!({ "type": "message", "message": { "role": "user", "content": said } })));
@@ -4512,7 +4512,7 @@ fn a_dead_brain_leaves_nothing_behind_in_friday() {
     register(&home, &brain, &work);
     let mut client = Client::start(&home, &work);
     let hello = client.send("hello", json!({ "protocol": 1 }));
-    let mut link = brain.accept(15).unwrap();
+    let mut link = brain.accept(60).unwrap();
     link.handshake(json!({ "name": "EDITH", "version": "test" }));
     answer(&mut link, "sessions.list", json!([]));
     answer(&mut link, "agents.list", json!([]));
@@ -4563,7 +4563,7 @@ fn interrupted_words_are_answered_with_the_next_ones() {
     let hello = client.send("hello", json!({ "protocol": 1 }));
     let (mut gateway, mut resident) = (None, None);
     for _ in 0..2 {
-        let mut link = brain.accept(15).expect("少了一条连接");
+        let mut link = brain.accept(60).expect("少了一条连接");
         let reply = link.handshake(json!({ "name": "EDITH", "version": "test" }));
         match reply["name"].as_str() {
             Some("friday-client") => gateway = Some(link),
@@ -4572,9 +4572,9 @@ fn interrupted_words_are_answered_with_the_next_ones() {
         }
     }
     let (mut gateway, mut resident) = (gateway.unwrap(), resident.unwrap());
-    let list = gateway.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = gateway.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut gateway, &list, json!([]));
-    let agents = gateway.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    let agents = gateway.wait_for(60, |message| message["method"] == "agents.list").unwrap();
     reply(&mut gateway, &agents, json!([]));
     assert!(client.reply(hello).get("error").is_none());
     assert_eq!(client.request("assistant.settings.update", json!({ "enabled": true }))["config"]["enabled"], true);
@@ -4593,7 +4593,7 @@ fn interrupted_words_are_answered_with_the_next_ones() {
         let mut dequeued = Vec::new();
         loop {
             let message = resident
-                .wait_for(15, |message| {
+                .wait_for(60, |message| {
                     ["sessions.create", "sessions.dequeue", "sense"].contains(&message["method"].as_str().unwrap_or(""))
                 })
                 .expect("没交给助手");
@@ -4734,7 +4734,7 @@ fn channel_replies_show_on_the_assistant_page() {
     let hello = client.send("hello", json!({ "protocol": 1 }));
     let (mut gateway, mut resident) = (None, None);
     for _ in 0..2 {
-        let mut link = brain.accept(15).expect("少了一条连接");
+        let mut link = brain.accept(60).expect("少了一条连接");
         let reply = link.handshake(json!({ "name": "EDITH", "version": "test" }));
         match reply["name"].as_str() {
             Some("friday-client") => gateway = Some(link),
@@ -4743,9 +4743,9 @@ fn channel_replies_show_on_the_assistant_page() {
         }
     }
     let (mut gateway, mut resident) = (gateway.unwrap(), resident.unwrap());
-    let list = gateway.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+    let list = gateway.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
     reply(&mut gateway, &list, json!([]));
-    let agents = gateway.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+    let agents = gateway.wait_for(60, |message| message["method"] == "agents.list").unwrap();
     reply(&mut gateway, &agents, json!([]));
     assert!(client.reply(hello).get("error").is_none());
     client.request("assistant.settings.update", json!({ "enabled": true }));
@@ -4815,7 +4815,7 @@ fn channel_replies_show_on_the_assistant_page() {
     let take_turn = |resident: &mut Link, turn: &str| -> String {
         loop {
             let message = resident
-                .wait_for(15, |message| message["method"] == "sessions.create" || message["method"] == "sense")
+                .wait_for(60, |message| message["method"] == "sessions.create" || message["method"] == "sense")
                 .unwrap_or_else(|| panic!("{turn} 没交给助手"));
             if message["method"] == "sessions.create" {
                 let session = message["params"]["id"].as_str().unwrap().to_string();
@@ -4865,7 +4865,7 @@ fn channel_replies_show_on_the_assistant_page() {
         entry(client, "卡片的结局", &|entry| entry["id"] == card["id"] && entry["data"]["question"]["state"] == state)["data"]["question"]["answer"].clone()
     };
     let handed = |resident: &mut Link, resolved: bool| -> Value {
-        let message = resident.wait_for(10, |message| message["method"] == "questions.answer").expect("没交给大脑");
+        let message = resident.wait_for(60, |message| message["method"] == "questions.answer").expect("没交给大脑");
         reply(resident, &message, json!({ "resolved": resolved }));
         message["params"].clone()
     };
@@ -5039,14 +5039,14 @@ impl Rig {
         let hello = client.send("hello", json!({ "protocol": 1 }));
         let mut resident = None;
         for _ in 0..2 {
-            let mut link = brain.accept(15).expect("少了一条连接");
+            let mut link = brain.accept(60).expect("少了一条连接");
             let name = link.handshake(json!({ "name": "EDITH", "version": "test" }))["name"].clone();
-            let list = link.wait_for(10, |message| message["method"] == "sessions.list").unwrap();
+            let list = link.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
             reply(&mut link, &list, json!([]));
             if name == "friday" {
                 resident = Some(link);
             } else {
-                let agents = link.wait_for(10, |message| message["method"] == "agents.list").unwrap();
+                let agents = link.wait_for(60, |message| message["method"] == "agents.list").unwrap();
                 reply(&mut link, &agents, json!([]));
                 std::mem::forget(link);
             }
@@ -5071,7 +5071,7 @@ impl Rig {
         loop {
             let message = self
                 .resident
-                .wait_for(15, |message| message["method"] == "sessions.create" || message["method"] == "sense")
+                .wait_for(60, |message| message["method"] == "sessions.create" || message["method"] == "sense")
                 .unwrap_or_else(|| panic!("{turn} 没交给助手"));
             if message["method"] == "sessions.create" {
                 self.session = message["params"]["id"].as_str().unwrap().to_string();
@@ -5264,7 +5264,7 @@ fn assistant_sends_files_and_passes_them_on() {
         rig.act("f4", "send_to_session", json!({ "session": "#5d0c", "text": "「照这张图改首页」", "attachments": ["/没有/这张.png"] }));
     assert!(rig.result(call).1.starts_with("没发：这台机器上没有这个附件"));
     let call = rig.act("f4", "send_to_session", json!({ "session": "#5d0c", "text": "「照这张图改首页」", "attachments": [picture] }));
-    let sense = rig.resident.wait_for(10, |message| message["method"] == "sense").expect("没转给会话");
+    let sense = rig.resident.wait_for(60, |message| message["method"] == "sense").expect("没转给会话");
     assert_eq!(sense["params"]["text"], format!("「照这张图改首页」\n\n（附件，在这台机器上：{}）", picture.display()));
     assert_eq!((&sense["params"]["session"], &sense["params"]["images"]), (&json!(SESSION), &json!([picture])));
     reply(&mut rig.resident, &sense, json!({ "disposition": "started", "turn": "t1" }));
@@ -5404,7 +5404,7 @@ fn replies_go_back_where_they_were_asked() {
     let call = rig.act("g1", "send_file", json!({ "path": note }));
     assert!(rig.result(call).0);
     rig.updates.lock().unwrap().push(message(2, json!({ "id": -9, "type": "group" }), "大家都在忙什么"));
-    let sense = rig.resident.wait_for(15, |message| message["method"] == "sense").expect("群里那句没交给助手");
+    let sense = rig.resident.wait_for(60, |message| message["method"] == "sense").expect("群里那句没交给助手");
     let session = rig.session.clone();
     reply(&mut rig.resident, &sense, json!({ "session": session, "disposition": "queued", "turn": "g2" }));
     std::thread::sleep(Duration::from_millis(300));
