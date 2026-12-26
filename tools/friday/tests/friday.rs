@@ -5025,7 +5025,10 @@ impl Rig {
 
     /// config：config.json 里写什么
     fn with(name: &str, config: Value) -> Rig {
-        let home = scratch(name);
+        Rig::on(scratch(name), config)
+    }
+
+    fn on(home: PathBuf, config: Value) -> Rig {
         let work = home.join("work");
         std::fs::create_dir_all(work.join(".git")).unwrap();
         write_session(&home, &work);
@@ -5838,4 +5841,333 @@ fn talks_through_the_clients_own_ear_and_mouth() {
     // 挂了以后报来的不收
     hears(&mut rig, "final", "还在吗");
     assert_eq!(rig.client.request("voice.state", json!({}))["active"], false);
+}
+
+/// 服务端这头的 WebSocket：握手（回请求的路径），读一条，拼一帧
+#[cfg(unix)]
+fn ws_accept(stream: &TcpStream) -> (String, BufReader<TcpStream>) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut first = String::new();
+    let _ = reader.read_line(&mut first);
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+            break;
+        }
+    }
+    let _ = (&*stream).write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+    (first.split_whitespace().nth(1).unwrap_or("").to_string(), reader)
+}
+
+#[cfg(unix)]
+fn ws_next(reader: &mut BufReader<TcpStream>) -> Option<(u8, Vec<u8>)> {
+    use std::io::Read;
+    let mut take = |count: usize| {
+        let mut bytes = vec![0u8; count];
+        reader.read_exact(&mut bytes).ok().map(|_| bytes)
+    };
+    let head = take(2)?;
+    let length = match head[1] & 0x7f {
+        126 => u16::from_be_bytes(take(2)?.try_into().unwrap()) as usize,
+        127 => u64::from_be_bytes(take(8)?.try_into().unwrap()) as usize,
+        length => length as usize,
+    };
+    let mask = take(4)?;
+    let payload = take(length)?.iter().enumerate().map(|(index, byte)| byte ^ mask[index % 4]).collect();
+    Some((head[0] & 0x0f, payload))
+}
+
+#[cfg(unix)]
+fn ws_send(mut stream: &TcpStream, kind: u8, payload: &[u8]) {
+    let mut frame = vec![0x80 | kind, 127];
+    frame.extend((payload.len() as u64).to_be_bytes());
+    frame.extend(payload);
+    let _ = stream.write_all(&frame);
+}
+
+/// 假的本地语音：听到什么由测试说了算；念的是一个音高，每打断一次换一个（440、880 轮着）——分得出响的是旧的还是新的。
+/// 一个字 0.12 秒，标点停 0.2 秒
+#[cfg(unix)]
+#[derive(Clone, Default)]
+struct FakeVoice(std::sync::Arc<std::sync::Mutex<Option<TcpStream>>>);
+
+#[cfg(unix)]
+impl FakeVoice {
+    fn install(home: &Path) -> FakeVoice {
+        use std::os::unix::fs::PermissionsExt;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let powers = home.join("friday").join("powers");
+        let dir = powers.join("voice").join("1.0.0");
+        std::fs::create_dir_all(&dir).unwrap();
+        // 能力是个程序：报上地址，关了标准输入就退；真正听、念的在这里
+        let listening = json!({ "event": "listening", "url": format!("http://{}", listener.local_addr().unwrap()) });
+        std::fs::write(dir.join("voice"), format!("#!/bin/sh\necho '{listening}'\ncat > /dev/null\n")).unwrap();
+        std::fs::set_permissions(dir.join("voice"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let state = json!({ "powers": { "voice": { "version": "1.0.0", "target": "test", "dir": dir, "executable": "voice", "serve": ["serve"],
+            "capabilities": ["transcription", "speech", "realtimeTranscription", "realtimeSpeech"], "title": "本地语音", "enabled": true } } });
+        std::fs::write(powers.join("state.json"), state.to_string()).unwrap();
+        let voice = FakeVoice::default();
+        let ear = voice.0.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().map_while(Result::ok) {
+                let ear = ear.clone();
+                std::thread::spawn(move || {
+                    let (path, mut reader) = ws_accept(&stream);
+                    if path.starts_with("/v1/realtime/transcribe") {
+                        *ear.lock().unwrap() = Some(stream.try_clone().unwrap());
+                        while ws_next(&mut reader).is_some_and(|(kind, _)| kind != 8) {}
+                        return;
+                    }
+                    let (mut rate, mut pitch, mut at) = (24000.0, 440.0, 0.0f64);
+                    while let Some((1, text)) = ws_next(&mut reader) {
+                        let message: Value = serde_json::from_slice(&text).unwrap();
+                        match message["type"].as_str().unwrap() {
+                            "start" => rate = message["sample_rate"].as_f64().unwrap(),
+                            "text" => {
+                                let mut pcm = Vec::new();
+                                for letter in message["text"].as_str().unwrap().chars() {
+                                    let quiet = "，。？！".contains(letter);
+                                    for _ in 0..(rate * if quiet { 0.2 } else { 0.12 }) as usize {
+                                        at += std::f64::consts::TAU * pitch / rate;
+                                        pcm.extend((if quiet { 0 } else { (at.sin() * 9000.0) as i16 }).to_le_bytes());
+                                    }
+                                }
+                                ws_send(&stream, 2, &pcm);
+                            }
+                            "flush" => ws_send(&stream, 1, br#"{"type":"done"}"#),
+                            "cancel" => {
+                                pitch = 1320.0 - pitch;
+                                ws_send(&stream, 1, br#"{"type":"cancelled"}"#);
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+        voice
+    }
+
+    fn hears(&self, kind: &str, text: &str) {
+        assert!(edith_tools_support::wait_until(10, || self.0.lock().unwrap().is_some()), "没来连听写");
+        ws_send(self.0.lock().unwrap().as_ref().unwrap(), 1, json!({ "type": kind, "text": text }).to_string().as_bytes());
+    }
+}
+
+/// 一段声音里 20 毫秒一格：没响是 0，响的是大概的音高
+#[cfg(unix)]
+fn pitches(pcm: &[i16], rate: usize) -> Vec<u32> {
+    let pitch = |part: &[i16]| {
+        if part.iter().all(|sample| sample.unsigned_abs() < 1000) {
+            return 0;
+        }
+        let crossings = part.windows(2).filter(|pair| (pair[0] < 0) != (pair[1] < 0)).count();
+        if crossings * 25 > 660 { 880 } else { 440 }
+    };
+    pcm.chunks_exact(rate / 50).map(pitch).collect()
+}
+
+/// 本地语音念、客户端放：你说话它照念，说完了、新的回答合成出来了，才叫客户端换过去（`voice.clearAudio {next}` 紧挨着新的声音）
+#[cfg(unix)]
+#[test]
+fn local_voice_goes_on_until_the_new_answer() {
+    let home = scratch("friday-local-voice");
+    let voice = FakeVoice::install(&home);
+    let mut rig = Rig::on(home, json!({}));
+    let state = rig.client.request("voice.start", json!({ "inputSampleRate": 16000, "outputSampleRate": 24000, "own": true }));
+    assert_eq!((&state["active"], &state["own"]), (&json!(true), &json!(false)), "有本地语音就用它：{state}");
+    // 到下一个 method 为止响的
+    let heard_until = |rig: &mut Rig, method: &str| {
+        let mut pcm = Vec::new();
+        loop {
+            let message = rig.client.wait_for(15, method, |m| m["method"] == "voice.audio" || m["method"] == method);
+            if message["method"] == method {
+                return (pitches(&pcm, 24000), message["params"].clone());
+            }
+            let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, message["params"]["pcm"].as_str().unwrap());
+            pcm.extend(bytes.unwrap().as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair)));
+        }
+    };
+    voice.hears("speech_start", "");
+    voice.hears("final", "讲讲备份");
+    rig.take_turn("t1");
+    rig.push("t1", "text", json!({ "text": "昨晚的备份做完了，一共三份。" }));
+    rig.client.wait_for(15, "出声", |m| m["method"] == "voice.audio");
+    rig.client.request("voice.playing", json!({ "playing": true }));
+    // 正响着又说了一句：不清掉
+    voice.hears("speech_start", "");
+    rig.client.event("voice.duck", |p| p["on"] == true);
+    voice.hears("final", "那放在哪");
+    rig.client.event("voice.duck", |p| p["on"] == false);
+    rig.push("t1", "stats", json!({}));
+    assert!(rig.take_turn("t2").contains("那放在哪"));
+    rig.push("t2", "text", json!({ "text": "在外置盘。" }));
+    let (old, how) = heard_until(&mut rig, "voice.clearAudio");
+    assert!(how["next"] == true && old.contains(&440) && !old.contains(&880), "{how} {old:?}");
+    rig.finish("t2", "在外置盘。");
+    // 叫停：当场清掉
+    voice.hears("final", "停");
+    let (new, how) = heard_until(&mut rig, "voice.clearAudio");
+    assert!(how["next"].is_null() && new.contains(&880) && !new.contains(&440), "{how} {new:?}");
+}
+
+/// 假的 SChat：机器人接口只答用得着的，/ws 上把两头的通话信令转来转去（机器人是 9，用户是 7）
+#[cfg(all(unix, feature = "calls"))]
+fn fake_exchange() -> String {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let ends = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<i64, TcpStream>::new()));
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().map_while(Result::ok) {
+            let ends = ends.clone();
+            std::thread::spawn(move || {
+                let mut first = [0u8; 8];
+                let _ = stream.peek(&mut first);
+                if first.starts_with(b"GET /ws") {
+                    let (_, mut reader) = ws_accept(&stream);
+                    let mut me = 0;
+                    while let Some((1, text)) = ws_next(&mut reader) {
+                        let mut frame: Value = serde_json::from_slice(&text).unwrap();
+                        let event = frame["e"].as_str().unwrap().to_string();
+                        if event == "hello" {
+                            me = if frame["d"]["botToken"].is_string() { 9 } else { 7 };
+                            ws_send(&stream, 1, json!({ "e": "self", "t": "ack", "d": { "id": me } }).to_string().as_bytes());
+                            ends.lock().unwrap().insert(me, stream.try_clone().unwrap());
+                        } else if event.starts_with("p2p_") {
+                            frame["d"]["fromUserId"] = json!(me);
+                            frame["t"] = json!("evt");
+                            if let Some(other) = ends.lock().unwrap().get(&(16 - me)) {
+                                ws_send(other, 1, frame.to_string().as_bytes());
+                            }
+                        }
+                    }
+                    return;
+                }
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut first, mut length) = (String::new(), 0);
+                let _ = reader.read_line(&mut first);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let _ = reader.read_exact(&mut vec![0u8; length]);
+                if first.contains("getUpdates") {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                let answer =
+                    json!({ "success": true, "bot": { "id": 9, "nickname": "助手" }, "updates": [], "iceServers": [], "messageId": 1 })
+                        .to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+            });
+        }
+    });
+    base
+}
+
+/// 打电话跟助手说话（假手机、真的 WebRTC）：你说话它照念，不压低；说完了、新的回答来了才换过去，中间不空着；「停」当场停。
+/// 要编通话内核、实时放十几秒：`cargo test --features calls -- --ignored phone_call`
+#[cfg(all(unix, feature = "calls"))]
+#[test]
+#[ignore]
+fn phone_call_goes_on_until_the_new_answer() {
+    let home = scratch("friday-phone-call");
+    let voice = FakeVoice::install(&home);
+    let raw = home.join("heard.raw");
+    let mut rig = Rig::on(home, json!({}));
+    let base = fake_exchange();
+    rig.client.request(
+        "assistant.channels.add",
+        json!({ "kind": "schat", "name": "测试", "token": "test-token", "options": { "server": base, "calls": true },
+            "owners": [{ "senderID": "7", "chatKey": "user:7", "name": "小王" }] }),
+    );
+    let mut phone = Command::new(env!("CARGO_BIN_EXE_edith-friday"))
+        .args(["__call-phone", &format!("{}/ws", base.replace("http", "ws")), "user7"])
+        .env("EDITH_FRIDAY_PHONE_RAW", &raw)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut keys = phone.stdin.take().unwrap();
+    let (sender, told) = mpsc::channel::<Value>();
+    let out = phone.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        BufReader::new(out)
+            .lines()
+            .map_while(Result::ok)
+            .filter_map(|line| serde_json::from_str(&line).ok())
+            .all(|v| sender.send(v).is_ok())
+    });
+    let until = |what: &str, wanted: &dyn Fn(&Value) -> bool| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while let Ok(event) = told.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            if wanted(&event) {
+                return;
+            }
+        }
+        panic!("等不到{what}");
+    };
+    until("假手机连上", &|event| event["event"] == "ready");
+    std::thread::sleep(Duration::from_secs(1));
+    writeln!(keys, "{}", json!({ "cmd": "call", "to": 9 })).unwrap();
+    until("接通", &|event| event["event"] == "state" && event["state"] == 4);
+    let heard = || -> Vec<i16> {
+        std::fs::read(&raw).unwrap_or_default().as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair)).collect()
+    };
+    let pause = |seconds: f64| std::thread::sleep(Duration::from_secs_f64(seconds));
+    // 应的那一声放完
+    pause(3.0);
+
+    voice.hears("speech_start", "");
+    voice.hears("final", "讲讲备份");
+    rig.take_turn("t1");
+    rig.push(
+        "t1",
+        "text",
+        json!({ "text": "昨晚的备份做完了，一共三份，放在两个地方，每天夜里两点开始，大概半个小时，中间断了会接着做，做完了告诉你一声。" }),
+    );
+    rig.push("t1", "stats", json!({}));
+    pause(1.5);
+    let begun = heard().len();
+    voice.hears("speech_start", "");
+    pause(1.5);
+    voice.hears("final", "那放在哪");
+    let ended = heard().len();
+    rig.take_turn("t2");
+    pause(0.5);
+    let answered = heard().len();
+    rig.push("t2", "text", json!({ "text": "在外置盘，还有一份在云上，要看哪一份就跟我说。" }));
+    pause(2.5);
+    let all = heard();
+    let grid = pitches(&all[begun..], 48000);
+    let (ended, answered) = ((ended - begun) / 960, (answered - begun) / 960);
+    // 起头的那一格认不准：连着几格都是才算
+    let turned = grid.windows(4).position(|part| part == [880; 4]).expect("新的没响");
+    let quiet = grid.split(|pitch| *pitch != 0).map(<[u32]>::len).max().unwrap();
+    println!("说完在第 {ended} 格、新回答在第 {answered} 格，换过去在第 {turned} 格；最长静 {} 毫秒\n{grid:?}", quiet * 20);
+    assert!(turned >= answered && turned <= answered + 60, "{turned}");
+    assert!(grid[turned..].iter().all(|pitch| *pitch != 440), "换过去了还在念旧的");
+    assert!(quiet <= 15, "中间空了 {} 毫秒", quiet * 20);
+    let loud = |part: &[i16]| part.iter().map(|sample| sample.unsigned_abs()).max().unwrap_or(0) as f64;
+    let (before, during) = (loud(&all[begun - 48000..begun]), loud(&all[begun + 24000..begun + ended * 960]));
+    assert!(during > before * 0.8, "你说话时压低了：{before} → {during}");
+
+    // 停
+    voice.hears("speech_start", "");
+    voice.hears("final", "停");
+    pause(0.4);
+    let stopped = heard().len();
+    pause(1.0);
+    assert!(pitches(&heard()[stopped..], 48000).iter().all(|pitch| *pitch == 0), "叫停了还在响");
+    drop(keys);
+    let _ = phone.wait();
 }

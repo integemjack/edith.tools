@@ -27000,8 +27000,8 @@ mod voice {
         match sink {
             Some(Sink::Client(client)) => crate::notify_clients(&[client], method, params),
             Some(Sink::Call(_)) => match method {
-                "voice.clearAudio" => crate::calls::clear_audio(),
-                "voice.duck" => crate::calls::duck(params["on"] == json!(true)),
+                "voice.clearAudio" => crate::calls::clear_audio(params["next"] == true),
+                "voice.duck" => crate::calls::wait(params["on"] == true),
                 _ => {}
             },
             None => {}
@@ -42190,28 +42190,90 @@ mod calls {
     /// 每次接通、挂断加一：接通时另起线程接过语音，起好时对不上（已经挂了）就收掉
     static MEDIA_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-    /// 要念的（48 kHz）；ducked：用户开口了，压低着
+    /// 要念的（48 kHz）。用户说话时照念，新的回答等他说完了才换过去（同 EDITH 桌面端的 voice.rs）
+    #[derive(Default)]
     struct Playback {
-        queue: VecDeque<i16>,
-        ducked: bool,
+        now: VecDeque<i16>,
+        /// 后面给的是新的回答：有声音了、用户也说完了就换成它
+        next: Option<Vec<i16>>,
+        /// 用户正在说：还没出声的先等着
+        waiting: bool,
+        /// 正在响
+        sounding: bool,
         level: f32,
     }
 
-    static PLAYBACK: LazyLock<Mutex<Playback>> =
-        LazyLock::new(|| Mutex::new(Playback { queue: VecDeque::new(), ducked: false, level: 0.0 }));
+    /// 换成新的：最多再念这么久（0.7 秒），等一个这么长（40 毫秒）、这么轻的停顿；等不到就这么快收住（10 毫秒）
+    const NEAR: usize = 48000 * 7 / 10;
+    const GAP: usize = 48000 / 25;
+    const HUSH: u16 = 400;
+    const FADE: usize = 480;
+    /// 断这么久才算不响了：一段一段合成的，中间会空一下
+    const TAIL: Duration = Duration::from_millis(250);
+
+    impl Playback {
+        fn still(&self) -> bool {
+            self.waiting && !self.sounding
+        }
+
+        /// 有东西正放着（等着换的，用户说着就还不算）
+        fn sounds(&self) -> bool {
+            !self.still() && (!self.now.is_empty() || !self.waiting && self.next.as_ref().is_some_and(|next| !next.is_empty()))
+        }
+
+        /// 接上新的。旧的念到最近一个停顿为止，不把一个字切成两半
+        fn turn(&mut self) {
+            let next = self.next.take().unwrap_or_default();
+            self.now.truncate(NEAR + GAP);
+            let head = self.now.make_contiguous();
+            let quiet = |part: &[i16]| part.iter().all(|sample| sample.unsigned_abs() < HUSH);
+            let gap = head.windows(GAP).step_by(GAP / 4).position(quiet).map(|index| index * (GAP / 4));
+            let end = gap.unwrap_or(FADE.min(head.len()));
+            if gap.is_none() {
+                // 没有停顿：很快地收住，不然「咔」一声
+                for (index, sample) in head[..end].iter_mut().enumerate() {
+                    *sample = (*sample as i32 * (end - index) as i32 / end as i32) as i16;
+                }
+            }
+            self.now.truncate(end);
+            self.now.extend(next);
+        }
+
+        fn frame(&mut self) -> Vec<i16> {
+            if !self.waiting && self.next.as_ref().is_some_and(|next| !next.is_empty()) {
+                self.turn();
+            }
+            let take = if self.still() { 0 } else { self.now.len().min(FRAME) };
+            let mut frame: Vec<i16> = self.now.drain(..take).collect();
+            frame.resize(FRAME, 0);
+            self.level = self.level * 0.7 + rms(&frame) * 4.0 * 0.3;
+            frame
+        }
+    }
+
+    static PLAYBACK: LazyLock<Mutex<Playback>> = LazyLock::new(Default::default);
 
     /// 实时语音合成出来的（16 位小端）
     pub fn play(pcm: &[u8]) {
+        let pcm = pcm.as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair));
         let mut playback = PLAYBACK.lock().unwrap();
-        playback.queue.extend(pcm.as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair)));
+        match &mut playback.next {
+            Some(next) => next.extend(pcm),
+            None => playback.now.extend(pcm),
+        }
     }
 
-    pub fn clear_audio() {
-        PLAYBACK.lock().unwrap().queue.clear();
+    /// next：正在念的接着念，后面给的来了再换过去；不然当场停
+    pub fn clear_audio(next: bool) {
+        let mut playback = PLAYBACK.lock().unwrap();
+        playback.next = next.then(Vec::new);
+        if !next {
+            playback.now.clear();
+        }
     }
 
-    pub fn duck(on: bool) {
-        PLAYBACK.lock().unwrap().ducked = on;
+    pub fn wait(on: bool) {
+        PLAYBACK.lock().unwrap().waiting = on;
     }
 
     /// 48 kHz → 16 kHz：三个取平均（比线性插值少混叠，听写够用）
@@ -42260,6 +42322,7 @@ mod calls {
         let start = Instant::now();
         let mut sent = 0u64;
         let mut playing = false;
+        let mut last = None::<Instant>;
         let mut picture = Vec::new();
         while !stop.load(Ordering::Relaxed) {
             let due = (start.elapsed().as_millis() / 20) as u64;
@@ -42267,12 +42330,7 @@ mod calls {
             while sent < due && count < 10 {
                 let (frame, level) = {
                     let mut playback = PLAYBACK.lock().unwrap();
-                    let gain = if playback.ducked { 0.3 } else { 1.0 };
-                    let take = playback.queue.len().min(FRAME);
-                    let mut frame: Vec<i16> = playback.queue.drain(..take).map(|sample| (sample as f32 * gain) as i16).collect();
-                    frame.resize(FRAME, 0);
-                    playback.level = playback.level * 0.7 + rms(&frame) * 4.0 * 0.3;
-                    (frame, playback.level)
+                    (playback.frame(), playback.level)
                 };
                 engine.feed(&frame);
                 sent += 1;
@@ -42285,7 +42343,14 @@ mod calls {
             if sent < due {
                 sent = due;
             }
-            let now_playing = !PLAYBACK.lock().unwrap().queue.is_empty();
+            let now_playing = {
+                let mut playback = PLAYBACK.lock().unwrap();
+                if playback.sounds() {
+                    last = Some(Instant::now());
+                }
+                playback.sounding = last.is_some_and(|at| at.elapsed() < TAIL);
+                playback.sounding
+            };
             if now_playing != playing {
                 playing = now_playing;
                 crate::voice::call_playing(playing);
@@ -42750,12 +42815,7 @@ mod calls {
 
         fn start_media(&mut self, engine: &'static call_engine::Call, greeting: String, enroll: bool) {
             HEARD.lock().unwrap().clear();
-            {
-                let mut playback = PLAYBACK.lock().unwrap();
-                playback.queue.clear();
-                playback.ducked = false;
-                playback.level = 0.0;
-            }
+            *PLAYBACK.lock().unwrap() = Playback::default();
             // 接过实时语音那一路（本地语音没起着时要等它起来）：另起线程，不卡信令；起好了先开口，这时电话已经挂了就收掉
             let media = MEDIA_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
             let (channel, name) = (self.current.channel.clone(), self.peer_name());
@@ -42791,7 +42851,7 @@ mod calls {
             VIDEO_CHANNEL.lock().unwrap().clear();
             CAMERA.lock().unwrap().take();
             HEARD.lock().unwrap().clear();
-            PLAYBACK.lock().unwrap().queue.clear();
+            clear_audio(false);
             crate::voice::stop_call();
         }
 
@@ -43503,6 +43563,36 @@ mod calls {
     mod tests {
         use super::*;
 
+        /// 用户说话时照念，说完了、新的回答来了才在停顿处换过去，中间不空着；还没出声的等他说完
+        #[test]
+        fn turns_to_the_newest_answer() {
+            let mut playback = Playback::default();
+            playback.now.extend([1000; FRAME * 3]);
+            playback.now.extend([0; GAP * 2]);
+            playback.now.extend([1000; FRAME * 40]);
+            (playback.sounding, playback.waiting, playback.next) = (true, true, Some(vec![2000; FRAME]));
+            // 新的来了，他还在说：照念
+            assert_eq!(playback.frame(), [1000; FRAME]);
+            assert!(playback.sounds());
+            playback.waiting = false;
+            let heard: Vec<i16> = (0..4).flat_map(|_| playback.frame()).collect();
+            let at = heard.iter().position(|sample| *sample == 2000).unwrap();
+            assert!((FRAME * 2..FRAME * 2 + GAP / 4).contains(&at) && heard[..FRAME * 2] == [1000; FRAME * 2], "{at}");
+            assert!(heard[at..at + FRAME] == [2000; FRAME] && !playback.sounds());
+            // 等不到停顿：很快收住就换
+            playback.now.extend([1000; FRAME * 100]);
+            playback.next = Some(vec![2000; FRAME]);
+            let heard = playback.frame();
+            assert!(heard[..FADE].is_sorted_by(|a, b| a >= b) && heard[FADE - 1] < 10 && heard[FADE..] == [2000; FRAME - FADE]);
+            playback.now.clear();
+            // 还没出声的：他说着就等着，说完了再念
+            (playback.sounding, playback.waiting) = (false, true);
+            playback.now.extend([3000; FRAME]);
+            assert!(!playback.sounds() && playback.frame() == [0; FRAME]);
+            playback.waiting = false;
+            assert!(playback.sounds() && playback.frame() == [3000; FRAME]);
+        }
+
         #[test]
         fn wire_and_ice_servers() {
             assert_eq!(to_wire("offer", "v=0", ""), ("offer".into(), "v=0".into()));
@@ -43565,7 +43655,7 @@ mod call_phone {
     //!   loud {samples}（听到的大声采样数，变了就报）、pictures {count, width, height}（解出来的画面）、text-open、text {text}、
     //!   work-open、work {message}（工作通道上收到的一条，拼好的）、work-closed、extra-open {label}、extra {label, text}、extra-closed {label}
 
-    use std::io::BufRead;
+    use std::io::{BufRead, Write};
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
@@ -43645,12 +43735,18 @@ mod call_phone {
         let engine = {
             let sender = Mutex::new(sender.clone());
             let (loud, pictures, size) = (loud.clone(), pictures.clone(), size.clone());
+            // EDITH_FRIDAY_PHONE_RAW：听到的原样接着写进这个文件（48 kHz 16 位小端）
+            let raw = std::env::var_os("EDITH_FRIDAY_PHONE_RAW").and_then(|path| std::fs::File::create(path).ok()).map(Mutex::new);
             call_engine::Call::with_video(
                 move || {
                     let _ = sender.lock().unwrap().send(Input::Drain);
                 },
                 move |pcm| {
                     loud.fetch_add(pcm.iter().filter(|sample| sample.unsigned_abs() > 2000).count(), Ordering::Relaxed);
+                    if let Some(raw) = &raw {
+                        let bytes: Vec<u8> = pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+                        let _ = raw.lock().unwrap().write_all(&bytes);
+                    }
                 },
                 move |_, width, height| {
                     pictures.fetch_add(1, Ordering::Relaxed);
