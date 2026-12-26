@@ -12597,9 +12597,9 @@ mod loops {
         std::thread::spawn(|| DIRTY.each(Duration::from_millis(80), || crate::notify_all_clients("loops", state())));
     }
 
-    /// 有没暂停的任务（常驻的那份不退）
+    /// 有没暂停的、在跑的任务（常驻的那份不退）
     pub fn active() -> bool {
-        with(|loops| loops.tasks.iter().any(|task| !task.paused))
+        with(|loops| loops.tasks.iter().any(|task| !task.paused || task.running()))
     }
 
     /// 处理一条「/loop …」：建、列、停；回给人看的。conversation：在哪段会话里打的；by：user / agent。
@@ -12797,19 +12797,8 @@ mod loops {
                     dirty = true;
                     continue;
                 }
-                // 开始这一次：定点、间隔的从这次开始算下一次；自己定节奏的等它说；一次的跑完就删
-                task.last_run = Some(now);
-                task.run_count += 1;
-                task.run_times.retain(|at| (now - *at).num_seconds() < 86400);
-                task.run_times.push(now);
-                task.next_run = match task.trigger {
-                    Trigger::Itself | Trigger::Once(_) => None,
-                    _ => task.trigger.next_after(now),
-                };
-                task.run_started_at = Some(now);
-                task.run_turn.clear();
                 dirty = true;
-                due.push(task.clone());
+                due.push(begin(task, now));
             }
             if dirty {
                 save(loops);
@@ -12819,38 +12808,56 @@ mod loops {
         for (task, why) in missed {
             tell(&task, &why);
         }
-        for task in due {
-            std::thread::spawn(move || {
-                let outcome = match &*task.conversation {
-                    ASSISTANT => crate::assistant::run_loop(&task.run_text(), &task.source),
-                    id => crate::fire_loop(id, &task.run_text()),
-                };
-                let failed = outcome.as_ref().err().filter(|error| !error.is_empty()).map(|error| format!("没发出去：{error}"));
-                with(|loops| {
-                    let Some(current) = loops.tasks.iter_mut().find(|item| item.id == task.id) else { return };
-                    match outcome {
-                        Ok(turn) => current.run_turn = turn,
-                        Err(gone) if gone.is_empty() => {
-                            // 会话不在了：任务也删掉
-                            loops.tasks.retain(|item| item.id != task.id);
-                        }
-                        Err(error) => {
-                            current.run_started_at = None;
-                            current.record(Utc::now(), "failed", &error);
-                            match current.trigger {
-                                Trigger::Itself => current.next_run = Some(Utc::now() + chrono::Duration::minutes(SELF_DEFAULT_MINUTES)),
-                                Trigger::Once(_) => keep(current, &format!("没发出去：{error}")),
-                                _ => {}
-                            }
+        due.into_iter().for_each(send);
+    }
+
+    /// 开始这一次：定点、间隔的从这次开始算下一次；自己定节奏的等它说；一次的跑完就删
+    fn begin(task: &mut Task, now: DateTime<Utc>) -> Task {
+        task.last_run = Some(now);
+        task.run_count += 1;
+        task.run_times.retain(|at| (now - *at).num_seconds() < 86400);
+        task.run_times.push(now);
+        task.next_run = match task.trigger {
+            Trigger::Itself | Trigger::Once(_) => None,
+            _ => task.trigger.next_after(now),
+        };
+        task.run_started_at = Some(now);
+        task.run_turn.clear();
+        task.clone()
+    }
+
+    /// 交给它那段会话（助手）去做
+    fn send(task: Task) {
+        std::thread::spawn(move || {
+            let outcome = match &*task.conversation {
+                ASSISTANT => crate::assistant::run_loop(&task.run_text(), &task.source),
+                id => crate::fire_loop(id, &task.run_text()),
+            };
+            let failed = outcome.as_ref().err().filter(|error| !error.is_empty()).map(|error| format!("没发出去：{error}"));
+            with(|loops| {
+                let Some(current) = loops.tasks.iter_mut().find(|item| item.id == task.id) else { return };
+                match outcome {
+                    Ok(turn) => current.run_turn = turn,
+                    Err(gone) if gone.is_empty() => {
+                        // 会话不在了：任务也删掉
+                        loops.tasks.retain(|item| item.id != task.id);
+                    }
+                    Err(error) => {
+                        current.run_started_at = None;
+                        current.record(Utc::now(), "failed", &error);
+                        match current.trigger {
+                            Trigger::Itself => current.next_run = Some(Utc::now() + chrono::Duration::minutes(SELF_DEFAULT_MINUTES)),
+                            Trigger::Once(_) => keep(current, &format!("没发出去：{error}")),
+                            _ => {}
                         }
                     }
-                    save(loops);
-                });
-                if let Some(why) = failed {
-                    tell(&task, &why);
                 }
+                save(loops);
             });
-        }
+            if let Some(why) = failed {
+                tell(&task, &why);
+            }
+        });
     }
 
     /// 在跑的超过 6 小时没结果：这次算没做成
@@ -13021,19 +13028,14 @@ mod loops {
             }
             "loops.runNow" => {
                 let id = id()?;
-                let found = with(|loops| {
-                    let Some(task) = loops.tasks.iter_mut().find(|task| task.id == id) else { return false };
-                    if !task.running() {
-                        task.next_run = Some(Utc::now());
-                        task.paused = false;
-                        save(loops);
-                    }
-                    true
+                // 停着的跑这一次，还停着（同 Friday）
+                let task = with(|loops| {
+                    let task = loops.tasks.iter_mut().find(|task| task.id == id)?;
+                    let begun = (!task.running()).then(|| begin(task, Utc::now()));
+                    save(loops);
+                    Some(begun)
                 });
-                if !found {
-                    return Err(missing(&id));
-                }
-                tick();
+                task.ok_or_else(|| missing(&id))?.into_iter().for_each(send);
             }
             "loops.remove" => {
                 let id = id()?;

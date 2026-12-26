@@ -5476,7 +5476,7 @@ fn the_rest_of_friday_moves_in() {
     let order: Vec<&str> = entries.iter().map(|one| one["id"].as_str().unwrap()).collect();
     assert_eq!(order, ["J1", "OURS", "J2"]);
     let copied = rig.home.join("friday/assistant/attachments/20261201-aa/图.png");
-    assert_eq!(entries[0]["data"]["attachments"][0], json!(copied));
+    assert_eq!(Path::new(entries[0]["data"]["attachments"][0].as_str().unwrap()), copied);
     assert!(copied.is_file() && entries[2]["data"]["question"]["state"] == "closed", "{entries:?}");
     let channels = rig.client.request("assistant.channels.list", json!({}))["channels"].clone();
     assert_eq!(
@@ -5528,11 +5528,15 @@ fn the_assistant_keeps_its_own_loops() {
     assert_eq!(shown["params"]["entry"]["kind"], "user");
     rig.finish("t2", "该喝水了");
     wait("该喝水了");
-    let done = |rig: &mut Rig, count: u64, result: &str| {
+    let done = |rig: &mut Rig, count: u64, result: &str, paused: Value| {
         let event = rig.client.event("loops", |params| params["tasks"][0]["lastResult"] == result);
-        assert_eq!((&event["params"]["tasks"][0]["runCount"], event["params"]["tasks"].as_array().unwrap().len()), (&json!(count), 1));
+        let task = &event["params"]["tasks"][0];
+        assert_eq!((&task["runCount"], &task["paused"], event["params"]["tasks"].as_array().unwrap().len()), (&json!(count), &paused, 1));
     };
-    done(&mut rig, 1, "该喝水了");
+    done(&mut rig, 1, "该喝水了", Value::Null);
+
+    // 停着的点「马上跑」：跑这一次，还停着
+    rig.client.request("loops.setPaused", json!({ "id": task["id"], "paused": true }));
 
     // 清空助手的历史：换一段会话接着做
     let old = rig.session.clone();
@@ -5541,5 +5545,5 @@ fn the_assistant_keeps_its_own_loops() {
     rig.take_turn("t3");
     assert_ne!(rig.session, old);
     rig.finish("t3", "又该喝水了");
-    done(&mut rig, 2, "又该喝水了");
+    done(&mut rig, 2, "又该喝水了", json!(true));
 }
