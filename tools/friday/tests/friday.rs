@@ -128,7 +128,8 @@ impl Client {
                 Err(_) => break,
             }
         }
-        panic!("等不到 {what}；收到过：{:#?}", self.backlog.iter().map(|m| m["method"].clone()).collect::<Vec<_>>());
+        let last: Vec<String> = self.backlog.iter().rev().take(3).map(|message| message.to_string().chars().take(600).collect()).collect();
+        panic!("等不到 {what}；收到过：{:#?}\n最后几条：{last:#?}", self.backlog.iter().map(|m| m["method"].clone()).collect::<Vec<_>>());
     }
 
     fn reply(&mut self, id: u64) -> Value {
@@ -2062,7 +2063,8 @@ fn browser_tabs_live_in_the_resident_part() {
     let page = "data:text/html,<title>ready</title><input id=a autofocus><input id=b type=password>";
     let go = client.send("browser.navigate", json!({ "tab": tab, "url": page }));
     client.reply(go);
-    client.event("browser", |params| {
+    // 头一回开网页也慢（Windows arm64 的机器上过了 15 秒）
+    client.event_within(60, "browser", |params| {
         params["tabs"].as_array().unwrap().iter().any(|item| item["id"] == json!(tab) && item["title"] == "ready")
     });
     client.request("browser.container", json!({ "tab": tab, "width": 640, "height": 480 }));
