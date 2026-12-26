@@ -136,10 +136,10 @@ fn spawn_hub(name: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        // 有一个不露面的控制台，起的命令接着用（加上 DETACHED_PROCESS 就没有了，每跑一个冒一个黑窗口）
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        process.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        process.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
     process.spawn().map(|_| ()).map_err(|error| format!("起不了设备服务：{error}"))
 }

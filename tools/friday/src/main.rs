@@ -4657,16 +4657,16 @@ fn spawn_brain(workspace: &Path, linger: Option<&str>) -> Result<std::process::C
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // 不挂在这次 SSH 的作业里、不开窗口
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        // 不挂在这次 SSH 的作业里、不开窗口（DETACHED_PROCESS 不行：没有控制台的，它跑 git 这些时每次冒一个黑窗口）
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
         // 作业不许脱离（有的 SSH 服务这样）：退回不脱离（SSH 断了大脑可能跟着结束，下次连上来再起）
         if let Ok(child) = command.spawn() {
             return Ok(child);
         }
-        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
     command.spawn().map_err(failed)
 }
@@ -7398,10 +7398,10 @@ fn spawn_apart(what: &str) -> Result<u32, String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        // 有一个不露面的控制台，起的命令接着用。不能再加 DETACHED_PROCESS：那样这个就不算数了
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        process.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        process.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
     let mut child = process.spawn().map_err(|error| format!("起不了 {what}：{error}"))?;
     let pid = child.id();
