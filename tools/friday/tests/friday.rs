@@ -5690,3 +5690,73 @@ fn the_assistant_keeps_its_own_loops() {
     rig.finish("t3", "又该喝水了");
     done(&mut rig, 2, "又该喝水了", json!(true));
 }
+
+/// 没装本地语音的机器：客户端说它自己会听会念，就让它来——听到的报过来交给助手，助手说的一段段叫它念，插话、停下照旧
+#[test]
+fn talks_through_the_clients_own_ear_and_mouth() {
+    let mut rig = Rig::new("friday-own-voice");
+    // 不会的还是说没装
+    let start = |own: bool| json!({ "inputSampleRate": 16000, "outputSampleRate": 24000, "own": own });
+    let call = rig.client.send("voice.start", start(false));
+    let refused = rig.client.reply(call);
+    assert!(refused["error"]["message"].as_str().unwrap().contains("没装本地语音"), "{refused}");
+    rig.client.request("assistant.settings.update", json!({ "voicePatience": 2, "speechSpeed": 1.2 }));
+    let state = rig.client.request("voice.start", start(true));
+    assert_eq!(
+        (&state["active"], &state["own"], &state["pauseMs"], &state["state"]),
+        (&json!(true), &json!(true), &json!(800), &json!("listening"))
+    );
+    assert_eq!(rig.client.event("voice.speak", |p| p["type"] == "start")["params"]["speed"], 1.2);
+
+    let hears = |rig: &mut Rig, kind: &str, text: &str| rig.client.request("voice.listened", json!({ "type": kind, "text": text }));
+    let speaks = |rig: &mut Rig| {
+        let next = rig.client.event("voice.speak", |p| p["type"] != "start")["params"].clone();
+        next["text"].as_str().unwrap_or(next["type"].as_str().unwrap()).to_string()
+    };
+    hears(&mut rig, "speech_start", "");
+    hears(&mut rig, "partial", "看一下");
+    rig.client.event("voice.state", |p| p["caption"] == "看一下");
+    hears(&mut rig, "final", "看一下日志");
+    assert!(rig.take_turn("t1").contains("看一下日志"));
+    rig.push("t1", "text", json!({ "text": "好，" }));
+    assert_eq!(speaks(&mut rig), "好，");
+    // 它说响了：这边才知道在念
+    rig.client.request("voice.playing", json!({ "playing": true }));
+    rig.client.event("voice.state", |p| p["state"] == "speaking");
+    rig.push("t1", "text", json!({ "text": "没有报错。" }));
+    rig.finish("t1", "好，没有报错。");
+    assert_eq!([speaks(&mut rig), speaks(&mut rig)], ["没有报错。", "flush"]);
+    rig.client.request("voice.spoken", json!({ "type": "done" }));
+    rig.client.request("voice.playing", json!({ "playing": false }));
+    rig.client.event("voice.state", |p| p["state"] == "listening");
+
+    // 它还在想、在写的时候又开口：先停一停，听完是插话就不念前面的了
+    hears(&mut rig, "final", "再跑一遍测试");
+    rig.take_turn("t2");
+    rig.push("t2", "text", json!({ "text": "这就跑。" }));
+    assert_eq!(speaks(&mut rig), "这就跑。");
+    hears(&mut rig, "speech_start", "");
+    rig.client.event("voice.duck", |p| p["on"] == true);
+    hears(&mut rig, "final", "先等一下");
+    assert_eq!(speaks(&mut rig), "cancel");
+    rig.client.event("voice.clearAudio", |_| true);
+    rig.client.event("voice.duck", |p| p["on"] == false);
+    // 附和的不算
+    hears(&mut rig, "speech_start", "");
+    hears(&mut rig, "final", "嗯");
+    rig.client.event("voice.duck", |p| p["on"] == false);
+    assert!(rig.take_turn("t3").contains("先等一下"));
+
+    // 点停、挂断
+    let stop = rig.client.send("voice.interrupt", json!({}));
+    let asked = rig.resident.wait_for(5, |message| message["method"] == "sessions.stop").unwrap();
+    reply(&mut rig.resident, &asked, json!({}));
+    rig.client.reply(stop);
+    assert_eq!(speaks(&mut rig), "cancel");
+    rig.client.event("voice.state", |p| p["state"] == "listening");
+    assert_eq!(rig.client.request("voice.stop", json!({}))["active"], false);
+    rig.finish("t3", "");
+    // 挂了以后报来的不收
+    hears(&mut rig, "final", "还在吗");
+    assert_eq!(rig.client.request("voice.state", json!({}))["active"], false);
+}

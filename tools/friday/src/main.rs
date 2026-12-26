@@ -26777,6 +26777,25 @@ mod voice {
         Call(String),
     }
 
+    /// 念话的那头：本地语音的连接，或者客户端自己（没装本地语音、它那边的系统会听会念）。说的是同一套话
+    #[derive(Clone)]
+    enum Speaker {
+        Local(wsclient::Writer),
+        Own(String),
+    }
+
+    impl Speaker {
+        fn text(&self, message: &str) {
+            match self {
+                Speaker::Local(writer) => drop(writer.text(message)),
+                Speaker::Own(client) => {
+                    let message = serde_json::from_str(message).unwrap_or_default();
+                    crate::notify_clients(std::slice::from_ref(client), "voice.speak", message);
+                }
+            }
+        }
+    }
+
     struct Voice {
         sink: Sink,
         /// 说的话记成的来源（voice / call:<渠道>）
@@ -26806,7 +26825,7 @@ mod voice {
         /// 发了打断、还没收到「已打断」：这时到的音频是打断前念的，丢掉
         discarding: bool,
         transcriber: Option<wsclient::Writer>,
-        speaker: Option<wsclient::Writer>,
+        speaker: Option<Speaker>,
         /// 用户插话：念着的压低了
         ducked: bool,
         /// 开口了、这句还没定稿（final / speech_end 之前）：算还在说（同 Friday AssistantCalls::hearing()）
@@ -26858,11 +26877,36 @@ mod voice {
         }
     }
 
+    impl Voice {
+        /// 客户端自己听、自己念
+        fn own(&self) -> bool {
+            matches!(self.speaker, Some(Speaker::Own(_)))
+        }
+    }
+
+    /// 停多久算说完一句（设置 voicePatience：很快交 / 标准 / 边想边说）
+    fn patience() -> u32 {
+        match crate::assistant::config()["voicePatience"].as_i64().unwrap_or(1) {
+            0 => 300,
+            2 => 800,
+            _ => 450,
+        }
+    }
+
     static VOICE: LazyLock<Mutex<Option<Voice>>> = LazyLock::new(|| Mutex::new(None));
     static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-    /// 这台的本地语音能不能用（装了、开着、清单里有听录音和说话）
+    /// 这台能不能用语音：助手开着，本地语音装了、开着、清单里有听录音和说话
     fn available() -> Result<(), String> {
+        local_ready()?;
+        assistant_ready()
+    }
+
+    fn assistant_ready() -> Result<(), String> {
+        if crate::assistant::enabled() { Ok(()) } else { Err("这台的助手关着：在助手的设置里打开才能用语音".into()) }
+    }
+
+    fn local_ready() -> Result<(), String> {
         let state = crate::powers::state();
         let voice = state["powers"].as_array().into_iter().flatten().find(|power| power["id"] == "voice").cloned();
         let Some(voice) = voice.filter(|voice| voice["installedVersion"].as_str().is_some_and(|version| !version.is_empty())) else {
@@ -26874,9 +26918,6 @@ mod voice {
         let declared: Vec<&str> = voice["capabilities"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         if !declared.contains(&"transcription") || !declared.contains(&"speech") {
             return Err("这台的本地语音不能实时听写、边写边读".into());
-        }
-        if !crate::assistant::enabled() {
-            return Err("这台的助手关着：在助手的设置里打开才能用语音".into());
         }
         Ok(())
     }
@@ -26904,7 +26945,7 @@ mod voice {
         let ready = available();
         match voice {
             Some(voice) if voice.sink == Sink::Client(client.to_string()) => json!({
-                "available": ready.is_ok(), "active": true, "state": voice.state, "caption": voice.caption, "pending": voice.pending,
+                "available": true, "own": voice.own(), "pauseMs": patience(), "active": true, "state": voice.state, "caption": voice.caption, "pending": voice.pending,
                 "error": voice.error, "held": voice.held, "filtering": voice.filtering,
             }),
             other => json!({
@@ -26950,19 +26991,24 @@ mod voice {
         voice.as_mut().filter(|voice| voice.generation == generation).map(change)
     }
 
-    /// voice.start：开始听写、连上合成；一台只有一路，原来的那一路停下（在打电话时不行）
-    pub fn start(client: &str, owner: &str, input_rate: u32, output_rate: u32) -> Result<Value, String> {
+    /// voice.start：开始听写、连上合成；一台只有一路，原来的那一路停下（在打电话时不行）。
+    /// own：客户端说它自己会听会念——没有本地语音能用时就让它来
+    pub fn start(client: &str, owner: &str, input_rate: u32, output_rate: u32, own: bool) -> Result<Value, String> {
         if VOICE.lock().unwrap().as_ref().is_some_and(|voice| matches!(voice.sink, Sink::Call(_))) {
             return Err("助手正在打电话：挂了再用语音".into());
         }
-        start_sink(Sink::Client(client.to_string()), owner, input_rate, output_rate, "voice")?;
+        start_sink(Sink::Client(client.to_string()), owner, input_rate, output_rate, "voice", own && local_ready().is_err())?;
         Ok(state_of(VOICE.lock().unwrap().as_ref(), client))
     }
 
-    fn start_sink(sink: Sink, owner: &str, input_rate: u32, output_rate: u32, source: &str) -> Result<(), String> {
-        available()?;
-        let (url, token) = crate::powers::ensure_running("voice", Duration::from_secs(150))?;
-        let host = url.trim_start_matches("http://").trim_end_matches('/');
+    fn start_sink(sink: Sink, owner: &str, input_rate: u32, output_rate: u32, source: &str, own: bool) -> Result<(), String> {
+        assistant_ready()?;
+        let local = if own {
+            None
+        } else {
+            local_ready()?;
+            Some(crate::powers::ensure_running("voice", Duration::from_secs(150))?)
+        };
         let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let previous = VOICE.lock().unwrap().take();
         if let Some(previous) = previous {
@@ -26980,19 +27026,22 @@ mod voice {
                 );
             }
         }
-        let (transcriber, mut transcribe_reader) = wsclient::connect(&format!("ws://{host}/v1/realtime/transcribe?token={token}"))?;
-        // 说完一句等多久（设置 voicePatience：很快交 / 标准 / 边想边说）；能算声纹就每句带上
-        let silence = match crate::assistant::config()["voicePatience"].as_i64().unwrap_or(1) {
-            0 => 300,
-            2 => 800,
-            _ => 450,
+        let supported = !own && speaker_supported();
+        let (transcriber, speaker, readers) = match (&local, &sink) {
+            (Some((url, token)), _) => {
+                let host = url.trim_start_matches("http://").trim_end_matches('/');
+                let (transcriber, hears) = wsclient::connect(&format!("ws://{host}/v1/realtime/transcribe?token={token}"))?;
+                // 能算声纹就每句带上
+                transcriber.text(
+                    &json!({ "type": "start", "sample_rate": input_rate, "language": "auto", "end_silence_ms": patience(), "partials": true, "speaker": supported })
+                        .to_string(),
+                );
+                let (speaker, says) = wsclient::connect(&format!("ws://{host}/v1/realtime/speak?token={token}"))?;
+                (Some(transcriber), Speaker::Local(speaker), Some((hears, says)))
+            }
+            (None, Sink::Client(client)) => (None, Speaker::Own(client.clone()), None),
+            (None, Sink::Call(_)) => return Err("电话要用本地语音".into()),
         };
-        let supported = speaker_supported();
-        transcriber.text(
-            &json!({ "type": "start", "sample_rate": input_rate, "language": "auto", "end_silence_ms": silence, "partials": true, "speaker": supported })
-                .to_string(),
-        );
-        let (speaker, mut speak_reader) = wsclient::connect(&format!("ws://{host}/v1/realtime/speak?token={token}"))?;
         // 助手的音色、语速（设置 › 助手 › 声音）；每一轮开头按设置再对一次（retune）
         let tuning = crate::assistant::config();
         let (voice_name, speed) = (crate::assistant::speech_voice(&tuning), crate::assistant::speech_speed(&tuning, 0));
@@ -27017,7 +27066,7 @@ mod voice {
             muted: false,
             held_back: String::new(),
             discarding: false,
-            transcriber: Some(transcriber),
+            transcriber,
             speaker: Some(speaker),
             ducked: false,
             hearing: false,
@@ -27034,81 +27083,20 @@ mod voice {
             turn_chars: 0,
             tuning,
         });
-        // 听写：开口（插话时压低念着的）、实时字幕、定稿交给大脑
+        let Some((mut hears, mut says)) = readers else { return Ok(()) };
         std::thread::spawn(move || {
-            while let Some(message) = transcribe_reader.next() {
+            while let Some(message) = hears.next() {
                 let Message::Text(text) = message else { continue };
                 let Ok(event) = serde_json::from_str::<Value>(&text) else { continue };
                 if with(generation, |_| ()).is_none() {
                     return;
                 }
-                match event["type"].as_str() {
-                    Some("speech_start") => {
-                        let duck = with(generation, |voice| {
-                            voice.hearing = true;
-                            let duck = voice.speaking && !voice.ducked;
-                            voice.ducked |= duck;
-                            duck
-                        });
-                        if duck == Some(true) {
-                            emit("voice.duck", json!({ "on": true }));
-                        }
-                    }
-                    Some("partial") => {
-                        with(generation, |voice| {
-                            voice.hearing = true;
-                            voice.caption = event["text"].as_str().unwrap_or("").to_string();
-                        });
-                        emit_state();
-                    }
-                    Some("final") => {
-                        let said = event["text"].as_str().unwrap_or("").trim().to_string();
-                        let vector = crate::voiceprint::vector_of(&event["speaker"]);
-                        let duration = match (event["start_ms"].as_i64(), event["end_ms"].as_i64()) {
-                            (Some(start), Some(end)) if end > start => end - start,
-                            _ => -1,
-                        };
-                        let held = with(generation, |voice| {
-                            voice.caption.clear();
-                            voice.hearing = false;
-                            if voice.held && !said.is_empty() {
-                                voice.pending.push_str(&said);
-                            }
-                            voice.held
-                        });
-                        emit_state();
-                        if held == Some(false) && !said.is_empty() {
-                            heard_sentence(generation, &said, vector, duration);
-                        }
-                        // 这句定稿了（有字时 final 代替 speech_end，原来压低的要等念完才放回来）：交出去的念着的已经停了；
-                        // 没交的（附和、杂音、不像你的、随身攒着等它说完的）接着照常念（同 Friday：附和、咳嗽不停）
-                        let unduck = with(generation, |voice| std::mem::take(&mut voice.ducked));
-                        if unduck == Some(true) {
-                            emit("voice.duck", json!({ "on": false }));
-                        }
-                    }
-                    Some("speech_end") => {
-                        let unduck = with(generation, |voice| {
-                            voice.caption.clear();
-                            voice.hearing = false;
-                            std::mem::take(&mut voice.ducked)
-                        });
-                        if unduck == Some(true) {
-                            emit("voice.duck", json!({ "on": false }));
-                        }
-                        emit_state();
-                    }
-                    Some("error") => {
-                        with(generation, |voice| voice.error = event["message"].as_str().unwrap_or("听写出错").to_string());
-                        emit_state();
-                    }
-                    _ => {}
-                }
+                listened(generation, &event);
             }
         });
         // 合成：音频按 20 毫秒一帧发给客户端，念完了回到听
         std::thread::spawn(move || {
-            while let Some(message) = speak_reader.next() {
+            while let Some(message) = says.next() {
                 let Some(rate) = with(generation, |voice| voice.output_rate) else { return };
                 match message {
                     // 打断之后、合成回「已打断」之前到的是打断前念的：丢掉
@@ -27137,31 +27125,102 @@ mod voice {
                     }
                     Message::Text(text) => {
                         let Ok(event) = serde_json::from_str::<Value>(&text) else { continue };
-                        // 念完了（喇叭还在放的等它放完）；打断的（cancelled）由打断的那边改状态
-                        if event["type"] == "cancelled" {
-                            with(generation, |voice| voice.discarding = false);
-                        }
-                        if matches!(event["type"].as_str(), Some("done" | "cancelled")) {
-                            let done = event["type"] == "done";
-                            let unduck = with(generation, |voice| {
-                                if done && voice.turn.is_none() {
-                                    voice.speaking = false;
-                                    if !voice.playing {
-                                        voice.state = "listening".into();
-                                    }
-                                }
-                                std::mem::take(&mut voice.ducked)
-                            });
-                            if unduck == Some(true) {
-                                emit("voice.duck", json!({ "on": false }));
-                            }
-                            emit_state();
-                        }
+                        spoken(generation, &event);
                     }
                 }
             }
         });
         Ok(())
+    }
+
+    /// 听写来的（本地语音的连接、客户端自己听的都是这几种）：开口（插话时压低念着的）、实时字幕、定稿交给大脑
+    fn listened(generation: u64, event: &Value) {
+        match event["type"].as_str() {
+            Some("speech_start") => {
+                let duck = with(generation, |voice| {
+                    voice.hearing = true;
+                    let duck = voice.speaking && !voice.ducked;
+                    voice.ducked |= duck;
+                    duck
+                });
+                if duck == Some(true) {
+                    emit("voice.duck", json!({ "on": true }));
+                }
+            }
+            Some("partial") => {
+                with(generation, |voice| {
+                    voice.hearing = true;
+                    voice.caption = event["text"].as_str().unwrap_or("").to_string();
+                });
+                emit_state();
+            }
+            Some("final") => {
+                let said = event["text"].as_str().unwrap_or("").trim().to_string();
+                let vector = crate::voiceprint::vector_of(&event["speaker"]);
+                let duration = match (event["start_ms"].as_i64(), event["end_ms"].as_i64()) {
+                    (Some(start), Some(end)) if end > start => end - start,
+                    _ => -1,
+                };
+                let held = with(generation, |voice| {
+                    voice.caption.clear();
+                    voice.hearing = false;
+                    if voice.held && !said.is_empty() {
+                        voice.pending.push_str(&said);
+                    }
+                    voice.held
+                });
+                emit_state();
+                if held == Some(false) && !said.is_empty() {
+                    heard_sentence(generation, &said, vector, duration);
+                }
+                // 这句定稿了（有字时 final 代替 speech_end，原来压低的要等念完才放回来）：交出去的念着的已经停了；
+                // 没交的（附和、杂音、不像你的、随身攒着等它说完的）接着照常念（同 Friday：附和、咳嗽不停）
+                let unduck = with(generation, |voice| std::mem::take(&mut voice.ducked));
+                if unduck == Some(true) {
+                    emit("voice.duck", json!({ "on": false }));
+                }
+            }
+            Some("speech_end") => {
+                let unduck = with(generation, |voice| {
+                    voice.caption.clear();
+                    voice.hearing = false;
+                    std::mem::take(&mut voice.ducked)
+                });
+                if unduck == Some(true) {
+                    emit("voice.duck", json!({ "on": false }));
+                }
+                emit_state();
+            }
+            Some("error") => {
+                with(generation, |voice| voice.error = event["message"].as_str().unwrap_or("听写出错").to_string());
+                emit_state();
+            }
+            _ => {}
+        }
+    }
+
+    /// 念完了、已打断
+    fn spoken(generation: u64, event: &Value) {
+        // 念完了（喇叭还在放的等它放完）；打断的（cancelled）由打断的那边改状态
+        if event["type"] == "cancelled" {
+            with(generation, |voice| voice.discarding = false);
+        }
+        if matches!(event["type"].as_str(), Some("done" | "cancelled")) {
+            let done = event["type"] == "done";
+            let unduck = with(generation, |voice| {
+                if done && voice.turn.is_none() {
+                    voice.speaking = false;
+                    if !voice.playing {
+                        voice.state = "listening".into();
+                    }
+                }
+                std::mem::take(&mut voice.ducked)
+            });
+            if unduck == Some(true) {
+                emit("voice.duck", json!({ "on": false }));
+            }
+            emit_state();
+        }
     }
 
     fn close(voice: &Voice) {
@@ -27171,7 +27230,9 @@ mod voice {
         }
         if let Some(writer) = &voice.speaker {
             writer.text(&json!({ "type": "cancel" }).to_string());
-            writer.close();
+            if let Speaker::Local(writer) = writer {
+                writer.close();
+            }
         }
     }
 
@@ -27632,15 +27693,17 @@ mod voice {
 
     /// 喇叭放没放完（客户端的 voice.playing、通话的节拍线程）：放完了、也不在念就回到听
     fn set_playing(generation: u64, playing: bool) {
-        let finished = with(generation, |voice| {
+        let changed = with(generation, |voice| {
             voice.playing = playing;
+            // 客户端自己念的：声音不经过这里，它说响了才知道
+            let begun = playing && voice.own() && voice.state != "speaking";
             let finished = !playing && !voice.speaking && voice.state == "speaking";
-            if finished {
-                voice.state = "listening".into();
+            if begun || finished {
+                voice.state = if begun { "speaking" } else { "listening" }.into();
             }
-            finished
+            begun || finished
         });
-        if finished == Some(true) {
+        if changed == Some(true) {
             emit_state();
         }
     }
@@ -27656,7 +27719,7 @@ mod voice {
 
     /// 电话接通了：这一路接过来（听电话里的 16 kHz、念 48 kHz 送进通话），说的话来源 call:<渠道>
     pub fn start_call(channel: &str, name: &str) -> Result<(), String> {
-        start_sink(Sink::Call(channel.to_string()), &format!("电话里的 {name}"), 16000, 48000, &crate::calls::source_for(channel))
+        start_sink(Sink::Call(channel.to_string()), &format!("电话里的 {name}"), 16000, 48000, &crate::calls::source_for(channel), false)
     }
 
     /// 电话挂了：这一路停下（大脑还在为它想的不停：回复照样记进日志）
@@ -27716,7 +27779,7 @@ mod voice {
                 let owner = params["owner"].as_str().unwrap_or(client).to_string();
                 let input = params["inputSampleRate"].as_u64().unwrap_or(16000) as u32;
                 let output = params["outputSampleRate"].as_u64().unwrap_or(16000) as u32;
-                start(client, &owner, input, output).map_err(|error| (crate::NOT_ALLOWED, error))
+                start(client, &owner, input, output, params["own"] == json!(true)).map_err(|error| (crate::NOT_ALLOWED, error))
             }
             "voice.stop" => {
                 let stopped = {
@@ -27740,6 +27803,14 @@ mod voice {
                         .and_then(|voice| voice.transcriber.clone())
                 {
                     writer.binary(&pcm);
+                }
+                Ok(json!({}))
+            }
+            // 客户端自己听到的、自己念完了
+            "voice.listened" | "voice.spoken" => {
+                let own = VOICE.lock().unwrap().as_ref().is_some_and(Voice::own);
+                if let Some(generation) = current(client).filter(|_| own) {
+                    if method == "voice.listened" { listened(generation, params) } else { spoken(generation, params) }
                 }
                 Ok(json!({}))
             }

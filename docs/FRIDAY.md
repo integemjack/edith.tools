@@ -166,6 +166,10 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   记进助手的日志（来源 `voice`），助手的回复边到边念（「（不说）」不念）。按住说话（`voice.held`）松开前攒着；
   回话时开口压低音量（`voice.duck`），说完一句算插话：念的停下、客户端丢掉没放的（`voice.clearAudio`），这一步剩下的字不念，看到插话的下一步照常念；
   「停」（`voice.interrupt`）停下大脑这一轮；打断之后、合成回「已打断」之前到的音频丢掉。一台同时一路：后开的接过来，原来那一路 `active` 变假、说明被谁接过去。
+- **客户端自己会听会念**（EDITH 桌面客户端在 macOS 上用系统自带的）：`voice.start {…, own: true}`，本地语音能用照旧用它；没装、关着才由客户端来，回的状态带 `own: true`、
+  `pauseMs`（停多久算说完一句，设置「说完等多久」）。这时客户端当自己是本地语音，说的是同一套话：听到的报 `voice.listened {type, text}`（`speech_start` / `partial` / `final` / `speech_end`），
+  要念的收 `voice.speak {type: start | text | flush | cancel, text?, speed?}`，念完、打断了报 `voice.spoken {type: done | cancelled}`；喇叭响没响照旧报 `voice.playing`。
+  算不了声纹（谁说的都听）；打电话、登记声纹还是要本地语音。
 - **念一条回答**（EDITH 桌面客户端回答下面的「念」）：`voice.read {text, part}` 念 Markdown 的第 `part` 段（从 0 起），回 `{pcm, sampleRate, parts}`。
   代码块、公式、网址不念；头一段 60 字以内（早点出声），后面每段 300 字以内。用「说话」现在选的那个和助手的音色、语速；不要助手开着。客户端快放完了再要下一段。
 - **语音输入**（特性 `dictation`，EDITH 桌面客户端的输入框用；同 Friday 的 Dictation）：`voice.dictate {sampleRate}` 开始，`voice.dictateFeed {pcm}` 送录音
