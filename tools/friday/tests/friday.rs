@@ -5843,6 +5843,69 @@ fn talks_through_the_clients_own_ear_and_mouth() {
     assert_eq!(rig.client.request("voice.state", json!({}))["active"], false);
 }
 
+/// 念着旧的、更新的等着换，这时又说了一句：等着的那条也过时了，直接换到最后的。听错一句、它刚问完你，都不卡住
+#[test]
+fn only_the_newest_answer_is_spoken() {
+    let mut rig = Rig::new("friday-newest-voice");
+    rig.client.request("voice.start", json!({ "inputSampleRate": 16000, "outputSampleRate": 24000, "own": true }));
+    let hears = |rig: &mut Rig, kind: &str, text: &str| {
+        rig.client.request("voice.listened", json!({ "type": kind, "text": text, "message": text }));
+    };
+    let speaks = |rig: &mut Rig| {
+        let next = rig.client.event("voice.speak", |p| p["type"] != "start")["params"].clone();
+        next["text"].as_str().unwrap_or(next["type"].as_str().unwrap()).to_string()
+    };
+    hears(&mut rig, "final", "讲讲备份");
+    rig.take_turn("t1");
+    rig.push("t1", "text", json!({ "text": "昨晚的备份做完了。" }));
+    assert_eq!(speaks(&mut rig), "昨晚的备份做完了。");
+    rig.client.request("voice.playing", json!({ "playing": true }));
+    hears(&mut rig, "final", "那放在哪");
+    rig.push("t1", "stats", json!({}));
+    rig.take_turn("t2");
+    // 你又开口了，它才写出来：交过去等着
+    hears(&mut rig, "speech_start", "");
+    rig.client.event("voice.duck", |p| p["on"] == true);
+    rig.push("t2", "text", json!({ "text": "在外置盘。" }));
+    assert_eq!([speaks(&mut rig), speaks(&mut rig)], ["cancel", "在外置盘。"]);
+    rig.client.event("voice.clearAudio", |p| p["next"] == true);
+    hears(&mut rig, "final", "先看看磁盘还剩多少");
+    assert_eq!(speaks(&mut rig), "cancel");
+    rig.client.event("voice.clearAudio", |p| p["next"] == true);
+    rig.client.event("voice.duck", |p| p["on"] == false);
+    rig.push("t2", "text", json!({ "text": "一共三份。" }));
+    rig.push("t2", "stats", json!({}));
+    rig.take_turn("t3");
+    rig.push("t3", "text", json!({ "text": "还剩一半，要清一下吗？" }));
+    assert_eq!([speaks(&mut rig), speaks(&mut rig)], ["cancel", "还剩一半，要清一下吗？"]);
+    rig.client.event("voice.clearAudio", |p| p["next"] == true);
+
+    // 这句听错了：不会再有定稿，念的照常放
+    hears(&mut rig, "partial", "清");
+    rig.client.event("voice.duck", |p| p["on"] == true);
+    hears(&mut rig, "error", "显存不够");
+    rig.client.event("voice.duck", |p| p["on"] == false);
+    rig.client.event("voice.state", |p| p["error"] == "显存不够" && p["caption"] == "");
+
+    // 它问完了，你接着它的话答：不是回声
+    rig.finish("t3", "还剩一半，要清一下吗？");
+    assert_eq!(speaks(&mut rig), "flush");
+    rig.client.request("voice.spoken", json!({ "type": "done" }));
+    rig.client.request("voice.playing", json!({ "playing": false }));
+    hears(&mut rig, "speech_start", "");
+    hears(&mut rig, "final", "要清一下");
+    assert!(rig.take_turn("t4").contains("要清一下"));
+    // 问句还没念完就答了一个字
+    rig.push("t4", "text", json!({ "text": "旧的三份都删？" }));
+    assert_eq!(speaks(&mut rig), "旧的三份都删？");
+    rig.client.request("voice.playing", json!({ "playing": true }));
+    rig.finish("t4", "旧的三份都删？");
+    assert_eq!(speaks(&mut rig), "flush");
+    hears(&mut rig, "speech_start", "");
+    hears(&mut rig, "final", "行");
+    assert!(rig.take_turn("t5").contains("行"));
+}
+
 /// 服务端这头的 WebSocket：握手（回请求的路径），读一条，拼一帧
 #[cfg(unix)]
 fn ws_accept(stream: &TcpStream) -> (String, BufReader<TcpStream>) {
@@ -6068,6 +6131,29 @@ fn local_voice_goes_on_until_the_new_answer() {
     voice.hears("final", "停");
     let (new, how) = heard_until(&mut rig, "voice.clearAudio");
     assert!(how["next"].is_null() && new.contains(&880) && !new.contains(&440), "{how} {new:?}");
+}
+
+/// 本地语音起得慢时别的不跟着等；说着话它没了，说一声、收掉
+#[cfg(unix)]
+#[test]
+fn a_slow_start_holds_nobody_up_and_a_lost_voice_is_told() {
+    let home = scratch("friday-lost-voice");
+    let voice = FakeVoice::install(&home, 0.0);
+    let program = home.join("friday/powers/voice/1.0.0/voice");
+    let script = std::fs::read_to_string(&program).unwrap();
+    std::fs::write(&program, script.replacen("echo", "sleep 3\necho", 1)).unwrap();
+    let mut rig = Rig::on(home, json!({}));
+    let began = Instant::now();
+    let starting = rig.client.send("voice.start", json!({ "inputSampleRate": 16000, "outputSampleRate": 24000 }));
+    rig.client.request("powers.state", json!({}));
+    assert!(began.elapsed() < Duration::from_secs(2), "等了 {:?}", began.elapsed());
+    assert_eq!(rig.client.reply(starting)["result"]["active"], true);
+    voice.hears("partial", "看一");
+    rig.client.event("voice.state", |p| p["caption"] == "看一");
+    voice.0.lock().unwrap().take().unwrap().shutdown(std::net::Shutdown::Both).unwrap();
+    let state = rig.client.event("voice.state", |p| p["active"] == false)["params"].clone();
+    assert!(state["error"].as_str().unwrap().contains("本地语音断了"), "{state}");
+    assert_eq!(rig.client.request("voice.state", json!({}))["active"], false);
 }
 
 /// 合成比说话慢（M1 上念一秒要算一秒多）：一句里不断，要停就停在句子之间
