@@ -24428,9 +24428,17 @@ mod caps {
     /// 内置六项选模型：智能体指定的（候选 id、本地提供方 id，或服务连接 id 在那家里自动挑）优先；否则设置里选的；
     /// 再否则按自动的顺序挨个查能不能用，取第一个能用的
     fn resolved_model(kind: &str, preferred: Option<&str>) -> Result<(Target, Candidate), Error> {
-        // 模型列表还没拉到的（刚装、刚升级）：先现拉一次再挑
+        // 模型列表还没拉到的（刚装、刚升级）：已经有能用的就在后台拉，不然哪家连不上，每次调用都得陪它等到超时
+        let ready = match preferred {
+            Some(preferred) => candidates(kind).iter().any(|one| one.id == preferred || one.id.starts_with(&format!("{preferred}|"))),
+            None => current(kind).is_some(),
+        };
         for (base, secret) in pending_listings(kind) {
-            fetch_listing_now(&base, secret.as_deref());
+            if ready {
+                refresh_listing(&base, secret.as_deref(), false);
+            } else {
+                fetch_listing_now(&base, secret.as_deref());
+            }
         }
         let title = kind_title(kind);
         let all = candidates(kind);

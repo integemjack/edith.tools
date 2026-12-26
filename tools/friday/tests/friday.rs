@@ -5116,7 +5116,10 @@ fn listens_with_an_online_service() {
     let (base, log) = fake_service();
     let ear =
         json!({ "id": "ear", "title": "听写站", "baseURL": base.replace("/v1", "/ear/v1"), "model": "m", "apiKeySecret": "FAKE_KEY" });
-    let mut rig = Rig::with("friday-online-ear", json!({ "engines": [ear], "defaultEngine": "ear" }));
+    // 另有一家接了连接就不吭声：不能让每一句都陪它等到超时
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = json!({ "id": "dead", "title": "挂着的站", "baseURL": format!("http://{}/v1", silent.local_addr().unwrap()), "model": "d" });
+    let mut rig = Rig::with("friday-online-ear", json!({ "engines": [ear, dead], "defaultEngine": "ear" }));
     let asked = || log.lock().unwrap().iter().filter(|(path, _)| path == "/ear/v1/audio/transcriptions").count();
     // 一截录音：多少毫秒、多响
     let sound = |ms: usize, loud: f32| -> Value {
