@@ -22445,7 +22445,8 @@ mod caps {
     /// 能力现在对智能体可见：内置六项有能用的模型（或模型列表还在拉），新能力至少有一个允许的提供方
     fn usable(kind: &str) -> bool {
         if builtin(kind).is_some() {
-            return current(kind).is_some() || !pending_listings(kind).is_empty();
+            // 先看还没拉到的：反过来的话，列表正好在两句中间到了，两头都落空
+            return !pending_listings(kind).is_empty() || current(kind).is_some();
         }
         !providers(kind, false).is_empty()
     }
