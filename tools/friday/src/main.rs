@@ -149,11 +149,12 @@ fn edith_home() -> PathBuf {
 /// 真实路径（Windows 去掉 \\?\，同 EDITH）
 fn canonical(path: &Path) -> PathBuf {
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let text = path.to_string_lossy().into_owned();
-    match text.strip_prefix(r"\\?\") {
-        Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
-        _ => path,
-    }
+    PathBuf::from(unverbatim(&path.to_string_lossy()))
+}
+
+/// 去掉 Windows 的 \\?\（UNC 的不动）
+fn unverbatim(path: &str) -> &str {
+    path.strip_prefix(r"\\?\").filter(|rest| !rest.starts_with("UNC\\")).unwrap_or(path)
 }
 
 /// 同 EDITH 的 home::find_workspace：往上找到第一个有 .edith/ 的目录（全局数据目录、家目录的不算），到 git 仓库的根为止
@@ -4381,7 +4382,7 @@ fn handle_brain_message(brain: &Arc<Brain>, message: Value) {
     }
 }
 
-/// 登记里在跑的大脑（`~/.edith/instances/`，接入地址连得上的），新起的在前
+/// 登记里在跑的大脑（`~/.edith/instances/`，接入地址连得上的），新起的在前。目录照 workspace_key 的写法：旧版 EDITH 在 Windows 上登记的带 \\?\，不去掉就对不上，会再起一个
 fn registry() -> Vec<Value> {
     let mut entries: Vec<Value> = std::fs::read_dir(edith_home().join("instances"))
         .into_iter()
@@ -4393,6 +4394,10 @@ fn registry() -> Vec<Value> {
                 .as_str()
                 .and_then(|address| address.parse().ok())
                 .is_some_and(|address| TcpStream::connect_timeout(&address, Duration::from_millis(500)).is_ok())
+        })
+        .map(|mut entry| {
+            entry["workspace"] = json!(unverbatim(entry["workspace"].as_str().unwrap_or("")));
+            entry
         })
         .collect();
     entries.sort_by(|a, b| b["started"].as_str().cmp(&a["started"].as_str()));
@@ -12845,6 +12850,8 @@ mod loops {
                     Err(error) => {
                         current.run_started_at = None;
                         current.record(Utc::now(), "failed", &error);
+                        // 列表里看得到为什么没做
+                        current.last_result = brief(&format!("没发出去：{error}"), 400);
                         match current.trigger {
                             Trigger::Itself => current.next_run = Some(Utc::now() + chrono::Duration::minutes(SELF_DEFAULT_MINUTES)),
                             Trigger::Once(_) => keep(current, &format!("没发出去：{error}")),

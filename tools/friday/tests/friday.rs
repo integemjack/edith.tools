@@ -192,7 +192,8 @@ fn register(home: &Path, brain: &FakeBrain, work: &Path) {
     std::fs::create_dir_all(&dir).unwrap();
     let entry = json!({
         "address": brain.address, "token": brain.token, "pid": std::process::id(),
-        "workspace": common_path(work), "started": "2026-10-24T10:00:00+08:00",
+        // 照 v0.1.99 以前的 EDITH 在 Windows 上登记的样子（带 \\?\）
+        "workspace": std::fs::canonicalize(work).unwrap(), "started": "2026-10-24T10:00:00+08:00",
     });
     std::fs::write(dir.join("work-1.json"), entry.to_string()).unwrap();
 }
