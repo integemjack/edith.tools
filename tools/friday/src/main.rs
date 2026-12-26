@@ -22316,6 +22316,34 @@ mod caps {
         current(kind).is_some()
     }
 
+    /// 听录音现在用哪个：id、叫什么、是不是本机的
+    pub fn hears_with() -> Option<(String, String, bool)> {
+        // 刚起来、模型列表还没拉到：等一等，有连不上的也不多等
+        if current("transcription").is_none() {
+            for (base, secret) in pending_listings("transcription") {
+                refresh_listing(&base, secret.as_deref(), false);
+            }
+            let start = std::time::Instant::now();
+            let fetching = || with_listings(|listings| !listings.fetching.is_empty()) && !pending_listings("transcription").is_empty();
+            while fetching() && start.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        current("transcription").map(|candidate| (candidate.id.clone(), candidate.label(), candidate.local))
+    }
+
+    /// 一个录音文件里说了什么；没听出来是空的。by：只用这一个（空的照设置挑）
+    pub fn transcribe(path: &str, by: &str) -> Result<String, String> {
+        let arguments = Map::from_iter([("audio".to_string(), json!(path)), ("provider".to_string(), json!(by))]);
+        let (ok, heard, _) = act("transcribe_audio", &arguments, None, "");
+        let heard = heard.trim();
+        // 没成的后半截是说给智能体听的
+        if !ok {
+            return Err(heard.split('。').next().unwrap_or("").to_string());
+        }
+        Ok(if heard == capnet::transcript(&[]) { String::new() } else { heard.to_string() })
+    }
+
     /// 能力现在对智能体可见：内置六项有能用的模型（或模型列表还在拉），新能力至少有一个允许的提供方
     fn usable(kind: &str) -> bool {
         if builtin(kind).is_some() {
@@ -27764,7 +27792,8 @@ mod voice {
                 crate::channels::read_part(params["text"].as_str().unwrap_or(""), part).map_err(|error| (-32603, error))
             }
             "voice.dictate" => {
-                dictate(client, params["sampleRate"].as_u64().unwrap_or(16000) as u32, params["enroll"] == json!(true));
+                let allowed = params["online"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+                dictate(client, params["sampleRate"].as_u64().unwrap_or(16000) as u32, params["enroll"] == json!(true), allowed);
                 Ok(json!({}))
             }
             // 你的声纹：登记过没有；do：reset 恢复成登记时的，clear 删掉（电话里登记的那份一起）
@@ -27827,6 +27856,8 @@ mod voice {
         /// 本地语音还没连上时录的先攒着，连上了一起送
         writer: Option<wsclient::Writer>,
         early: Vec<u8>,
+        /// 没有本地语音时能用哪家听录音的服务（空的是没有，或者用的本地语音）
+        online: String,
         /// 定稿的几句、正在说的这句
         said: Vec<String>,
         partial: String,
@@ -27844,6 +27875,8 @@ mod voice {
     /// 说完了再等多久没动静就算定稿了、最多等多久（从连上起算）
     const DICTATION_GRACE: Duration = Duration::from_millis(900);
     const DICTATION_TIMEOUT: Duration = Duration::from_secs(6);
+    /// 说完了，在线的服务最多等它多久
+    const ONLINE_TIMEOUT: Duration = Duration::from_secs(40);
 
     impl Dictation {
         fn text(&self) -> String {
@@ -27869,6 +27902,9 @@ mod voice {
         /// 报给客户端的
         fn report(&self, active: bool, error: &str) -> Value {
             let mut report = json!({ "active": active, "text": self.text(), "error": error });
+            if !self.online.is_empty() {
+                report["online"] = json!(self.online);
+            }
             if let Some(list) = &self.enroll {
                 report["count"] = json!(list.len());
                 report["short"] = json!(self.short);
@@ -27885,13 +27921,14 @@ mod voice {
         }
     }
 
-    fn dictate(client: &str, rate: u32, enroll: bool) {
+    fn dictate(client: &str, rate: u32, enroll: bool, allowed: Vec<String>) {
         stop_dictation(client, true);
         let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let dictation = Dictation {
             generation,
             writer: None,
             early: Vec::new(),
+            online: String::new(),
             said: Vec::new(),
             partial: String::new(),
             hearing: false,
@@ -27903,13 +27940,164 @@ mod voice {
         DICTATIONS.lock().unwrap().insert(client.to_string(), dictation);
         let client = client.to_string();
         std::thread::spawn(move || {
-            let error = listen(&client, generation, rate, enroll).err().unwrap_or_default();
+            let error = listen(&client, generation, rate, enroll, &allowed).err().unwrap_or_default();
             // 自己断的、起不来的；被停掉的已经不在了
             end_dictation(&client, generation, &error);
         });
     }
 
-    fn listen(client: &str, generation: u64, rate: u32, enroll: bool) -> Result<(), String> {
+    /// 说到哪断句：在线的听录音服务一次认一段，按停顿把录音切成一句一句。多响算在说话，比的是最近三秒里最静的那一下
+    /// （说话的字与字之间总有空，风扇一直响着没有）
+    struct Sentences {
+        rate: u32,
+        levels: std::collections::VecDeque<f32>,
+        /// 到现在最响的
+        top: f32,
+        /// 还没说完的这句（没开口时只留最近一小截，免得切掉头一个字）
+        now: Vec<i16>,
+        /// 不够一帧的
+        rest: Vec<i16>,
+        speaking: bool,
+        /// 连着多少帧响着、静着；这句里一共响了多少帧
+        loud: usize,
+        quiet: usize,
+        voiced: usize,
+    }
+
+    impl Sentences {
+        /// 一帧 30 毫秒：响够 3 帧算开口，静够 24 帧（0.7 秒）算说完，一句最长 25 秒
+        const FRAME: usize = 33;
+        const START: usize = 3;
+        const END: usize = 24;
+        const LONGEST: usize = 25;
+        const RECENT: usize = 100;
+
+        fn new(rate: u32) -> Sentences {
+            Sentences {
+                rate,
+                levels: Default::default(),
+                top: 0.0,
+                now: Vec::new(),
+                rest: Vec::new(),
+                speaking: false,
+                loud: 0,
+                quiet: 0,
+                voiced: 0,
+            }
+        }
+
+        /// 又录到一截：说完了的几句
+        fn feed(&mut self, pcm: &[u8]) -> Vec<Vec<i16>> {
+            self.rest.extend(pcm.as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair)));
+            let frame = (self.rate as usize / Self::FRAME).max(1);
+            let mut done = Vec::new();
+            let whole = self.rest.len() / frame * frame;
+            for samples in self.rest.drain(..whole).collect::<Vec<_>>().chunks(frame) {
+                let level = (samples.iter().map(|&sample| (sample as f32 / 32768.0).powi(2)).sum::<f32>() / frame as f32).sqrt();
+                self.top = self.top.max(level);
+                self.levels.push_back(level);
+                if self.levels.len() > Self::RECENT {
+                    self.levels.pop_front();
+                }
+                let speech = level > self.enough();
+                (self.loud, self.quiet) = if speech { (self.loud + 1, 0) } else { (0, self.quiet + 1) };
+                self.voiced += speech as usize;
+                self.now.extend(samples);
+                if !self.speaking {
+                    self.speaking = self.loud >= Self::START;
+                    if !self.speaking {
+                        let extra = self.now.len().saturating_sub(self.rate as usize * 3 / 10);
+                        self.now.drain(..extra);
+                        self.voiced = self.loud;
+                    }
+                } else if self.quiet >= Self::END || self.now.len() >= self.rate as usize * Self::LONGEST {
+                    done.extend(self.last());
+                }
+            }
+            done
+        }
+
+        /// 多响算在说话。一开口就说、还没听到静下来的样子：底噪最多当成这么响
+        fn enough(&self) -> f32 {
+            (self.levels.iter().copied().fold(0.02, f32::min) * 2.5).max(0.005)
+        }
+
+        /// 像是有人说了话，只是太轻、没断出句来
+        fn faint(&self) -> bool {
+            self.top > (self.enough() * 0.6).max(0.003)
+        }
+
+        /// 正在说的这句到此为止；太短的（碰了一下麦克风）不算
+        fn last(&mut self) -> Option<Vec<i16>> {
+            let said = std::mem::take(&mut self.now);
+            let worth = self.speaking && self.voiced >= 6;
+            (self.speaking, self.loud, self.quiet, self.voiced) = (false, 0, 0, 0);
+            worth.then_some(said)
+        }
+    }
+
+    /// 没有能用的本地语音（没装、关着，或者没有给这种机器的）：一句一句交给在线的听录音服务，说完一句出一句
+    fn listen_online(client: &str, generation: u64, rate: u32, by: &str) -> Result<(), String> {
+        let folder = std::env::temp_dir();
+        let mut sentences = Sentences::new(rate);
+        // 一句都没切出来的（说得太轻）：停下时整段交上去
+        let (mut heard, mut all) = (0, Vec::new());
+        report_dictation(client, generation);
+        loop {
+            let taken =
+                with_dictation(client, generation, |dictation| (std::mem::take(&mut dictation.early), dictation.finishing.is_some()));
+            let Some((audio, over)) = taken else { return Ok(()) };
+            let mut said = sentences.feed(&audio);
+            if heard == 0 && said.is_empty() {
+                all.extend_from_slice(&audio);
+                let extra = all.len().saturating_sub(rate as usize * 2 * 60) & !1;
+                all.drain(..extra);
+            }
+            if over {
+                said.extend(sentences.last());
+                if heard == 0 && said.is_empty() && all.len() >= rate as usize && sentences.faint() {
+                    said.push(crate::capnet::Pcm::from_bytes(&all, rate, 1).samples);
+                }
+            }
+            for samples in said {
+                heard += 1;
+                let path = folder.join(format!("edith-dictation-{}-{generation}-{heard}.wav", std::process::id()));
+                std::fs::write(&path, crate::capnet::wav(&crate::capnet::Pcm { samples, rate, channels: 1 }))
+                    .map_err(|error| format!("录音存不下：{error}"))?;
+                let words = crate::caps::transcribe(&path.to_string_lossy(), by);
+                let _ = std::fs::remove_file(&path);
+                let words = words?;
+                if with_dictation(client, generation, |dictation| dictation.said.push(words)).is_none() {
+                    return Ok(());
+                }
+                report_dictation(client, generation);
+            }
+            if over {
+                let nothing = heard == 0 && all.len() >= rate as usize * 2;
+                return if nothing { Err("没听到说话：声音太轻，或者周围太吵".into()) } else { Ok(()) };
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// 还是这一路的话，看一眼、改一下
+    fn with_dictation<T>(client: &str, generation: u64, change: impl FnOnce(&mut Dictation) -> T) -> Option<T> {
+        DICTATIONS.lock().unwrap().get_mut(client).filter(|dictation| dictation.generation == generation).map(change)
+    }
+
+    fn listen(client: &str, generation: u64, rate: u32, enroll: bool, allowed: &[String]) -> Result<(), String> {
+        let here = crate::powers::is_enabled("voice") && crate::powers::can("voice", "realtimeTranscription");
+        if !here
+            && !enroll
+            && let Some((by, label, local)) = crate::caps::hears_with()
+        {
+            // 录音要发出去的：报上是哪家，用户答应过这一家的才用
+            let yes = local || allowed.contains(&label);
+            with_dictation(client, generation, |dictation| dictation.online = label);
+            if yes {
+                return listen_online(client, generation, rate, &by);
+            }
+        }
         if !crate::powers::is_installed("voice") {
             return Err("这台没装本地语音：设置 › 能力 里装好「本地语音」才能用语音".into());
         }
@@ -28025,15 +28213,20 @@ mod voice {
         }
         let (client, generation) = (client.to_string(), dictation.generation);
         std::thread::spawn(move || {
-            loop {
+            let error = loop {
                 std::thread::sleep(Duration::from_millis(50));
                 match DICTATIONS.lock().unwrap().get(&client).filter(|dictation| dictation.generation == generation) {
                     None => return,
-                    Some(dictation) if dictation.over() => break,
+                    Some(dictation) if dictation.over() => break "",
+                    Some(dictation)
+                        if !dictation.online.is_empty() && dictation.finishing.is_some_and(|at| at.elapsed() > ONLINE_TIMEOUT) =>
+                    {
+                        break "在线的听录音服务一直没回话";
+                    }
                     Some(_) => {}
                 }
-            }
-            end_dictation(&client, generation, "");
+            };
+            end_dictation(&client, generation, error);
         });
     }
 
@@ -28051,6 +28244,7 @@ mod voice {
                 generation: 1,
                 writer: None,
                 early: Vec::new(),
+                online: String::new(),
                 said: vec![],
                 partial: String::new(),
                 hearing: false,
@@ -28081,6 +28275,41 @@ mod voice {
             assert!(dictation.over());
         }
 
+        /// 在线的一次认一段：按停顿断句，头一个字不切掉；底噪不算说话，碰一下麦克风不算一句；一直不停的切开
+        #[test]
+        fn cuts_at_the_pauses() {
+            use super::Sentences;
+            let rate = 16000;
+            // 多少毫秒、多响（正弦的峰值）；响过 0.05 的是在说话，一秒三个字、字与字之间有空
+            let sound = |parts: &[(usize, f32)]| -> Vec<u8> {
+                let samples = parts.iter().flat_map(|&(ms, loud)| {
+                    (0..ms * rate / 1000).map(move |i| {
+                        let word = (i as f32 / rate as f32 * 3.0 * std::f32::consts::PI).sin().abs().max(0.01);
+                        ((i as f32 * 0.17).sin() * loud * if loud > 0.05 { word } else { 1.0 } * 32767.0) as i16
+                    })
+                });
+                samples.flat_map(i16::to_le_bytes).collect()
+            };
+            let hear = |parts: &[(usize, f32)]| -> (Vec<usize>, Option<usize>) {
+                let mut sentences = Sentences::new(rate as u32);
+                // 麦克风一截一截地给，长短不齐
+                let done = sound(parts).chunks(1110).flat_map(|chunk| sentences.feed(chunk)).map(|said| said.len() * 1000 / rate).collect();
+                (done, sentences.last().map(|said| said.len() * 1000 / rate))
+            };
+            let near = |ms: usize, want: usize| ms.abs_diff(want) <= 90;
+            // 两句，中间停 1 秒；第二句说完就按了停
+            let (done, last) = hear(&[(1500, 0.002), (2000, 0.2), (1000, 0.002), (1200, 0.2)]);
+            assert!(done.len() == 1 && near(done[0], 200 + 2000 + 720), "{done:?}");
+            assert!(last.is_some_and(|ms| ms >= 1200 && near(ms, 1200 + 200)), "{last:?}");
+            // 句子里顿一下（0.4 秒）不断开
+            assert_eq!(hear(&[(500, 0.002), (800, 0.2), (400, 0.002), (800, 0.2), (1000, 0.002)]).0.len(), 1);
+            // 风扇一直响着（比开头估的底噪响）、碰了一下麦克风：都不是说话
+            assert_eq!(hear(&[(4000, 0.012), (100, 0.5), (2000, 0.012)]), (vec![], None));
+            // 一口气说一分钟
+            let (done, last) = hear(&[(60_000, 0.2)]);
+            assert!(done.len() == 2 && done.iter().all(|&ms| near(ms, 25_000)) && last.is_some(), "{done:?} {last:?}");
+        }
+
         /// 单独登记声纹：太短的、没算出声纹的不算，够三句就交出来；报的带收了几句
         #[test]
         fn enrolls_three_long_sentences() {
@@ -28088,6 +28317,7 @@ mod voice {
                 generation: 1,
                 writer: None,
                 early: Vec::new(),
+                online: String::new(),
                 said: vec![],
                 partial: String::new(),
                 hearing: true,
@@ -38646,11 +38876,8 @@ mod channels {
             return reply(id, &message.chat_key, &format!("没收到这个{}：{}", media_title(&message.media_kind), message.media_error));
         }
         if message.media_kind == "audio" {
-            let mut arguments = Map::new();
-            arguments.insert("path".into(), json!(message.media_path));
-            let (ok, heard, _) = crate::caps::act("transcribe_audio", &arguments, None, "");
-            let heard = heard.trim().to_string();
-            if ok && !heard.is_empty() {
+            let heard = crate::caps::transcribe(&message.media_path, "").unwrap_or_default();
+            if !heard.is_empty() {
                 let words = if message.text.trim().is_empty() { heard } else { format!("{}\n{heard}", message.text.trim()) };
                 return submit(id, &message, &words, &[], true);
             }

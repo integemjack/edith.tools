@@ -2258,6 +2258,12 @@ fn fake_service() -> (String, RequestLog) {
                 "/v1/chat/completions" => json!({ "choices": [{ "message": { "role": "assistant", "content": "图里是一只猫" } }] }),
                 "/v1/images/generations" => json!({ "data": [{ "b64_json": base64::engine::general_purpose::STANDARD.encode(png) }] }),
                 "/voice/v1/models" => json!({ "data": [{ "id": "gw-tts" }] }),
+                "/ear/v1/models" => json!({ "data": [{ "id": "whisper-1" }] }),
+                // 听录音：第几次听的就回第几句
+                "/ear/v1/audio/transcriptions" => {
+                    let count = seen.lock().unwrap().iter().filter(|(asked, _)| *asked == path).count();
+                    json!({ "text": format!("第 {count} 句。") })
+                }
                 "/voice/v1/audio/speech" if last["voice"] == "nobody" => json!({ "error": { "message": "没有这个音色" } }),
                 _ => json!({ "error": { "message": "no such path" } }),
             };
@@ -3835,6 +3841,7 @@ fn fake_chat() -> (String, ChatLog, std::sync::Arc<std::sync::Mutex<Vec<Value>>>
                     (true, _) => json!({ "success": true, "messageId": id }),
                     (_, "getMe") => json!({ "ok": true, "result": { "first_name": "助手" } }),
                     (_, "getUpdates") => json!({ "ok": true, "result": taken }),
+                    (_, "getFile") => json!({ "ok": true, "result": { "file_path": "voice/a.oga" } }),
                     _ => json!({ "ok": true, "result": { "message_id": id } }),
                 };
                 if !refused {
@@ -5011,10 +5018,17 @@ struct Rig {
 
 impl Rig {
     fn new(name: &str) -> Rig {
+        Rig::with(name, json!({}))
+    }
+
+    /// config：config.json 里写什么
+    fn with(name: &str, config: Value) -> Rig {
         let home = scratch(name);
         let work = home.join("work");
         std::fs::create_dir_all(work.join(".git")).unwrap();
         write_session(&home, &work);
+        std::fs::write(home.join("config.json"), config.to_string()).unwrap();
+        std::fs::write(home.join("secrets.json"), json!({ "FAKE_KEY": "k" }).to_string()).unwrap();
         let brain = FakeBrain::new();
         register(&home, &brain, &work);
         let (base, log, updates) = fake_chat();
@@ -5093,6 +5107,64 @@ impl Rig {
 /// 发到聊天工具的这一种请求
 fn sent(log: &ChatLog, method: &str) -> Vec<Value> {
     log.lock().unwrap().iter().filter(|(name, _)| name == method).map(|(_, body)| body.clone()).collect()
+}
+
+/// 没有本地语音的机器：语音输入可以交给在线的听录音服务（用户答应过那一家才用），说完一句出一句；
+/// 聊天工具里发来的语音消息转成字交给助手
+#[test]
+fn listens_with_an_online_service() {
+    let (base, log) = fake_service();
+    let ear =
+        json!({ "id": "ear", "title": "听写站", "baseURL": base.replace("/v1", "/ear/v1"), "model": "m", "apiKeySecret": "FAKE_KEY" });
+    let mut rig = Rig::with("friday-online-ear", json!({ "engines": [ear], "defaultEngine": "ear" }));
+    let asked = || log.lock().unwrap().iter().filter(|(path, _)| path == "/ear/v1/audio/transcriptions").count();
+    // 一截录音：多少毫秒、多响
+    let sound = |ms: usize, loud: f32| -> Value {
+        let samples = (0..ms * 16).map(|i| ((i as f32 * 0.17).sin() * loud * 32767.0) as i16);
+        json!({ "pcm": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, samples.flat_map(i16::to_le_bytes).collect::<Vec<u8>>()) })
+    };
+
+    // 没答应过的：不发出去，报上是哪家（刚起来、模型列表还没拉到也说得出）
+    rig.client.request("voice.dictate", json!({ "sampleRate": 16000 }));
+    let said = rig.client.event("voice.dictation", |params| params["active"] == false)["params"].clone();
+    let by = said["online"].as_str().unwrap_or("").to_string();
+    assert!(by.contains("whisper-1") && said["error"].as_str().unwrap().contains("没装本地语音"), "{said}");
+    assert_eq!(asked(), 0);
+    // 答应的是别的一家也不算
+    rig.client.request("voice.dictate", json!({ "sampleRate": 16000, "online": ["别家"] }));
+    rig.client.event("voice.dictation", |params| params["active"] == false);
+    assert_eq!(asked(), 0);
+
+    // 答应了：停顿一下就出一句，按了停出最后一句
+    rig.client.request("voice.dictate", json!({ "sampleRate": 16000, "online": [by] }));
+    rig.client.event("voice.dictation", |params| params["active"] == true && params["online"] == json!(by));
+    for (ms, loud) in [(400, 0.0), (900, 0.3), (900, 0.0)] {
+        rig.client.request("voice.dictateFeed", sound(ms, loud));
+    }
+    rig.client.event("voice.dictation", |params| params["text"] == "第 1 句。");
+    rig.client.request("voice.dictateFeed", sound(900, 0.3));
+    rig.client.request("voice.dictateStop", json!({}));
+    let last = rig.client.event("voice.dictation", |params| params["active"] == false)["params"].clone();
+    assert_eq!((last["text"].as_str(), last["error"].as_str()), (Some("第 1 句。第 2 句。"), Some("")), "{last}");
+    // 开着没说话：什么都不发，说没听到
+    rig.client.request("voice.dictate", json!({ "sampleRate": 16000, "online": [by] }));
+    rig.client.request("voice.dictateFeed", sound(1500, 0.001));
+    rig.client.request("voice.dictateStop", json!({}));
+    let last = rig.client.event("voice.dictation", |params| params["active"] == false)["params"].clone();
+    assert!(last["error"].as_str().unwrap().contains("没听到说话") && asked() == 2, "{last}");
+    // 一开就停了：不用说
+    rig.client.request("voice.dictate", json!({ "sampleRate": 16000, "online": [by] }));
+    rig.client.request("voice.dictateStop", json!({}));
+    let last = rig.client.event("voice.dictation", |params| params["active"] == false)["params"].clone();
+    assert_eq!((last["text"].as_str(), last["error"].as_str(), asked()), (Some(""), Some(""), 2), "{last}");
+
+    // 聊天工具里的语音
+    rig.add("telegram", "7");
+    rig.updates.lock().unwrap().push(json!({ "update_id": 1, "message": { "message_id": 11, "from": { "id": 7, "first_name": "小王" },
+        "chat": { "id": 7, "type": "private" }, "voice": { "file_id": "v1", "mime_type": "audio/ogg" } } }));
+    let words = rig.take_turn("t1");
+    assert!(words.contains("第 3 句。") && !words.contains("发来一个"), "{words}");
+    rig.finish("t1", "好");
 }
 
 /// 助手发文件给用户（send_file）：在聊天工具里说的发回那个聊天，桌面端说的带 to_chat 才发；挂在那条回复上。
