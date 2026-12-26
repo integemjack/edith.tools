@@ -24,6 +24,8 @@
 //! 智能体的浏览器工具、会话的动静。
 //! 别的方法回 -32601（没有）或错误 4（这一版的 EDITH 还不支持）；server.features 只报做了的，客户端就不去用别的。
 
+mod bring;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::net::TcpStream;
@@ -5496,6 +5498,7 @@ fn ssh_only(method: &str) -> bool {
         || method.starts_with("sync.")
         || method.starts_with("assistant.export.")
         || method.starts_with("assistant.import.")
+        || method.starts_with("bring.")
         || matches!(
             method,
             "mcp.update"
@@ -5895,7 +5898,7 @@ fn handle(method: &str, params: &Value) -> Reply {
             storage::handle(method, params)
         }
         method
-            if ["powers.", "models.", "loops.", "hooks.", "plugins.", "prompts.", "storage.", "improve."]
+            if ["powers.", "models.", "loops.", "hooks.", "plugins.", "prompts.", "storage.", "improve.", "bring."]
                 .iter()
                 .any(|prefix| method.starts_with(prefix)) =>
         {
@@ -6940,6 +6943,7 @@ fn serve_request(client: &str, method: &str, params: &Value) -> Reply {
         method if method.starts_with("powers.") => powers_request(method, params),
         method if method.starts_with("models.") => models::request(client, method, params),
         method if method.starts_with("loops.") => loops::request(method, params),
+        method if method.starts_with("bring.") => bring::request(method, params),
         method if method == "scripts.state" || method.starts_with("tools.") => scripts::request(method, params),
         method if method.starts_with("hooks.") => hooks::request(method, params),
         method if method.starts_with("capabilities.") => caps::request(method, params),
@@ -7132,6 +7136,8 @@ fn serve() -> Result<(), String> {
         agent_powers::remove_retired();
         agent_powers::powers_changed();
     });
+    // 定时任务认得出哪段是助手的
+    assistant::load_session_id();
     loops::start();
     plugins::start();
     prompt_files::start();
@@ -9130,6 +9136,12 @@ mod powers {
             .collect();
         names.sort();
         names
+    }
+
+    /// 装着的本地语音有没有这个音色
+    pub fn has_voice(name: &str) -> bool {
+        let manager = MANAGER.lock().unwrap();
+        manager.installed.keys().any(|id| voices(&manager, id).iter().any(|voice| voice == name))
     }
 
     fn voices(manager: &Manager, id: &str) -> Vec<String> {
@@ -12318,9 +12330,11 @@ mod loops {
         number: i64,
         trigger: Trigger,
         content: String,
-        /// 会话 id（小写）
+        /// 会话 id（小写）；交给助手的是 ASSISTANT
         conversation: String,
-        /// user / agent
+        /// 跟助手说的时候在哪个聊天工具里（到点回到那里），别处说的是空的
+        source: String,
+        /// user / agent / assistant
         created_by: String,
         created_at: DateTime<Utc>,
         next_run: Option<DateTime<Utc>>,
@@ -12371,9 +12385,15 @@ mod loops {
         fn to_json(&self) -> Value {
             let mut value = json!({
                 "id": self.id, "number": self.number, "trigger": self.trigger.to_json(), "content": self.content,
-                "target": "conversation", "conversationID": crate::upper(&self.conversation), "createdBy": self.created_by,
+                "target": if self.conversation == ASSISTANT { "assistant" } else { "conversation" }, "createdBy": self.created_by,
                 "createdAt": iso(&self.created_at), "runCount": self.run_count, "history": self.history,
             });
+            if self.conversation != ASSISTANT {
+                value["conversationID"] = json!(crate::upper(&self.conversation));
+            }
+            if !self.source.is_empty() {
+                value["source"] = json!(self.source);
+            }
             for (key, at) in [("nextRun", &self.next_run), ("lastRun", &self.last_run), ("runStartedAt", &self.run_started_at)] {
                 if let Some(at) = at {
                     value[key] = json!(iso(at));
@@ -12401,7 +12421,8 @@ mod loops {
                 number: value["number"].as_i64().unwrap_or(0),
                 trigger: Trigger::from_json(&value["trigger"])?,
                 content: text("content"),
-                conversation: crate::lower(&text("conversationID")),
+                conversation: if value["target"] == "assistant" { ASSISTANT.into() } else { place(&text("conversationID")) },
+                source: text("source"),
                 created_by: if text("createdBy").is_empty() { "user".into() } else { text("createdBy") },
                 created_at: parse_time(&value["createdAt"]).unwrap_or_else(Utc::now),
                 next_run: parse_time(&value["nextRun"]),
@@ -12460,6 +12481,19 @@ mod loops {
         loaded: bool,
     }
 
+    /// 交给助手的任务记这个，不记它那段会话的编号：清空历史会换一段（存成 target: assistant，同 Friday）
+    const ASSISTANT: &str = "#assistant";
+
+    /// 这段会话的任务记在哪
+    fn place(conversation: &str) -> String {
+        let id = crate::lower(conversation);
+        if crate::assistant::session_id().is_some_and(|own| own == id) { ASSISTANT.into() } else { id }
+    }
+
+    fn stored(place: &str) -> Option<crate::Stored> {
+        if place == ASSISTANT { crate::assistant::stored() } else { crate::stored_session(place) }
+    }
+
     static LOOPS: LazyLock<Mutex<Loops>> = LazyLock::new(|| Mutex::new(Loops::default()));
     static DIRTY: crate::Nudge = crate::Nudge::new();
 
@@ -12494,13 +12528,13 @@ mod loops {
                 .tasks
                 .iter()
                 .filter(sent)
-                .filter(|task| !working.is_some_and(|working| working.contains(&task.conversation.as_str())))
+                .filter(|task| !working.is_some_and(|working| working.iter().any(|id| place(id) == task.conversation)))
                 .cloned()
                 .collect()
         });
         let mut brains = None;
         for task in stuck {
-            let Some(session) = crate::stored_session(&task.conversation) else { continue };
+            let Some(session) = stored(&task.conversation) else { continue };
             if crate::workspace_key(if session.cwd.is_empty() { continue } else { &session.cwd }) != workspace {
                 continue;
             }
@@ -12509,7 +12543,7 @@ mod loops {
             let written = session.updated.map(DateTime::<Utc>::from);
             let answer = || {
                 let last = session.history.last().filter(|last| last["role"] == "assistant")?;
-                (working.is_some() && written >= task.run_started_at && !crate::assistant::was_cut(&task.conversation, brains))
+                (working.is_some() && written >= task.run_started_at && !crate::assistant::was_cut(&session.id, brains))
                     .then(|| last["content"].as_str().filter(|text| !text.trim().is_empty()))?
             };
             match answer() {
@@ -12544,7 +12578,7 @@ mod loops {
             // 大脑也没了的（机器重启）：没有谁会连上来，这里看一遍
             let mut there: Vec<String> =
                 with(|loops| loops.tasks.iter().filter(|task| task.running()).map(|t| t.conversation.clone()).collect());
-            there = there.iter().filter_map(|id| crate::stored_session(id)).map(|session| crate::workspace_key(&session.cwd)).collect();
+            there = there.iter().filter_map(|id| stored(id)).map(|session| crate::workspace_key(&session.cwd)).collect();
             there.sort();
             there.dedup();
             if !there.is_empty() {
@@ -12576,7 +12610,11 @@ mod loops {
             Ok(command) => command,
             Err(error) => return format!("没建成：{error}。\n{}", usage()),
         };
-        let conversation = crate::lower(conversation);
+        let conversation = place(conversation);
+        let (by, source) = match by {
+            "agent" if conversation == ASSISTANT => ("assistant", crate::assistant::told_from()),
+            _ => (by, String::new()),
+        };
         let reply = with(|loops| {
             let owns = |task: &Task| task.conversation == conversation;
             match command {
@@ -12640,6 +12678,7 @@ mod loops {
                         trigger,
                         content,
                         conversation: conversation.clone(),
+                        source,
                         created_by: by.to_string(),
                         created_at: now,
                         next_run,
@@ -12782,7 +12821,10 @@ mod loops {
         }
         for task in due {
             std::thread::spawn(move || {
-                let outcome = crate::fire_loop(&task.conversation, &task.run_text());
+                let outcome = match &*task.conversation {
+                    ASSISTANT => crate::assistant::run_loop(&task.run_text(), &task.source),
+                    id => crate::fire_loop(id, &task.run_text()),
+                };
                 let failed = outcome.as_ref().err().filter(|error| !error.is_empty()).map(|error| format!("没发出去：{error}"));
                 with(|loops| {
                     let Some(current) = loops.tasks.iter_mut().find(|item| item.id == task.id) else { return };
@@ -12829,6 +12871,7 @@ mod loops {
 
     /// 大脑里一轮做完了（done）：是哪个任务的那一次就收下结果
     pub fn on_done(session: &str, turn: &str, data: &Value) {
+        let session = place(session);
         let id = with(|loops| {
             loops
                 .tasks
@@ -12891,13 +12934,45 @@ mod loops {
         });
     }
 
+    pub fn ids() -> std::collections::HashSet<String> {
+        with(|loops| loops.tasks.iter().map(|task| task.id.clone()).collect())
+    }
+
+    /// Friday 存的一个：做什么、什么时候（看不懂的是 None）
+    pub fn describe(value: &Value) -> Option<(String, String)> {
+        let content = value["content"].as_str().filter(|content| !content.trim().is_empty())?;
+        Some((brief(content, 80), Trigger::from_json(&value["trigger"])?.describe()))
+    }
+
+    /// 从 Friday 搬来一个，先停着（bring）
+    pub fn adopt(value: &Value) -> Result<(), String> {
+        let mut task = Task::from_json(value).ok_or("看不懂")?;
+        if task.conversation != ASSISTANT && crate::find_session(&task.conversation).is_none() {
+            return Err("它那段对话没搬过来".into());
+        }
+        task.paused = true;
+        task.run_started_at = None;
+        with(|loops| {
+            if loops.tasks.iter().any(|other| other.number == task.number) {
+                task.number = loops.next_number;
+            }
+            loops.next_number = loops.next_number.max(task.number + 1);
+            loops.tasks.push(task);
+            save(loops);
+        });
+        Ok(())
+    }
+
     /// LoopsState：loops.json 里的那份加 targetLabel（「会话：标题」）
     pub fn state() -> Value {
         let tasks: Vec<Value> = with(|loops| loops.tasks.clone())
             .iter()
             .map(|task| {
                 let mut value = task.to_json();
-                value["targetLabel"] = json!(format!("会话：{}", crate::conversation_title(&task.conversation)));
+                value["targetLabel"] = json!(match &*task.conversation {
+                    ASSISTANT => "交给助手的".to_string(),
+                    id => format!("会话：{}", crate::conversation_title(id)),
+                });
                 value
             })
             .collect();
@@ -13919,7 +13994,7 @@ mod scripts {
     }
 
     /// 工具变了：各个大脑换一份动作，网关的设置页重列
-    fn changed() {
+    pub fn changed() {
         crate::serve_update_actions();
         crate::notify_all_clients("scripts", json!({}));
     }
@@ -14719,6 +14794,21 @@ mod hooks {
         }
     }
 
+    /// 接上一组（从 Friday 搬来的）
+    pub fn adopt(event: &str, group: &Value) -> Result<(), String> {
+        let text = std::fs::read_to_string(global_path()).unwrap_or_default();
+        let mut all = if text.trim().is_empty() { json!({}) } else { serde_json::from_str(&text).unwrap_or_default() };
+        if !all.is_object() || !(all["hooks"].is_null() || all["hooks"].is_object()) {
+            return Err("这边的钩子文件写坏了，先在 设置 › 钩子 里改好".into());
+        }
+        match all["hooks"][event].as_array_mut() {
+            Some(groups) => groups.push(group.clone()),
+            None => all["hooks"][event] = json!([group]),
+        }
+        let error = save_global(&serde_json::to_string_pretty(&all).unwrap());
+        if error.is_empty() { Ok(()) } else { Err(error) }
+    }
+
     /// hooks.*（设置 › 钩子看着这台时；项目文件夹不给用默认的工作目录）
     pub fn request(method: &str, params: &Value) -> crate::Reply {
         let directory = params["directory"]
@@ -15086,7 +15176,7 @@ mod plugins {
         Err(format!("解不开 zip：{last}"))
     }
 
-    fn copy_tree(source: &Path, destination: &Path) -> Result<(), String> {
+    pub fn copy_tree(source: &Path, destination: &Path) -> Result<(), String> {
         std::fs::create_dir_all(destination).map_err(|error| error.to_string())?;
         for entry in std::fs::read_dir(source).map_err(|error| error.to_string())?.flatten() {
             let name = entry.file_name();
@@ -26326,6 +26416,11 @@ mod voiceprint {
         crate::write_json_file(&file(), &to_json(enrolled)).is_ok()
     }
 
+    /// 从 Friday 搬来的
+    pub fn adopt(print: &Value) -> Result<(), String> {
+        if parse(print).is_some_and(|enrolled| save(&enrolled)) { Ok(()) } else { Err("存不下来".into()) }
+    }
+
     fn to_json(enrolled: &Enrolled) -> Value {
         let mut object =
             json!({ "vector": rounded(&enrolled.vector), "sentences": enrolled.sentences, "at": enrolled.at, "model": "campplus" });
@@ -31466,7 +31561,7 @@ mod assistant {
 
     // MARK: - 设置（AssistantConfig）
 
-    fn defaults() -> Value {
+    pub fn defaults() -> Value {
         json!({
             "enabled": false, "brainThinking": false, "toolRounds": 2, "autoWakesPerHour": 30, "digestSeconds": 30, "pushRule": "important",
             "briefWriter": false, "autoContinue": true, "confirmDestructive": true, "approveFromChannels": false, "brainApproves": false,
@@ -31540,7 +31635,11 @@ mod assistant {
 
     /// 日志文件，新的在前
     fn journal_files() -> Vec<PathBuf> {
-        let mut files: Vec<PathBuf> = std::fs::read_dir(journal_dir())
+        files_in(&journal_dir())
+    }
+
+    fn files_in(dir: &Path) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
             .into_iter()
             .flatten()
             .flatten()
@@ -31618,6 +31717,80 @@ mod assistant {
                 use std::io::Write;
                 let _ = file.write_all(format!("{entry}\n").as_bytes());
             }
+        }
+    }
+
+    /// Friday 的助手那边有、这边没有的：几条，头尾是哪天（一条也没有是 None）
+    pub fn theirs(from: &Path) -> Option<(usize, String, String)> {
+        let new = new_days(from);
+        let day = |(day, _): &(String, Vec<Value>)| day.clone();
+        Some((new.iter().map(|(_, entries)| entries.len()).sum(), day(new.first()?), day(new.last()?)))
+    }
+
+    /// 按天，先后排好
+    fn new_days(from: &Path) -> Vec<(String, Vec<Value>)> {
+        let mut days = Vec::new();
+        for file in files_in(&from.join("journal")).into_iter().rev() {
+            let day = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let had: HashSet<String> =
+                read_file(&journal_dir().join(format!("{day}.jsonl"))).iter().map(|entry| text(entry, "id").to_string()).collect();
+            let mut entries = read_file(&file);
+            entries.retain(|entry| !had.contains(text(entry, "id")));
+            if !entries.is_empty() {
+                days.push((day, entries));
+            }
+        }
+        days
+    }
+
+    /// 接进这边的日志，按时间排。附件一起拷，路径换成这边的；还没答的卡片那头已经不等了，收掉
+    pub fn adopt_journal(from: &Path) -> Result<(), String> {
+        let why = |error: std::io::Error| format!("写不进 {}：{error}", journal_dir().display());
+        // 拿着锁：正在记的别插进来
+        let mut journal = JOURNAL.lock().unwrap();
+        std::fs::create_dir_all(journal_dir()).map_err(why)?;
+        for (day, mut entries) in new_days(from) {
+            for entry in &mut entries {
+                if unanswered(entry) {
+                    entry["data"]["question"]["state"] = json!("closed");
+                    entry["data"]["question"]["answer"] = json!("从 Friday 搬过来时还没答");
+                }
+                bring_files(&mut entry["data"], from);
+                if entry["data"].is_null() {
+                    entry.as_object_mut().unwrap().remove("data");
+                }
+            }
+            let file = journal_dir().join(format!("{day}.jsonl"));
+            entries.extend(read_file(&file));
+            // 同一刻的照原来的先后
+            entries.sort_by_key(|entry| chrono::DateTime::parse_from_rfc3339(text(entry, "at")).ok());
+            let half = file.with_extension("half");
+            std::fs::write(&half, entries.iter().map(|entry| format!("{entry}\n")).collect::<String>()).map_err(why)?;
+            std::fs::rename(&half, &file).map_err(why)?;
+        }
+        // 重新读
+        *journal = Journal { recent: VecDeque::new(), asking: Vec::new(), loaded: false };
+        drop(journal);
+        crate::notify_all_clients("assistant.reset", json!({}));
+        Ok(())
+    }
+
+    /// 写着那边附件的路径：文件拷过来，换成这边的
+    fn bring_files(value: &mut Value, from: &Path) {
+        match value {
+            Value::String(path) => {
+                if let Ok(inside) = Path::new(path.as_str()).strip_prefix(from)
+                    && inside.components().all(|part| matches!(part, std::path::Component::Normal(_)))
+                {
+                    let to = dir().join(inside);
+                    if to.is_file() || (std::fs::create_dir_all(to.parent().unwrap()).is_ok() && std::fs::copy(&path, &to).is_ok()) {
+                        *path = to.to_string_lossy().into_owned();
+                    }
+                }
+            }
+            Value::Array(all) => all.iter_mut().for_each(|value| bring_files(value, from)),
+            Value::Object(all) => all.values_mut().for_each(|value| bring_files(value, from)),
+            _ => {}
         }
     }
 
@@ -33856,6 +34029,12 @@ mod assistant {
         if !enabled() {
             return;
         }
+        // 交给助手自己的：不是哪段会话的动静
+        if session.starts_with('#') {
+            let words = format!("{what}{why}");
+            notice(&words);
+            return push_receipt(&words, None);
+        }
         with_track(session, |_| {});
         let all: Vec<String> = rows().iter().map(|(id, _)| hex(id)).collect();
         let words = format!("出错｜{}｜{what} {}\n{why}", crate::hostname(), short_id(session, &all));
@@ -33900,7 +34079,7 @@ mod assistant {
         SESSION_CACHE.lock().unwrap().clone()
     }
 
-    fn load_session_id() {
+    pub fn load_session_id() {
         let id = text(&crate::read_json_file(&dir().join("state.json")), "session").to_string();
         *SESSION_CACHE.lock().unwrap() = (!id.is_empty()).then_some(id);
     }
@@ -33920,6 +34099,11 @@ mod assistant {
             .flatten()
             .map(|project| project.path().join("sessions").join(format!("{id}.jsonl")))
             .find(|path| path.is_file())
+    }
+
+    /// 助手那段会话的存档
+    pub fn stored() -> Option<crate::Stored> {
+        crate::read_session(&session_file(&session_id()?)?)
     }
 
     /// 助手的人设（接在主智能体的系统提示后面；名字照设置）
@@ -34010,6 +34194,7 @@ mod assistant {
             "" | "desktop" => "桌面端".to_string(),
             "voice" => "语音（说的话会念出来：只说一两句、口语）".to_string(),
             "receipt" => "会话动静".to_string(),
+            other if other.starts_with("loop:") => "定时任务（不是用户在说话）".to_string(),
             other if other.starts_with("call:") && ambient => {
                 "电话 · 随身：不一定是对你说的（说的话会念出来：只说一两句、口语；长内容用 post_detail，会发到聊天里）".to_string()
             }
@@ -34140,8 +34325,9 @@ mod assistant {
         let (_, entry) = asked.remove(index);
         let mut sources: Vec<String> = Vec::new();
         for said in entry.unfinished {
-            if said.source != source && !sources.contains(&said.source) && !matches!(said.source.as_str(), "" | "desktop" | "voice") {
-                sources.push(said.source);
+            let from = said.source.strip_prefix("loop:").unwrap_or(&said.source).to_string();
+            if from != source && !sources.contains(&from) && !matches!(from.as_str(), "" | "desktop" | "voice") {
+                sources.push(from);
             }
         }
         sources
@@ -34154,7 +34340,11 @@ mod assistant {
 
     /// 同 submit，带上图片（这台上的路径：EDITH 在模型能看图时随这段话给它）
     pub fn submit_with(words: &str, source: &str, urgency: &str, images: &[String]) -> Result<String, String> {
-        let kind = if source == "receipt" { "receipt" } else { "user" };
+        let kind = match source {
+            "receipt" => "receipt",
+            _ if source.starts_with("loop:") => "loop",
+            _ => "user",
+        };
         // 有语音的（语音模式、通话、聊天工具里的语音消息）用大脑（要快）；打字、回执用「打字和回执」选的（没选同大脑；同 Friday 的 reactionEngine）
         let spoken = kind == "user" && words.starts_with(crate::channels::SPOKEN);
         let voiced = source == "voice" || source.starts_with("call:") || spoken;
@@ -34211,6 +34401,8 @@ mod assistant {
         let reply = brain.request("sense", request, Duration::from_secs(30))?;
         let turn = text(&reply, "turn").to_string();
         let disposition = text(&reply, "disposition");
+        // 定时任务的回复回到建它的地方
+        let source = source.strip_prefix("loop:").unwrap_or(source);
         // 这一轮从哪来（补充进正在回的那一轮的不算）
         if disposition != "interjected" && !turn.is_empty() {
             let channel = channel_of(source);
@@ -34240,8 +34432,8 @@ mod assistant {
         if kind == "user" {
             USER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        // 用户的这一轮要回的：做完前又被打断就算还没回完的（只记下来的不算）
-        if kind == "user" && !turn.is_empty() && disposition != "noted" {
+        // 用户的、定时任务的这一轮要回的：做完前又被打断就算还没回完的（只记下来的不算）
+        if kind != "receipt" && !turn.is_empty() && disposition != "noted" {
             let mut asked = ASKED.lock().unwrap();
             match asked.iter_mut().find(|(id, _)| *id == turn) {
                 Some((_, entry)) => entry.said.push(said),
@@ -34301,6 +34493,23 @@ mod assistant {
     /// 来源里的渠道 id（电话里、P2P 文字里说的也算那个渠道）
     fn channel_of(source: &str) -> &str {
         source.strip_prefix("call:").or(source.strip_prefix("p2ptext:")).unwrap_or(source)
+    }
+
+    /// 正在回的这句是在哪个聊天工具（或者它的电话）里说的；别处说的是空的
+    pub fn told_from() -> String {
+        let source = REPLY.lock().unwrap().source.clone();
+        Some(channel_of(&source)).filter(|channel| crate::channels::is_channel(channel)).unwrap_or_default().to_string()
+    }
+
+    /// 定时任务到点：记一条「定时任务」来的话，交给大脑，回复回到 source 那个聊天工具（空的就在助手页上）。
+    /// 不算用户说话：不打断正在回的，排在后面。回是哪一轮
+    pub fn run_loop(words: &str, source: &str) -> Result<String, String> {
+        if !enabled() {
+            return Err("助手关着".into());
+        }
+        let source = format!("loop:{}", if crate::channels::is_channel(source) { source } else { "desktop" });
+        record(&entry("user", &source, words, json!({})));
+        submit(words, &source, "queue")
     }
 
     /// 助手正在回一句
@@ -35319,6 +35528,12 @@ mod assistant {
         config()
     }
 
+    /// 从 Friday 搬来的设置（bring）
+    pub fn adopt(changes: &Map<String, Value>) {
+        update_config(changes);
+        crate::notify_all_clients("assistant.state", state());
+    }
+
     /// 用户说话（assistant.say）：记日志；「#短号 …」原样发给那段会话；助手开着交给大脑（在回话就打断它重来）
     fn say(words: &str, source: &str, attachments: &[String]) -> Result<Value, (i64, String)> {
         let words = words.trim();
@@ -35814,7 +36029,6 @@ mod assistant {
 
     /// 常驻那份起来时：状态板变了 80 毫秒合并推一次，每 30 秒看有没有卡住的
     pub fn start() {
-        load_session_id();
         // 读回最近 7 天还没结局的「要确认」回执
         drop(approvals());
         crate::channels::apply();
@@ -36689,12 +36903,51 @@ mod channels {
         if kind == "schat" { "SCHAT_BOT_TOKEN".into() } else { format!("{}_BOT_TOKEN", kind.to_uppercase()) }
     }
 
+    /// token 存在哪个名字下
+    pub fn secret_of(channel: &Value) -> String {
+        let name = Some(text(&channel["options"], "tokenSecret")).filter(|name| !name.is_empty());
+        name.map_or_else(|| default_secret(text(channel, "kind")), str::to_string)
+    }
+
     fn token_of(channel: &Value) -> String {
-        let name = Some(text(&channel["options"], "tokenSecret"))
-            .filter(|name| !name.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| default_secret(text(channel, "kind")));
-        text(&secrets(), &name).trim().to_string()
+        text(&secrets(), &secret_of(channel)).trim().to_string()
+    }
+
+    /// 已经接着这个了（同一种、同一个 token；没有 token 的看设置）
+    pub fn has(other: &Value, token: &str) -> bool {
+        load().iter().any(|channel| {
+            channel["kind"] == other["kind"]
+                && if token.is_empty() { channel["options"] == other["options"] } else { token_of(channel) == token }
+        })
+    }
+
+    /// 从 Friday 搬来一个，先关着（bring）
+    pub fn adopt(channel: &Value, token: &str) {
+        let mut new = channel.clone();
+        let kind = text(channel, "kind").to_string();
+        if !token.is_empty() {
+            new["options"]["tokenSecret"] = json!(put_token(&kind, token));
+        }
+        new["enabled"] = json!(false);
+        update(|channels| {
+            new["id"] = json!(free_id(channels, &kind));
+            channels.push(new);
+        });
+        apply();
+    }
+
+    fn free_id(channels: &[Value], kind: &str) -> String {
+        let names = std::iter::once(kind.to_string()).chain((2..).map(|n| format!("{kind}-{n}")));
+        names.into_iter().find(|name| !channels.iter().any(|channel| text(channel, "id") == name)).unwrap()
+    }
+
+    /// token 收进密钥库，换个没有别的渠道在用的名字
+    fn put_token(kind: &str, token: &str) -> String {
+        let (channels, base) = (load(), default_secret(kind));
+        let mut names = std::iter::once(base.clone()).chain((2..).map(|n| format!("{base}_{n}")));
+        let name = names.find(|name| !channels.iter().any(|channel| text(&channel["options"], "tokenSecret") == name)).unwrap();
+        set_secret(&name, Some(token));
+        name
     }
 
     pub fn kind_title(kind: &str) -> &'static str {
@@ -36785,7 +37038,7 @@ mod channels {
                 let id = text(channel, "id");
                 let status = statuses.get(id).cloned().unwrap_or_default();
                 let on = channel["enabled"] != json!(false);
-                let secret = Some(text(&channel["options"], "tokenSecret")).filter(|name| !name.is_empty()).map(str::to_string).unwrap_or_else(|| default_secret(text(channel, "kind")));
+                let secret = secret_of(channel);
                 json!({
                     "id": id, "kind": channel["kind"],
                     "title": Some(text(channel, "name")).filter(|name| !name.is_empty()).unwrap_or(kind_title(text(channel, "kind"))),
@@ -39399,23 +39652,9 @@ mod channels {
                     options.insert("pin".into(), json!(pin));
                 }
                 let token = params["token"].as_str().unwrap_or("").trim().to_string();
-                let mut new_id = kind.to_string();
-                let channels = load();
-                let mut n = 2;
-                while channels.iter().any(|channel| text(channel, "id") == new_id) {
-                    new_id = format!("{kind}-{n}");
-                    n += 1;
-                }
+                let new_id = free_id(&load(), kind);
                 if !token.is_empty() {
-                    let base = default_secret(kind);
-                    let mut name = base.clone();
-                    let mut n = 2;
-                    while channels.iter().any(|channel| text(&channel["options"], "tokenSecret") == name) {
-                        name = format!("{base}_{n}");
-                        n += 1;
-                    }
-                    set_secret(&name, Some(&token));
-                    options.insert("tokenSecret".into(), json!(name));
+                    options.insert("tokenSecret".into(), json!(put_token(kind, &token)));
                 }
                 let stamp = crate::iso(std::time::SystemTime::now());
                 let owners: Vec<Value> = params["owners"].as_array().into_iter().flatten().map(|owner| json!({ "senderID": owner["senderID"].as_str().map(str::to_string).unwrap_or_else(|| owner["senderID"].to_string()), "chatKey": owner["chatKey"], "name": owner["name"], "boundAt": stamp })).collect();
@@ -39441,10 +39680,7 @@ mod channels {
                 let current = known(&id)?;
                 let token = params["token"].as_str().unwrap_or("").trim().to_string();
                 if !token.is_empty() {
-                    let name = Some(text(&current["options"], "tokenSecret"))
-                        .filter(|name| !name.is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| default_secret(text(&current, "kind")));
+                    let name = secret_of(&current);
                     set_secret(&name, Some(&token));
                     update(|channels| {
                         if let Some(channel) = channels.iter_mut().find(|channel| text(channel, "id") == id) {

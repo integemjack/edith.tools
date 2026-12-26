@@ -5376,3 +5376,170 @@ fn replies_go_back_where_they_were_asked() {
     let ended = client.event("assistant.entry", |params| params["entry"]["data"]["error"].is_string());
     assert_eq!((&ended["params"]["entry"]["text"], &ended["params"]["entry"]["streaming"]), (&json!("那就用 SQL"), &Value::Null));
 }
+
+/// 从 Friday 搬过来归这边管的（bring.*）：定时任务、脚本工具、钩子、助手的设置和聊过的、聊天工具、声纹。会自己动手的先停着；搬过的不再列；Friday 那边不动
+#[test]
+fn the_rest_of_friday_moves_in() {
+    let mut rig = Rig::new("friday-bring");
+    let (data, helper) = (rig.home.join("它的"), rig.home.join("它的助手"));
+    let put = |path: std::path::PathBuf, text: String| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let model = |id: &str, name: &str| json!({ "id": id, "title": name, "baseURL": "https://api.d.example/v1", "model": name, "apiKeySecret": "K" });
+    put(rig.home.join("config.json"), json!({ "engines": [model("ours", "d-pro")] }).to_string());
+    put(data.join("engines.json"), json!([model("E1", "d-pro"), model("E2", "没搬的")]).to_string());
+    put(data.join("secrets.json"), json!({ "TELEGRAM_BOT_TOKEN": "their-token" }).to_string());
+    let task = |id: &str, number: u64, target: &str, more: Value| {
+        let mut task = json!({ "id": id, "number": number, "trigger": { "kind": "weekly", "days": 127, "minuteOfDay": 540 }, "content": format!("第 {id} 件"),
+            "target": target, "createdBy": "user", "createdAt": "2026-12-20T00:00:00Z", "nextRun": "2026-12-21T01:00:00Z", "runCount": 3, "history": [] });
+        task.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        task
+    };
+    let tasks = json!([
+        task("A", 1, "conversation", json!({ "conversationID": SESSION.to_uppercase(), "runStartedAt": "2026-12-20T01:00:00Z" })),
+        task("B", 2, "assistant", json!({ "createdBy": "assistant" })),
+        task("C", 3, "conversation", json!({ "conversationID": "9B8C7D6E-0000-4000-8000-0000000009FF" })),
+        task("D", 4, "system", json!({ "systemKey": "update.check" })),
+    ]);
+    put(data.join("loops.json"), json!({ "nextNumber": 5, "tasks": tasks }).to_string());
+    let tool = json!({ "name": "count_lines", "title": "数行数", "description": "数一个文件几行", "language": "python", "permission": "readOnly", "parameters": { "type": "object" }, "enabled": true });
+    put(data.join("Tools/count_lines/tool.json"), tool.to_string());
+    put(data.join("Tools/count_lines/main.py"), "print(1)\n".into());
+    let hook = |command: &str| json!({ "matcher": "run_shell", "hooks": [{ "type": "command", "command": command }] });
+    put(data.join("hooks.json"), json!({ "hooks": { "PreToolUse": [hook("a"), hook("b")] } }).to_string());
+    put(rig.home.join("friday/hooks.json"), json!({ "hooks": { "PreToolUse": [hook("a")] } }).to_string());
+    put(data.join("voiceprint.json"), json!({ "vector": [0.1, 0.2], "sentences": 3, "at": "2026-11-01T02:00:00Z" }).to_string());
+    let settings = json!({ "enabled": false, "name": "小助", "brainEngineID": "E1", "textEngineID": "E2", "quietStart": 22, "quietEnd": 8,
+        "speechSpeed": 1, "voice": "没有的音色", "以前的": true });
+    put(helper.join("settings.json"), settings.to_string());
+    let picture = helper.join("attachments/20261201-aa/图.png");
+    put(picture.clone(), "图".into());
+    let entry =
+        |id: &str, at: &str, kind: &str, data: Value| json!({ "id": id, "at": at, "kind": kind, "text": format!("话 {id}"), "data": data });
+    let said = [
+        entry("J1", "2026-12-01T02:00:00Z", "user", json!({ "attachments": [picture] })),
+        entry("J2", "2026-12-01T02:00:05Z", "notice", json!({ "question": { "id": "Q", "state": "pending", "text": "做不做" } })),
+    ];
+    put(helper.join("journal/2026-12-01.jsonl"), said.map(|line| format!("{line}\n")).concat());
+    let ours = entry("OURS", "2026-12-01T02:00:03Z", "user", json!({}));
+    put(rig.home.join("friday/assistant/journal/2026-12-01.jsonl"), format!("{ours}\n"));
+    let channel = json!({ "id": "telegram", "kind": "telegram", "enabled": true, "notify": true, "options": { "tokenSecret": "TELEGRAM_BOT_TOKEN" },
+        "owners": [{ "senderID": "7", "chatKey": "7", "name": "小王" }] });
+    put(helper.join("channels.json"), json!({ "channels": [channel] }).to_string());
+
+    let params = json!({ "data": data, "assistant": helper });
+    let list = |rig: &mut Rig| rig.client.request("bring.list", params.clone())["items"].as_array().unwrap().clone();
+    let found = list(&mut rig);
+    let brief: Vec<(&str, &str, &str)> =
+        found.iter().map(|one| (one["kind"].as_str().unwrap(), one["name"].as_str().unwrap(), one["text"].as_str().unwrap())).collect();
+    assert_eq!(
+        brief,
+        [
+            ("loop", "第 A 件", "每天 9:00"),
+            ("loop", "第 B 件", "每天 9:00 · 交给助手的"),
+            ("loop", "第 C 件", "每天 9:00"),
+            ("script", "count_lines", "数一个文件几行"),
+            ("hook", "b", "PreToolUse · run_shell"),
+            ("assistant", "助手的设置", "名字、用的模型、免打扰"),
+            ("journal", "2 条", "2026-12-01"),
+            ("channel", "Telegram", "Telegram · 认得 1 个主人"),
+            ("voiceprint", "你的声纹", "2026-11-01"),
+        ]
+    );
+    assert!(found.iter().all(|one| one["careful"] == false && one["from"] == "Friday"), "{found:?}");
+    let ids: Vec<Value> = found.iter().map(|one| one["id"].clone()).collect();
+    let mut take = params.clone();
+    take["ids"] = json!(ids);
+    let done = rig.client.request("bring.take", take);
+    assert_eq!(
+        done,
+        json!({ "loop": 2, "script": 1, "hook": 1, "assistant": 1, "journal": 1, "channel": 1, "voiceprint": 1, "failed": ["第 C 件：它那段对话没搬过来"] })
+    );
+    let tasks = rig.client.request("loops.list", json!({}))["tasks"].clone();
+    let brief: Vec<_> = tasks.as_array().unwrap().iter().map(|task| (task["id"].clone(), task["conversationID"].clone())).collect();
+    assert_eq!(brief, [(json!("A"), json!(SESSION.to_uppercase())), (json!("B"), Value::Null)]);
+    assert_eq!(
+        (&tasks[1]["target"], &tasks[1]["targetLabel"], &tasks[1]["createdBy"]),
+        (&json!("assistant"), &json!("交给助手的"), &json!("assistant"))
+    );
+    assert!(tasks.as_array().unwrap().iter().all(|task| task["paused"] == true && task["runStartedAt"].is_null()), "{tasks}");
+    assert!(rig.home.join("friday/tools/count_lines/main.py").is_file());
+    let hooks: Value = serde_json::from_slice(&std::fs::read(rig.home.join("friday/hooks.json")).unwrap()).unwrap();
+    assert_eq!(hooks, json!({ "hooks": { "PreToolUse": [hook("a"), hook("b")] } }));
+    let here = rig.client.request("assistant.subscribe", json!({ "count": 50 }));
+    let config = &here["state"]["config"];
+    assert_eq!((&config["enabled"], &config["name"], &config["brainEngineID"]), (&json!(true), &json!("小助"), &json!("ours")), "{here}");
+    assert!(config["textEngineID"].is_null() && config["voice"] == "" && config["以前的"].is_null(), "{config}");
+    let entries: Vec<&Value> =
+        here["entries"].as_array().unwrap().iter().filter(|one| one["at"].as_str().unwrap() < "2026-12-02").collect();
+    let order: Vec<&str> = entries.iter().map(|one| one["id"].as_str().unwrap()).collect();
+    assert_eq!(order, ["J1", "OURS", "J2"]);
+    let copied = rig.home.join("friday/assistant/attachments/20261201-aa/图.png");
+    assert_eq!(entries[0]["data"]["attachments"][0], json!(copied));
+    assert!(copied.is_file() && entries[2]["data"]["question"]["state"] == "closed", "{entries:?}");
+    let channels = rig.client.request("assistant.channels.list", json!({}))["channels"].clone();
+    assert_eq!(
+        (&channels[0]["kind"], &channels[0]["enabled"], &channels[0]["hasToken"]),
+        (&json!("telegram"), &json!(false), &json!(true))
+    );
+    // 再看一遍：只剩没搬成的
+    let left: Vec<Value> = list(&mut rig).iter().map(|one| one["name"].clone()).collect();
+    assert_eq!(left, ["第 C 件"]);
+    // 那边的一个字没动
+    let theirs: Value = serde_json::from_slice(&std::fs::read(helper.join("channels.json")).unwrap()).unwrap();
+    assert_eq!(theirs, json!({ "channels": [channel] }));
+    assert!(std::fs::read_to_string(helper.join("journal/2026-12-01.jsonl")).unwrap().contains("pending"));
+    // 这边改过的设置：列出来，但提醒会盖掉
+    rig.client.request("assistant.settings.update", json!({ "name": "我起的" }));
+    let again = list(&mut rig);
+    let settings = again.iter().find(|one| one["kind"] == "assistant").unwrap();
+    assert_eq!((&settings["careful"], &settings["text"]), (&json!(true), &json!("名字")));
+}
+
+/// 跟助手说「每天 9 点提醒我」（loop 工具）：到点交给助手，回复回到说的那个聊天工具；清空历史换了一段会话照样做。
+/// 以前到点找不到会话（助手那段归 #assistant 名下），任务一声不响就没了
+#[test]
+fn the_assistant_keeps_its_own_loops() {
+    let mut rig = Rig::new("friday-assistant-loops");
+    rig.add("telegram", "7");
+    let log = rig.log.clone();
+    let wait = |what: &str| {
+        let seen = || sent(&log, "sendMessage").iter().any(|body| body.to_string().contains(what));
+        assert!(edith_tools_support::wait_until(10, seen), "没发到 {what}：{:?}", log.lock().unwrap());
+    };
+    rig.updates.lock().unwrap().push(json!({ "update_id": 1, "message": { "message_id": 5, "chat": { "id": 7, "type": "private" },
+        "from": { "id": 7, "first_name": "小王" }, "text": "每天九点提醒我喝水" } }));
+    rig.take_turn("t1");
+    let call = rig.act("t1", "loop", json!({ "command": "每天 9:00 提醒喝水" }));
+    let (ok, told) = rig.result(call);
+    assert!(ok && told.contains("建好了定时任务 #1"), "{told}");
+    rig.finish("t1", "记下了");
+    wait("记下了");
+    let task = rig.client.request("loops.list", json!({}))["tasks"][0].clone();
+    let shape = [&task["target"], &task["source"], &task["createdBy"], &task["targetLabel"], &task["conversationID"]];
+    assert_eq!(shape, [&json!("assistant"), &json!("telegram"), &json!("assistant"), &json!("交给助手的"), &Value::Null]);
+
+    // 到点：不是用户说的，排在后面；做完的回到 Telegram，记下结果
+    rig.client.request("loops.runNow", json!({ "id": task["id"] }));
+    let said = rig.take_turn("t2");
+    assert!(said.contains("提醒喝水") && said.contains("来自定时任务"), "{said}");
+    let shown = rig.client.event("assistant.entry", |params| params["entry"]["source"] == "loop:telegram");
+    assert_eq!(shown["params"]["entry"]["kind"], "user");
+    rig.finish("t2", "该喝水了");
+    wait("该喝水了");
+    let done = |rig: &mut Rig, count: u64, result: &str| {
+        let event = rig.client.event("loops", |params| params["tasks"][0]["lastResult"] == result);
+        assert_eq!((&event["params"]["tasks"][0]["runCount"], event["params"]["tasks"].as_array().unwrap().len()), (&json!(count), 1));
+    };
+    done(&mut rig, 1, "该喝水了");
+
+    // 清空助手的历史：换一段会话接着做
+    let old = rig.session.clone();
+    rig.client.request("assistant.clear", json!({}));
+    rig.client.request("loops.runNow", json!({ "id": task["id"] }));
+    rig.take_turn("t3");
+    assert_ne!(rig.session, old);
+    rig.finish("t3", "又该喝水了");
+    done(&mut rig, 2, "又该喝水了");
+}
