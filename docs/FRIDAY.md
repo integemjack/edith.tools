@@ -164,8 +164,10 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
 - **实时语音**（`voice.*`）：客户端只管麦克风和喇叭（`voice.feed` 进、`voice.audio` 出，16 位 PCM），听写、交给大脑、边写边念、插话都在常驻那份做——
   连本地语音的两条实时 WebSocket（Friday.Powers 的 voice-protocol.md）。说的话交给这台的**助手**（见下面「助手」，助手关着时不能用语音），
   记进助手的日志（来源 `voice`），助手的回复边到边念（「（不说）」不念）。按住说话（`voice.held`）松开前攒着；
-  回话时开口压低音量（`voice.duck`），说完一句算插话：念的停下、客户端丢掉没放的（`voice.clearAudio`），这一步剩下的字不念，看到插话的下一步照常念；
-  「停」（`voice.interrupt`）停下大脑这一轮；打断之后、合成回「已打断」之前到的音频丢掉。一台同时一路：后开的接过来，原来那一路 `active` 变假、说明被谁接过去。
+  回话时你开口、说完发 `voice.duck`（Friday 压低音量；EDITH 桌面客户端正在念的照念，还没出声的等你说完）。说完一句算插话：**正在念的接着念，新的回答来了再换**——
+  头一段新的声音前发 `voice.clearAudio {next: true}`（后面来的是新的：旧的放到它来为止，中间不空着）；写好了还没出声的已经过时，丢掉（`voice.clearAudio {}`），
+  这一步剩下的字不念，看到插话的下一步照常念。附和（「嗯」「好的」；它刚问完你的那句算回答）、和它刚念的几乎一样的（喇叭里的回声）不交；
+  说「停」「别说了」或者 `voice.interrupt` 当场停，大脑这一轮也停；打断之后、合成回「已打断」之前到的音频丢掉。一台同时一路：后开的接过来，原来那一路 `active` 变假、说明被谁接过去。
 - **客户端自己会听会念**（EDITH 桌面客户端在 macOS 上用系统自带的）：`voice.start {…, own: true}`，本地语音能用照旧用它；没装、关着才由客户端来，回的状态带 `own: true`、
   `pauseMs`（停多久算说完一句，设置「说完等多久」）。这时客户端当自己是本地语音，说的是同一套话：听到的报 `voice.listened {type, text}`（`speech_start` / `partial` / `final` / `speech_end`），
   要念的收 `voice.speak {type: start | text | flush | cancel, text?, speed?}`，念完、打断了报 `voice.spoken {type: done | cancelled}`；喇叭响没响照旧报 `voice.playing`。
