@@ -43,6 +43,7 @@ impl Access {
     /// 连上去、报令牌；relay_as：替哪个客户端连（中转的子连接）
     fn connect(&self, relay_as: Option<&str>) -> Result<TcpStream, String> {
         let mut stream = TcpStream::connect(&self.address).map_err(|error| format!("连不上大脑 {}：{error}", self.address))?;
+        let _ = stream.set_nodelay(true);
         let mut params = json!({ "token": self.token });
         if let Some(name) = relay_as {
             params["as"] = json!(name);
@@ -178,7 +179,7 @@ fn control_loop(stream: TcpStream, name: &str, url: &str) {
             _ => None,
         };
         if let Some(reply) = reply
-            && writeln!(writer, "{reply}").and_then(|_| writer.flush()).is_err()
+            && writer.write_all(format!("{reply}\n").as_bytes()).is_err()
         {
             break;
         }
@@ -289,7 +290,7 @@ fn relay(socket: &mut WebSocket<TcpStream>, brain: TcpStream, name: &str) {
                     line = message.to_string();
                     initialize = None;
                 }
-                if writeln!(brain, "{line}").and_then(|_| brain.flush()).is_err() {
+                if brain.write_all(format!("{line}\n").as_bytes()).is_err() {
                     break;
                 }
             }

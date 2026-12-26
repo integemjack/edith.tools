@@ -4284,7 +4284,8 @@ impl Brain {
 
     fn write(&self, message: &Value) -> bool {
         let mut writer = self.writer.lock().unwrap();
-        writeln!(writer, "{message}").and_then(|_| writer.flush()).is_ok()
+        // 一次写完：writeln 直接写是一小截一小截的，后面的要等对方回执（Linux 上每条晚 40 毫秒，20 毫秒一条的录音越攒越多）
+        writer.write_all(format!("{message}\n").as_bytes()).is_ok()
     }
 
     /// 发请求等回话（别拿着 STATE 的锁调：回话排在事件后面，处理事件要那把锁）
@@ -4408,6 +4409,7 @@ fn registry() -> Vec<Value> {
 fn connect_brain(entry: &Value, wait: Duration) -> Result<Arc<Brain>, String> {
     let address = entry["address"].as_str().ok_or("登记里没有地址")?;
     let mut stream = TcpStream::connect(address).map_err(|error| format!("连不上 EDITH {address}：{error}"))?;
+    let _ = stream.set_nodelay(true);
     writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "method": "auth", "params": { "token": entry["token"] } }))
         .map_err(|error| error.to_string())?;
     let reading = stream.try_clone().map_err(|error| error.to_string())?;
@@ -6834,6 +6836,7 @@ fn serve_attach(entry: &Value, wait: Duration) -> Result<(), String> {
     }
     let connected = (|| {
         let mut stream = TcpStream::connect(&address).map_err(|error| format!("连不上 {address}：{error}"))?;
+        let _ = stream.set_nodelay(true);
         writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "method": "auth", "params": { "token": entry["token"] } }))
             .map_err(|error| error.to_string())?;
         let reading = stream.try_clone().map_err(|error| error.to_string())?;
@@ -7032,6 +7035,7 @@ fn powers_request(method: &str, params: &Value) -> Reply {
 }
 
 fn serve_client(stream: TcpStream, token: &str) {
+    let _ = stream.set_nodelay(true);
     let Ok(reading) = stream.try_clone() else { return };
     let mut reader = BufReader::new(reading);
     let mut first = String::new();
@@ -7523,6 +7527,7 @@ fn hub() -> Result<Arc<Brain>, String> {
     };
     let address = entry["address"].as_str().unwrap_or("");
     let mut stream = TcpStream::connect(address).map_err(|error| format!("连不上常驻的那份：{error}"))?;
+    let _ = stream.set_nodelay(true);
     writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "method": "auth", "params": { "token": entry["token"] } }))
         .map_err(|error| error.to_string())?;
     let reading = stream.try_clone().map_err(|error| error.to_string())?;
@@ -7642,8 +7647,8 @@ fn hub_forward(method: &str, params: &Value) -> Reply {
     let wait = if slow.contains(&method) {
         660
     } else if matches!(method, "voice.start" | "voice.read") {
-        // 要等本地语音拉起来
-        180
+        // 要等本地语音拉起来：没显卡的机器上要一分多钟（powers::START_TIMEOUT 五分钟）
+        330
     } else if NOT_IN_LINE.contains(&method) {
         90
     } else {
@@ -7729,7 +7734,7 @@ mod powers {
     /// 闲置这么久（没有请求）就停掉，把显存还回去
     const IDLE_STOP: Duration = Duration::from_secs(15 * 60);
     /// 起来后这么久没报 listening 算失败
-    const START_TIMEOUT: Duration = Duration::from_secs(120);
+    const START_TIMEOUT: Duration = Duration::from_secs(300);
 
     pub fn root() -> PathBuf {
         match std::env::var_os("FRIDAY_POWERS_DIR").filter(|dir| !dir.is_empty()) {
@@ -7744,6 +7749,14 @@ mod powers {
 
     pub fn models_dir(id: &str) -> PathBuf {
         power_dir(id).join("models")
+    }
+
+    /// 起它时给的模型目录。friday-voice（到 0.5.2）在 Windows 上按系统编码开模型文件，路径里有中文（用户名）就「读模型权重失败」：
+    /// 给它从安装目录（起它时的当前目录，和 models 挨着）数起的
+    fn models_argument(id: &str, dir: &Path) -> String {
+        let models = models_dir(id);
+        let whole = models.to_string_lossy().into_owned();
+        if cfg!(windows) && id == "voice" && !whole.is_ascii() && dir.parent() == models.parent() { r"..\models".into() } else { whole }
     }
 
     fn runtimes_dir() -> PathBuf {
@@ -7959,7 +7972,9 @@ mod powers {
         let arch = std::env::consts::ARCH;
         let mut list: Vec<&str> = Vec::new();
         if cfg!(windows) && arch == "x86_64" {
-            list.push("windows-x64-vulkan");
+            if vulkan() {
+                list.push("windows-x64-vulkan");
+            }
             let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
             if Path::new(&system).join("System32").join("nvcuda.dll").exists() {
                 list.extend(["windows-x64-cuda13", "windows-x64-cuda"]);
@@ -7967,7 +7982,9 @@ mod powers {
         } else if cfg!(target_os = "macos") && arch == "aarch64" {
             list.push("macos-arm64-metal");
         } else if cfg!(target_os = "linux") && arch == "x86_64" {
-            list.push("linux-x64-vulkan");
+            if vulkan() {
+                list.push("linux-x64-vulkan");
+            }
             if Path::new("/proc/driver/nvidia/version").exists() {
                 list.push("linux-x64-cuda");
             }
@@ -7976,13 +7993,58 @@ mod powers {
             let first = tegra.lines().next().unwrap_or("");
             if first.contains("R36") {
                 list.push("linux-arm64-jetson-orin");
-            } else if !first.contains("R32") {
+            } else if !first.contains("R32") && vulkan() {
                 list.push("linux-arm64-vulkan");
             }
         }
         let mut list: Vec<String> = list.into_iter().map(str::to_string).collect();
         list.push(runtime_key());
         list
+    }
+
+    /// 有没有 Vulkan（Windows 上是显卡驱动带的）：那几个包一起来就要它，没有的连起都起不来，下了也白下
+    fn vulkan() -> bool {
+        if cfg!(windows) {
+            let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+            return Path::new(&system).join("System32").join("vulkan-1.dll").exists();
+        }
+        let name = "libvulkan.so.1";
+        let arch = std::env::consts::ARCH;
+        let usual = [format!("/usr/lib/{arch}-linux-gnu"), "/usr/lib64".into(), "/usr/lib".into(), "/usr/local/lib".into()];
+        let extra = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+        usual.iter().map(String::as_str).chain(extra.split(':')).any(|dir| !dir.is_empty() && Path::new(dir).join(name).exists())
+            || ["/sbin/ldconfig", "/usr/sbin/ldconfig"].iter().any(|tool| {
+                Command::new(tool).arg("-p").output().is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(name))
+            })
+    }
+
+    /// 本地语音念不过来：它上次起来时用的是 CPU，念一秒的话要算十来秒（听写不要紧）
+    pub fn speaks_slowly() -> bool {
+        MANAGER.lock().unwrap().installed.get("voice").is_some_and(|voice| voice.on_cpu)
+    }
+
+    /// 看着没有显卡的（只看得出 Linux 上的）：装本地语音之前先说一声
+    fn no_card() -> bool {
+        let drawn = || {
+            std::fs::read_dir("/dev/dri").into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().starts_with("renderD"))
+        };
+        cfg!(target_os = "linux")
+            && !drawn()
+            && !["/proc/driver/nvidia/version", "/etc/nv_tegra_release"].iter().any(|path| Path::new(path).exists())
+    }
+
+    /// 缺了什么，所以本地语音、大模型、生图都装不了；不缺（或者本来就没有给这种机器的）是空的
+    fn lacks(platforms: &[String]) -> &'static str {
+        let made = cfg!(all(windows, target_arch = "x86_64")) || cfg!(target_os = "linux");
+        if !made || platforms.iter().any(|platform| platform.contains("vulkan") || platform.contains("cuda") || platform.contains("jetson"))
+        {
+            return "";
+        }
+        if cfg!(windows) {
+            "这台没有 Vulkan：装上显卡厂家的驱动再来"
+        } else {
+            "这台没有 Vulkan：装上 libvulkan1（Fedora 上叫 vulkan-loader）和显卡驱动再来"
+        }
     }
 
     fn platform_title(target: &str) -> String {
@@ -8029,6 +8091,8 @@ mod powers {
         runtime_dir: String,
         options: Vec<Value>,
         option_values: Map<String, Value>,
+        /// 上次起来时用的是 CPU（只问本地语音）
+        on_cpu: bool,
     }
 
     impl Installed {
@@ -8046,6 +8110,7 @@ mod powers {
                 runtime_dir: text(value, "runtimeDir"),
                 options: value["options"].as_array().cloned().unwrap_or_default(),
                 option_values: value["optionValues"].as_object().cloned().unwrap_or_default(),
+                on_cpu: value["onCpu"] == true,
             }
         }
 
@@ -8059,6 +8124,9 @@ mod powers {
             }
             if !self.options.is_empty() {
                 value["options"] = json!(self.options);
+            }
+            if self.on_cpu {
+                value["onCpu"] = json!(true);
             }
             if !self.option_values.is_empty() {
                 value["optionValues"] = json!(self.option_values);
@@ -8318,9 +8386,12 @@ mod powers {
             }
             Ok((body, index))
         });
+        // 刚装上显卡驱动的，再看一次就有了
+        let platforms = candidates();
         let updates: Vec<(String, String)> = {
             let mut manager = MANAGER.lock().unwrap();
             manager.refreshing = false;
+            manager.platforms = platforms;
             match fetched {
                 Ok((body, index)) => {
                     manager.index_error.clear();
@@ -8680,6 +8751,7 @@ mod powers {
             runtime_dir: if runtime.is_some() { runtime_path.to_string_lossy().into_owned() } else { String::new() },
             options: spec.options.clone(),
             option_values: Map::new(),
+            on_cpu: false,
         })
     }
 
@@ -8859,8 +8931,8 @@ mod powers {
     fn start_locked(manager: &mut Manager, id: &str) {
         let Some(installed) = manager.installed.get(id).cloned() else { return };
         let token = random_token();
-        let models = models_dir(id);
-        let _ = std::fs::create_dir_all(&models);
+        let _ = std::fs::create_dir_all(models_dir(id));
+        let models = models_argument(id, &installed.dir);
         let mut arguments: Vec<String> = Vec::new();
         for argument in &installed.serve {
             // 「{library}」：模型库的目录（魔搭、HF 两个缓存），前面的参数名跟着每个目录重复一遍
@@ -8876,7 +8948,7 @@ mod powers {
                 }
                 continue;
             }
-            arguments.push(argument.replace("{models}", &models.to_string_lossy()).replace("{token}", &token));
+            arguments.push(argument.replace("{models}", &models).replace("{token}", &token));
         }
         let mut command = Command::new(installed.dir.join(executable_name(&installed.executable)));
         command.args(&arguments).current_dir(&installed.dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -8942,12 +9014,23 @@ mod powers {
                     if event["event"] != "listening" {
                         continue;
                     }
+                    let url = event["url"].as_str().unwrap_or("").trim_end_matches('/').to_string();
+                    let on_cpu = id == "voice" && {
+                        let token = MANAGER.lock().unwrap().running.get(&id).map_or(String::new(), |running| running.token.clone());
+                        crate::agent_powers::get(&url, &token, "/v1/info", 5).is_ok_and(|info| info["device"]["backend"] == "CPU")
+                    };
                     let mut manager = MANAGER.lock().unwrap();
+                    if let Some(installed) = manager.installed.get_mut(&id)
+                        && installed.on_cpu != on_cpu
+                    {
+                        installed.on_cpu = on_cpu;
+                        save(&manager);
+                    }
                     if let Some(running) = manager.running.get_mut(&id)
                         && running.process.as_ref().is_some_and(|current| Arc::ptr_eq(current, &process))
                         && running.status == Status::Starting
                     {
-                        running.url = event["url"].as_str().unwrap_or("").trim_end_matches('/').to_string();
+                        running.url = url;
                         running.status = Status::Running;
                         running.last_used = Instant::now();
                         crate::serve_log("powers", &format!("本地能力 {id} 已就绪：{}", running.url));
@@ -8974,7 +9057,7 @@ mod powers {
                 }
             });
         }
-        // 看它退出（起不来的两分钟后结束它）
+        // 看它退出（五分钟还没好的结束它）
         let id = id.to_string();
         std::thread::spawn(move || {
             let code = loop {
@@ -8988,7 +9071,7 @@ mod powers {
                 let starting = MANAGER.lock().unwrap().running.get(&id).is_some_and(|running| running.status == Status::Starting);
                 if starting && started.elapsed() > START_TIMEOUT {
                     if let Some(running) = MANAGER.lock().unwrap().running.get_mut(&id) {
-                        running.stderr_tail.push_back("两分钟没就绪".into());
+                        running.stderr_tail.push_back("五分钟没就绪".into());
                     }
                     let _ = guard.child.kill();
                 }
@@ -9276,6 +9359,7 @@ mod powers {
                 "capabilities": installed.map(|installed| installed.capabilities.clone()).or_else(|| latest.map(|latest| latest.capabilities.clone())).unwrap_or_default(),
                 "downloadSize": download_size,
                 "downloadSizeText": if download_size > 0 { human_size(download_size) } else { String::new() },
+                "slow": id == "voice" && installed.map_or_else(no_card, |installed| installed.on_cpu),
                 "voices": voices(&manager, &id),
                 "userVoices": if installed.is_some() { user_voices(&id) } else { Vec::new() },
             }));
@@ -9285,6 +9369,7 @@ mod powers {
             "refreshing": manager.refreshing,
             "indexError": manager.index_error,
             "platformTargets": manager.platforms,
+            "lacks": lacks(&manager.platforms),
             "available": true,
         })
     }
@@ -24347,6 +24432,18 @@ mod caps {
         Some(json!({ "entry": id, "value": short_voice(&entry, &option(&entry, "speechVoice", &first)), "choices": choices }))
     }
 
+    /// 念话用的是本地语音，它又没有显卡、念不过来
+    pub fn speaks_slowly() -> bool {
+        let local = || match resolved_model("speech", None) {
+            Ok((Target::Entry(chosen, _), _)) => kind_of(&chosen) == "power" && option(&chosen, "power", "") == "voice",
+            _ => false,
+        };
+        // 用什么算，起来了才知道（记着上次的）
+        local()
+            && (crate::powers::speaks_slowly()
+                || crate::powers::ensure_running("voice", Duration::from_secs(150)).is_ok() && crate::powers::speaks_slowly())
+    }
+
     /// 「HTTP 400：{"error":{"message":"音色不存在"}}」只留那句话
     fn said_by(error: &str) -> String {
         let object: Value = error.find('{').and_then(|at| serde_json::from_str(&error[at..]).ok()).unwrap_or_default();
@@ -26201,6 +26298,7 @@ mod wsclient {
         let rest = url.strip_prefix("ws://").ok_or_else(|| format!("只认 ws:// 地址：{url}"))?;
         let (address, path) = rest.split_once('/').map(|(address, path)| (address, format!("/{path}"))).unwrap_or((rest, "/".into()));
         let mut stream = TcpStream::connect(address).map_err(|error| format!("连不上 {address}：{error}"))?;
+        let _ = stream.set_nodelay(true);
         let key = base64::engine::general_purpose::STANDARD.encode(uuid::Uuid::new_v4().as_bytes());
         let request = format!(
             "GET {path} HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
@@ -26796,6 +26894,53 @@ mod voice {
         }
     }
 
+    /// 送给本地语音听的那头
+    #[derive(Clone)]
+    struct Ear {
+        writer: wsclient::Writer,
+        /// 没有显卡的攒到这么多字节才送：断句的模型每收一次都把前面 0.8 秒重算一遍，20 毫秒送一次的赶不上说话
+        lump: usize,
+        held: std::sync::Arc<Mutex<(Vec<u8>, Instant)>>,
+    }
+
+    impl Ear {
+        fn new(writer: wsclient::Writer, lump: usize) -> Ear {
+            Ear { writer, lump, held: std::sync::Arc::new(Mutex::new((Vec::new(), Instant::now()))) }
+        }
+
+        fn open(host: &str, token: &str, rate: u32, silence: u32, speaker: bool) -> Result<(Ear, wsclient::Reader), String> {
+            let (writer, reader) = wsclient::connect(&format!("ws://{host}/v1/realtime/transcribe?token={token}"))?;
+            let slow = crate::powers::speaks_slowly();
+            // 没有显卡的，一句说完再过一遍 Whisper 要二十多秒：只用快的那个（英文词认得差一些）
+            let start = json!({ "type": "start", "sample_rate": rate, "language": "auto", "end_silence_ms": silence, "partials": true, "speaker": speaker, "whisper": !slow });
+            writer.text(&start.to_string());
+            Ok((Ear::new(writer, if slow { rate as usize / 5 } else { 0 }), reader))
+        }
+
+        fn binary(&self, pcm: &[u8]) {
+            let mut held = self.held.lock().unwrap();
+            held.0.extend_from_slice(pcm);
+            // 起来之前攒下的一下子涌过来：一秒一秒地送
+            let flood = held.1.elapsed() < Duration::from_millis(80);
+            if held.0.len() >= if flood { self.lump * 10 } else { self.lump } {
+                self.writer.binary(&std::mem::take::<Vec<u8>>(&mut held.0));
+                held.1 = Instant::now();
+            }
+        }
+
+        fn text(&self, message: &str) {
+            let rest = std::mem::take(&mut self.held.lock().unwrap().0);
+            if !rest.is_empty() {
+                self.writer.binary(&rest);
+            }
+            self.writer.text(message);
+        }
+
+        fn close(&self) {
+            self.writer.close();
+        }
+    }
+
     /// 换到新的回答，走到哪一步了
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum Turnover {
@@ -26807,6 +26952,117 @@ mod voice {
         /// 新的字交给合成了：头一段声音一到就换
         Sound,
     }
+
+    /// 本地合成比说话慢时（M1、旧显卡、没显卡的机器）晚一点再放，不说一截停一下（同 Friday 的 SpeechBuffering）。
+    /// 声音一块一块来：每到一块就估现在开始放、这段里会断多久，晚这么久再放——要停就停在句子之间。跟得上的一到就放
+    #[derive(Clone)]
+    struct Pace {
+        rate: f64,
+        /// 合成用时 / 声音多长，按前面几段学；还没学到时按这一段到得多快算
+        ratio: Option<f64>,
+        /// 一个字念多少秒、一块多长，也是学的
+        unit: f64,
+        lump: f64,
+        /// 正在合成的这段：几个字、到了多少秒、什么时候开始的
+        part: Option<(f64, f64, Instant)>,
+        held: Vec<u8>,
+        /// 手里的什么时候放；放出去的什么时候放完
+        due: Instant,
+        until: Instant,
+        /// 这段放起来了
+        flowing: bool,
+    }
+
+    impl Pace {
+        /// 估得不准，多垫这么多秒；最多晚这么久
+        const MARGIN: f64 = 0.15;
+        const CAP: f64 = 6.0;
+
+        fn new(rate: u32) -> Pace {
+            let now = Instant::now();
+            Pace {
+                rate: rate as f64,
+                ratio: None,
+                unit: 0.22,
+                lump: 0.0,
+                part: None,
+                held: Vec::new(),
+                due: now,
+                until: now,
+                flowing: false,
+            }
+        }
+
+        /// 换了一路、打断了：没放的不要，学到的留着
+        fn afresh(&self, rate: u32) -> Pace {
+            Pace { ratio: self.ratio, unit: self.unit, lump: self.lump, ..Pace::new(rate) }
+        }
+
+        fn begin(&mut self, text: &str, now: Instant) {
+            self.part = Some((meaningful(text) as f64, 0.0, now));
+            self.flowing = false;
+        }
+
+        /// 又合成出一块。fresh：是换过去的新回答，旧的放完没有不算
+        fn arrived(&mut self, pcm: &[u8], fresh: bool, now: Instant) {
+            self.held.extend_from_slice(pcm);
+            let seconds = pcm.len() as f64 / 2.0 / self.rate;
+            self.lump = seconds.max(self.lump * 0.97);
+            self.due = now;
+            let Some((units, got, begun)) = &mut self.part else { return };
+            *got += seconds;
+            let live = now.saturating_duration_since(*begun).as_secs_f64() / *got;
+            // 放着放着空了：这段到得比学到的慢
+            let dry = std::mem::take(&mut self.flowing) && now > self.until + Duration::from_millis(100);
+            if !dry && self.until > now && !fresh && self.held.len() == pcm.len() && *got > seconds {
+                self.flowing = true;
+                return;
+            }
+            let ratio = if dry { live.max(self.ratio.unwrap_or(0.0)) } else { self.ratio.unwrap_or(live) };
+            let left = (*units * self.unit - *got).max(0.5);
+            let ahead = if fresh { 0.0 } else { self.until.saturating_duration_since(now).as_secs_f64() };
+            let ready = ahead + self.held.len() as f64 / 2.0 / self.rate;
+            let late = (ratio - 1.0).max(0.0) * left + ratio.min(1.0) * left.min(self.lump) + Self::MARGIN - ready;
+            // 跟得上的，头一块多大是语音程序照下一块来得及定的：不用等
+            if late > 0.0 && ratio > 0.9 {
+                // 前面的还没放完的，从放完算起
+                self.due = now + Duration::from_secs_f64((ahead + late).min(Self::CAP));
+            }
+        }
+
+        /// 这段合成完了，不会再来：手里的都放
+        fn end(&mut self, audio: f64, infer: f64, now: Instant) {
+            self.due = now;
+            let Some((units, ..)) = self.part.take() else { return };
+            if audio >= 0.3 && infer > 0.0 {
+                let ratio = (infer / audio).clamp(0.05, 10.0);
+                self.ratio = Some(self.ratio.map_or(ratio, |old| (old + ratio) / 2.0));
+                if units >= 2.0 {
+                    self.unit = self.unit * 0.7 + (audio / units).clamp(0.05, 1.5) * 0.3;
+                }
+            }
+        }
+
+        /// 到时候了就把手里的交出来
+        fn take(&mut self, fresh: bool, now: Instant) -> Vec<u8> {
+            if self.held.is_empty() || now < self.due {
+                return Vec::new();
+            }
+            let out = std::mem::take(&mut self.held);
+            let from = if fresh { now } else { self.until.max(now) };
+            self.until = from + Duration::from_secs_f64(out.len() as f64 / 2.0 / self.rate);
+            self.flowing = true;
+            out
+        }
+
+        /// 还要等多久
+        fn wait(&self, now: Instant) -> Duration {
+            if self.held.is_empty() { Duration::from_secs(3600) } else { self.due.saturating_duration_since(now) }
+        }
+    }
+
+    /// 上一路学到的合成快慢，下一路接着用
+    static PACE: LazyLock<Mutex<Pace>> = LazyLock::new(|| Mutex::new(Pace::new(24000)));
 
     struct Voice {
         sink: Sink,
@@ -26834,6 +27090,8 @@ mod voice {
         muted: bool,
         /// 你又说了一句：正在念的照念，新的回答来了再换过去
         turnover: Turnover,
+        /// 本地语音念不过来（没显卡，或者连着三句都太慢）：只写不念。电话里没有字看，照念
+        mute: bool,
         /// 叫停的那一轮：收尾来得晚的话，不当成下一句的
         stopped: Option<String>,
         /// 最近念出去的字：听到的和它一样，就是喇叭里的回声；最后一句是在问你，这时的「好的」是回答，不是附和
@@ -26846,7 +27104,7 @@ mod voice {
         held_back: String,
         /// 发了打断、还没收到「已打断」：这时到的音频是打断前念的，丢掉
         discarding: bool,
-        transcriber: Option<wsclient::Writer>,
+        transcriber: Option<Ear>,
         speaker: Option<Speaker>,
         /// 用户插话：念着的压低了
         ducked: bool,
@@ -26968,7 +27226,7 @@ mod voice {
         match voice {
             Some(voice) if voice.sink == Sink::Client(client.to_string()) => json!({
                 "available": true, "own": voice.own(), "pauseMs": patience(), "active": true, "state": voice.state, "caption": voice.caption, "pending": voice.pending,
-                "error": voice.error, "held": voice.held, "filtering": voice.filtering,
+                "error": voice.error, "held": voice.held, "filtering": voice.filtering, "mute": voice.mute,
             }),
             other => json!({
                 "available": ready.is_ok(), "active": false, "state": "idle", "caption": "", "pending": "",
@@ -27052,12 +27310,8 @@ mod voice {
         let (transcriber, speaker, readers) = match (&local, &sink) {
             (Some((url, token)), _) => {
                 let host = url.trim_start_matches("http://").trim_end_matches('/');
-                let (transcriber, hears) = wsclient::connect(&format!("ws://{host}/v1/realtime/transcribe?token={token}"))?;
                 // 能算声纹就每句带上
-                transcriber.text(
-                    &json!({ "type": "start", "sample_rate": input_rate, "language": "auto", "end_silence_ms": patience(), "partials": true, "speaker": supported })
-                        .to_string(),
-                );
+                let (transcriber, hears) = Ear::open(host, token, input_rate, patience(), supported)?;
                 let (speaker, says) = wsclient::connect(&format!("ws://{host}/v1/realtime/speak?token={token}"))?;
                 (Some(transcriber), Speaker::Local(speaker), Some((hears, says)))
             }
@@ -27087,6 +27341,7 @@ mod voice {
             streaming: false,
             muted: false,
             turnover: Turnover::None,
+            mute: !own && !to_call && crate::powers::speaks_slowly(),
             stopped: None,
             aloud: String::new(),
             over: false,
@@ -27122,47 +27377,105 @@ mod voice {
             }
         });
         // 合成：音频按 20 毫秒一帧发给客户端，念完了回到听
+        let (sender, made) = std::sync::mpsc::channel();
+        std::thread::spawn(move || while says.next().is_some_and(|message| sender.send(message).is_ok()) {});
         std::thread::spawn(move || {
-            while let Some(message) = says.next() {
-                let Some(rate) = with(generation, |voice| voice.output_rate) else { return };
-                match message {
-                    // 打断之后、合成回「已打断」之前到的是打断前念的：丢掉
-                    Message::Binary(pcm) => {
-                        // 丢不丢、改不改状态在同一次加锁里定（叫停也在锁里改：叫停之后不会又变回「在念」）
-                        let Some(Some((changed, new))) = with(generation, |voice| {
-                            (!voice.discarding).then(|| {
-                                let new = voice.turnover == Turnover::Sound;
-                                if new {
-                                    voice.turnover = Turnover::None;
-                                }
-                                (std::mem::replace(&mut voice.state, "speaking".into()) != "speaking", new)
-                            })
-                        }) else {
-                            continue;
-                        };
-                        if new {
-                            emit("voice.clearAudio", json!({ "next": true }));
-                        }
-                        if to_call {
-                            crate::calls::play(&pcm);
-                        } else {
-                            let frame = (rate as usize / 50 * 2).max(2);
-                            for chunk in pcm.chunks(frame) {
-                                emit("voice.audio", json!({ "pcm": base64::engine::general_purpose::STANDARD.encode(chunk) }));
-                            }
-                        }
-                        if changed {
-                            emit_state();
+            use std::sync::mpsc::RecvTimeoutError::Disconnected;
+            let mut pace = PACE.lock().unwrap().afresh(output_rate);
+            let mut slow = 0;
+            loop {
+                let message = made.recv_timeout(pace.wait(Instant::now()));
+                if matches!(message, Err(Disconnected)) {
+                    return;
+                }
+                // 打断之后、合成回「已打断」之前到的是打断前念的：丢掉
+                let Some((discarding, new)) = with(generation, |voice| (voice.discarding, voice.turnover == Turnover::Sound)) else {
+                    return;
+                };
+                if discarding {
+                    pace = pace.afresh(output_rate);
+                }
+                let now = Instant::now();
+                let event = match message {
+                    Ok(Message::Binary(pcm)) if !discarding => {
+                        pace.arrived(&pcm, new, now);
+                        Value::Null
+                    }
+                    Ok(Message::Text(text)) => serde_json::from_str(&text).unwrap_or_default(),
+                    _ => Value::Null,
+                };
+                match event["type"].as_str() {
+                    Some("segment_start") if !discarding => pace.begin(event["text"].as_str().unwrap_or(""), now),
+                    Some("segment_end") if !discarding => {
+                        let seconds = |key: &str| event[key].as_f64().unwrap_or(0.0) / 1000.0;
+                        pace.end(seconds("audio_ms"), seconds("infer_ms"), now);
+                        *PACE.lock().unwrap() = pace.afresh(output_rate);
+                        slow = if pace.ratio.is_some_and(|ratio| ratio > 3.0) { slow + 1 } else { 0 };
+                        if slow == 3 {
+                            write_only(generation);
                         }
                     }
-                    Message::Text(text) => {
-                        let Ok(event) = serde_json::from_str::<Value>(&text) else { continue };
-                        spoken(generation, &event);
-                    }
+                    _ => {}
+                }
+                play(generation, &pace.take(new, now));
+                if !event.is_null() {
+                    spoken(generation, &event);
                 }
             }
         });
         Ok(())
+    }
+
+    /// 念不过来：往后只写不念，正在念的、排着的也不念了
+    fn write_only(generation: u64) {
+        let speaker = with(generation, |voice| {
+            if voice.mute || !matches!(voice.sink, Sink::Client(_)) {
+                return None;
+            }
+            (voice.mute, voice.discarding, voice.turnover) = (true, true, Turnover::None);
+            voice.speaking = voice.turn.is_some();
+            voice.state = if voice.speaking { "thinking" } else { "listening" }.into();
+            voice.speaker.clone()
+        });
+        if let Some(Some(speaker)) = speaker {
+            speaker.text(&json!({ "type": "cancel" }).to_string());
+            emit("voice.clearAudio", json!({}));
+            emit_state();
+        }
+    }
+
+    /// 合成好的放出去。换到新的回答：先说一声「后面的是新的」
+    fn play(generation: u64, pcm: &[u8]) {
+        if pcm.is_empty() {
+            return;
+        }
+        // 丢不丢、改不改状态在同一次加锁里定（叫停也在锁里改：叫停之后不会又变回「在念」）
+        let Some(Some((changed, new, rate, to_call))) = with(generation, |voice| {
+            (!voice.discarding).then(|| {
+                let new = voice.turnover == Turnover::Sound;
+                if new {
+                    voice.turnover = Turnover::None;
+                }
+                let changed = std::mem::replace(&mut voice.state, "speaking".into()) != "speaking";
+                (changed, new, voice.output_rate, matches!(voice.sink, Sink::Call(_)))
+            })
+        }) else {
+            return;
+        };
+        if new {
+            emit("voice.clearAudio", json!({ "next": true }));
+        }
+        if to_call {
+            crate::calls::play(pcm);
+        } else {
+            let frame = (rate as usize / 50 * 2).max(2);
+            for chunk in pcm.chunks(frame) {
+                emit("voice.audio", json!({ "pcm": base64::engine::general_purpose::STANDARD.encode(chunk) }));
+            }
+        }
+        if changed {
+            emit_state();
+        }
     }
 
     /// 听写来的（本地语音的连接、客户端自己听的都是这几种）：开口（插话时压低念着的）、实时字幕、定稿交给大脑
@@ -27759,7 +28072,7 @@ mod voice {
                 let mut guard = VOICE.lock().unwrap();
                 let send = guard.as_mut().and_then(|voice| {
                     voice.streaming = true;
-                    if voice.muted || voice.turn.is_none() {
+                    if voice.muted || voice.mute || voice.turn.is_none() {
                         return None;
                     }
                     // 自动语速：按这一轮到现在的长短（越写越长、越念越快，0.05 一档才换；同 Friday 的 setSpeed）
@@ -27810,15 +28123,21 @@ mod voice {
                 }
             }
             "done" => {
-                speaker.text(&json!({ "type": "flush" }).to_string());
+                let mut mute = false;
                 if let Some(voice) = VOICE.lock().unwrap().as_mut() {
+                    mute = voice.mute;
                     voice.held_back.clear();
                     voice.turn = None;
                     step_over(voice);
                     if let Some(error) = data["error"].as_str().filter(|error| !error.is_empty()) {
                         voice.error = error.to_string();
                     }
+                    if mute {
+                        voice.speaking = false;
+                        voice.state = "listening".into();
+                    }
                 }
+                if mute { emit_state() } else { speaker.text(&json!({ "type": "flush" }).to_string()) }
             }
             _ => {}
         }
@@ -28026,7 +28345,10 @@ mod voice {
                 Ok(json!({}))
             }
             "voice.played" => Ok(json!({})),
-            // 念一条回答的第几段，声音直接给回去
+            // 念一条回答的第几段，声音直接给回去；客户端自己也能念（own）、这里念不过来的，让它念
+            "voice.read" if params["own"] == json!(true) && crate::caps::speaks_slowly() => {
+                Err((-32603, "没有可用的提供方：本地语音没有显卡，念不过来".into()))
+            }
             "voice.read" => {
                 let part = params["part"].as_u64().unwrap_or(0) as usize;
                 crate::channels::read_part(params["text"].as_str().unwrap_or(""), part).map_err(|error| (-32603, error))
@@ -28058,7 +28380,7 @@ mod voice {
                 let pcm = base64::engine::general_purpose::STANDARD.decode(params["pcm"].as_str().unwrap_or("")).unwrap_or_default();
                 if let Some(dictation) = DICTATIONS.lock().unwrap().get_mut(client).filter(|dictation| dictation.finishing.is_none()) {
                     match &dictation.writer {
-                        Some(writer) => drop(writer.binary(&pcm)),
+                        Some(writer) => writer.binary(&pcm),
                         None => dictation.early.extend(pcm),
                     }
                 }
@@ -28094,7 +28416,7 @@ mod voice {
     struct Dictation {
         generation: u64,
         /// 本地语音还没连上时录的先攒着，连上了一起送
-        writer: Option<wsclient::Writer>,
+        writer: Option<Ear>,
         early: Vec<u8>,
         /// 没有本地语音时能用哪家听录音的服务（空的是没有，或者用的本地语音）
         online: String,
@@ -28349,11 +28671,7 @@ mod voice {
         }
         let (url, token) = crate::powers::ensure_running("voice", Duration::from_secs(150))?;
         let host = url.trim_start_matches("http://").trim_end_matches('/');
-        let (writer, mut reader) = wsclient::connect(&format!("ws://{host}/v1/realtime/transcribe?token={token}"))?;
-        writer.text(
-            &json!({ "type": "start", "sample_rate": rate, "language": "auto", "end_silence_ms": 600, "partials": true, "speaker": enroll })
-                .to_string(),
-        );
+        let (writer, mut reader) = Ear::open(host, &token, rate, 600, enroll)?;
         {
             let mut all = DICTATIONS.lock().unwrap();
             let Some(dictation) = all.get_mut(client).filter(|dictation| dictation.generation == generation) else {
@@ -28507,7 +28825,7 @@ mod voice {
                 stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n").unwrap();
                 let _ = stream.read(&mut [0; 16]);
             });
-            dictation.writer = Some(crate::wsclient::connect(&format!("ws://{address}/")).unwrap().0);
+            dictation.writer = Some(super::Ear::new(crate::wsclient::connect(&format!("ws://{address}/")).unwrap().0, 0));
             assert!(dictation.over());
             dictation.hearing = true;
             assert!(!dictation.over());
@@ -28577,7 +28895,63 @@ mod voice {
             assert_eq!(dictation.report(false, "")["text"], "第三句");
         }
 
-        /// 随身模式下它在念时只有叫停的话当场打断（同 Friday 的 BargeIn 叫停词）
+        /// 合成比说话慢：只在句子之间停，一句里不断；快的一到就放
+        #[test]
+        fn waits_for_enough_when_synthesis_is_slow() {
+            use super::Pace;
+            use std::time::{Duration, Instant};
+            // 三句话，每句 16 个字 3.2 秒，分三块来；合成 1 秒的声音要 slow 秒。回：头一声等了多久、一句里断了多久、一共停了多久
+            let run = |slow: f64, pace: &mut Pace| {
+                let begun = Instant::now();
+                let at = |seconds: f64| begun + Duration::from_secs_f64(seconds);
+                // 每一块什么时候到、是第几句的、多长
+                let mut coming: Vec<(f64, usize, f64)> = Vec::new();
+                for sentence in 0..3 {
+                    for seconds in [0.8, 1.2, 1.2] {
+                        coming.push((coming.last().map_or(0.0, |last| last.0) + seconds * slow, sentence, seconds));
+                    }
+                }
+                let (mut over, mut first, mut inside, mut all, mut playing) = (0.0, None, 0.0, 0.0, 9);
+                let mut coming = coming.into_iter().peekable();
+                pace.begin("一二三四五六七八，九十一二三四五六", at(0.0));
+                let mut sentence = 0;
+                for step in 0..6000 {
+                    let clock = step as f64 / 100.0;
+                    while let Some((_, _, seconds)) = coming.next_if(|(when, ..)| *when <= clock) {
+                        pace.arrived(&vec![0; (seconds * 24000.0) as usize * 2], false, at(clock));
+                        if coming.peek().is_none_or(|(_, next, _)| *next != sentence) {
+                            pace.end(3.2, 3.2 * slow, at(clock));
+                        }
+                    }
+                    let out = pace.take(false, at(clock));
+                    if !out.is_empty() {
+                        let gap = if first.is_some() { f64::max(clock - over, 0.0) } else { 0.0 };
+                        first.get_or_insert(clock);
+                        inside += if playing == sentence { gap } else { 0.0 };
+                        all += gap;
+                        over = f64::max(over, clock) + out.len() as f64 / 48000.0;
+                        playing = sentence;
+                    }
+                    if let Some((_, next, _)) = coming.peek()
+                        && *next != sentence
+                    {
+                        sentence = *next;
+                        pace.begin("一二三四五六七八，九十一二三四五六", at(clock));
+                    }
+                }
+                (first.unwrap(), inside, all)
+            };
+            let mut pace = Pace::new(24000);
+            let (first, inside, all) = run(0.5, &mut pace);
+            assert!(first < 0.42 && inside + all < 0.001, "快的一到就放：{first} {inside} {all}");
+            for slow in [1.05, 1.2, 1.5, 2.5] {
+                let mut pace = Pace::new(24000);
+                run(slow, &mut pace);
+                let (first, inside, all) = run(slow, &mut pace.afresh(24000));
+                assert!(inside < 0.001, "{slow} 倍：头一声 {first}，一句里断了 {inside}，一共停 {all}");
+            }
+        }
+
         #[test]
         fn knows_its_own_voice() {
             let aloud = "日志里没有报错，昨晚的备份也做完了，大小是 3.2 GB。";
@@ -28589,6 +28963,7 @@ mod voice {
             }
         }
 
+        /// 随身模式下它在念时只有叫停的话当场打断（同 Friday 的 BargeIn 叫停词）
         #[test]
         fn stop_words() {
             for said in ["停", "停停停", "别说了。", "等一下！", "Stop", "OK, stop", "等等等等", "好了好了"] {

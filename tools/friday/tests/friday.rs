@@ -5855,8 +5855,11 @@ fn ws_accept(stream: &TcpStream) -> (String, BufReader<TcpStream>) {
             break;
         }
     }
-    let _ = (&*stream).write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
-    (first.split_whitespace().nth(1).unwrap_or("").to_string(), reader)
+    let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+    if path != "/v1/info" {
+        let _ = (&*stream).write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+    }
+    (path, reader)
 }
 
 #[cfg(unix)]
@@ -5886,14 +5889,19 @@ fn ws_send(mut stream: &TcpStream, kind: u8, payload: &[u8]) {
 }
 
 /// 假的本地语音：听到什么由测试说了算；念的是一个音高，每打断一次换一个（440、880 轮着）——分得出响的是旧的还是新的。
-/// 一个字 0.12 秒，标点停 0.2 秒
+/// 一个字 0.12 秒，标点停 0.2 秒；照真的那样一句一句、一块一块（一秒）地来，合成一秒的声音要 slow 秒
 #[cfg(unix)]
 #[derive(Clone, Default)]
-struct FakeVoice(std::sync::Arc<std::sync::Mutex<Option<TcpStream>>>);
+struct FakeVoice(std::sync::Arc<std::sync::Mutex<Option<TcpStream>>>, FakeHeard);
+
+/// 送来听的：一条一条的（1 是说明，2 是录音）
+#[cfg(unix)]
+type FakeHeard = std::sync::Arc<std::sync::Mutex<Vec<(u8, Vec<u8>)>>>;
 
 #[cfg(unix)]
 impl FakeVoice {
-    fn install(home: &Path) -> FakeVoice {
+    /// slow 大于 5 的说自己用的是 CPU
+    fn install(home: &Path, slow: f64) -> FakeVoice {
         use std::os::unix::fs::PermissionsExt;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let powers = home.join("friday").join("powers");
@@ -5907,38 +5915,89 @@ impl FakeVoice {
             "capabilities": ["transcription", "speech", "realtimeTranscription", "realtimeSpeech"], "title": "本地语音", "enabled": true } } });
         std::fs::write(powers.join("state.json"), state.to_string()).unwrap();
         let voice = FakeVoice::default();
-        let ear = voice.0.clone();
+        let (ear, heard) = (voice.0.clone(), voice.1.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming().map_while(Result::ok) {
-                let ear = ear.clone();
+                let (ear, heard) = (ear.clone(), heard.clone());
                 std::thread::spawn(move || {
                     let (path, mut reader) = ws_accept(&stream);
-                    if path.starts_with("/v1/realtime/transcribe") {
-                        *ear.lock().unwrap() = Some(stream.try_clone().unwrap());
-                        while ws_next(&mut reader).is_some_and(|(kind, _)| kind != 8) {}
+                    if path == "/v1/info" {
+                        let info = json!({ "device": { "backend": if slow > 5.0 { "CPU" } else { "Vulkan" } } }).to_string();
+                        let _ = write!(&stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{info}", info.len());
                         return;
                     }
+                    if path.starts_with("/v1/realtime/transcribe") {
+                        *ear.lock().unwrap() = Some(stream.try_clone().unwrap());
+                        while let Some(message) = ws_next(&mut reader).filter(|(kind, _)| *kind != 8) {
+                            heard.lock().unwrap().push(message);
+                        }
+                        return;
+                    }
+                    let (sender, asked) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        while let Some((1, text)) = ws_next(&mut reader) {
+                            let _ = sender.send(serde_json::from_slice::<Value>(&text).unwrap());
+                        }
+                    });
+                    let tell = |event: Value| ws_send(&stream, 1, event.to_string().as_bytes());
                     let (mut rate, mut pitch, mut at) = (24000.0, 440.0, 0.0f64);
-                    while let Some((1, text)) = ws_next(&mut reader) {
-                        let message: Value = serde_json::from_slice(&text).unwrap();
+                    let mut todo = std::collections::VecDeque::<Value>::new();
+                    // 在合成的这句：还没给的几块，一共多长
+                    let mut making = std::collections::VecDeque::<Vec<u8>>::new();
+                    let mut long = 0.0;
+                    loop {
+                        let wait = making
+                            .front()
+                            .map_or(Duration::from_secs(60), |pcm| Duration::from_secs_f64(pcm.len() as f64 / 2.0 / rate * slow));
+                        let begun = Instant::now();
+                        while let Some(left) = wait.checked_sub(begun.elapsed())
+                            && let Ok(message) =
+                                asked.recv_timeout(if making.is_empty() && !todo.is_empty() { Duration::ZERO } else { left })
+                        {
+                            if message["type"] == "cancel" {
+                                (pitch, long) = (1320.0 - pitch, 0.0);
+                                (todo, making) = Default::default();
+                                tell(json!({ "type": "cancelled" }));
+                            } else {
+                                todo.push_back(message);
+                            }
+                            if making.is_empty() {
+                                break;
+                            }
+                        }
+                        if let Some(pcm) = making.pop_front() {
+                            ws_send(&stream, 2, &pcm);
+                            if making.is_empty() {
+                                tell(json!({ "type": "segment_end", "audio_ms": long * 1000.0, "infer_ms": long * slow * 1000.0 }));
+                            }
+                            continue;
+                        }
+                        let Some(message) = todo.pop_front() else { continue };
                         match message["type"].as_str().unwrap() {
                             "start" => rate = message["sample_rate"].as_f64().unwrap(),
                             "text" => {
+                                let text = message["text"].as_str().unwrap();
+                                // 一次来了几句的，后面几句放回去
+                                let end = text
+                                    .char_indices()
+                                    .find(|(_, c)| "。？！".contains(*c))
+                                    .map_or(text.len(), |(at, c)| at + c.len_utf8());
+                                if end < text.len() {
+                                    todo.push_front(json!({ "type": "text", "text": &text[end..] }));
+                                }
+                                tell(json!({ "type": "segment_start", "text": &text[..end] }));
                                 let mut pcm = Vec::new();
-                                for letter in message["text"].as_str().unwrap().chars() {
+                                for letter in text[..end].chars() {
                                     let quiet = "，。？！".contains(letter);
                                     for _ in 0..(rate * if quiet { 0.2 } else { 0.12 }) as usize {
                                         at += std::f64::consts::TAU * pitch / rate;
                                         pcm.extend((if quiet { 0 } else { (at.sin() * 9000.0) as i16 }).to_le_bytes());
                                     }
                                 }
-                                ws_send(&stream, 2, &pcm);
+                                long = pcm.len() as f64 / 2.0 / rate;
+                                making = pcm.chunks(rate as usize * 2).map(<[u8]>::to_vec).collect();
                             }
-                            "flush" => ws_send(&stream, 1, br#"{"type":"done"}"#),
-                            "cancel" => {
-                                pitch = 1320.0 - pitch;
-                                ws_send(&stream, 1, br#"{"type":"cancelled"}"#);
-                            }
+                            "flush" => tell(json!({ "type": "done" })),
                             _ => {}
                         }
                     }
@@ -5972,7 +6031,7 @@ fn pitches(pcm: &[i16], rate: usize) -> Vec<u32> {
 #[test]
 fn local_voice_goes_on_until_the_new_answer() {
     let home = scratch("friday-local-voice");
-    let voice = FakeVoice::install(&home);
+    let voice = FakeVoice::install(&home, 0.0);
     let mut rig = Rig::on(home, json!({}));
     let state = rig.client.request("voice.start", json!({ "inputSampleRate": 16000, "outputSampleRate": 24000, "own": true }));
     assert_eq!((&state["active"], &state["own"]), (&json!(true), &json!(false)), "有本地语音就用它：{state}");
@@ -6009,6 +6068,83 @@ fn local_voice_goes_on_until_the_new_answer() {
     voice.hears("final", "停");
     let (new, how) = heard_until(&mut rig, "voice.clearAudio");
     assert!(how["next"].is_null() && new.contains(&880) && !new.contains(&440), "{how} {new:?}");
+}
+
+/// 合成比说话慢（M1 上念一秒要算一秒多）：一句里不断，要停就停在句子之间
+#[cfg(unix)]
+#[test]
+fn slow_voice_pauses_between_sentences() {
+    let home = scratch("friday-slow-voice");
+    let voice = FakeVoice::install(&home, 1.3);
+    let mut rig = Rig::on(home, json!({}));
+    rig.client.request("voice.start", json!({ "inputSampleRate": 16000, "outputSampleRate": 24000 }));
+    voice.hears("speech_start", "");
+    voice.hears("final", "讲讲备份");
+    rig.take_turn("t1");
+    // 一句三秒多；标点在句尾，句子中间没有停顿
+    rig.push(
+        "t1",
+        "text",
+        json!({ "text": "昨晚的备份一共做了三份都放在外置盘上大概半个小时。每天夜里两点钟开始做中断了会接着做完再告诉你。" }),
+    );
+    rig.push("t1", "stats", json!({}));
+    rig.finish("t1", "");
+    // 照客户端那样到了就放：响到哪、哪里断了
+    let (mut over, mut sounding, mut holes) = (None::<Instant>, Vec::new(), Vec::new());
+    while sounding.len() < 24000 * 11 / 2 {
+        let message = rig.client.wait_for(20, "声音", |m| m["method"] == "voice.audio");
+        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, message["params"]["pcm"].as_str().unwrap()).unwrap();
+        let now = Instant::now();
+        if let Some(gap) = over.and_then(|over| now.checked_duration_since(over)).filter(|gap| gap.as_millis() > 30) {
+            // 断在标点后面的不算断
+            let ended = pitches(&sounding, 24000).last() == Some(&0);
+            holes.push((sounding.len() as f64 / 24000.0, gap.as_secs_f64(), ended));
+        }
+        over = Some(over.map_or(now, |over| over.max(now)) + Duration::from_secs_f64(bytes.len() as f64 / 48000.0));
+        sounding.extend(bytes.as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair)));
+    }
+    println!("断在第几秒、断多久、是不是句尾：{holes:?}");
+    assert!(holes.iter().all(|(.., ended)| *ended), "{holes:?}");
+}
+
+/// 没有显卡，念一秒要算十来秒：只写不念，写完就接着听
+#[cfg(unix)]
+#[test]
+fn voice_without_a_card_only_writes() {
+    let home = scratch("friday-mute-voice");
+    let voice = FakeVoice::install(&home, 9.0);
+    let mut rig = Rig::on(home, json!({}));
+    let begun = rig.client.request("voice.start", json!({ "inputSampleRate": 16000, "outputSampleRate": 24000 }));
+    assert_eq!((&begun["mute"], &begun["state"]), (&json!(true), &json!("listening")), "{begun}");
+    // 录音攒 0.1 秒送一次，一句说完不再过一遍大的模型
+    std::thread::sleep(Duration::from_millis(100));
+    for _ in 0..25 {
+        let pcm = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [7u8; 640]);
+        rig.client.send("voice.feed", json!({ "pcm": pcm }));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let heard = || voice.1.lock().unwrap().clone();
+    let sound = || heard().iter().filter(|(kind, _)| *kind == 2).map(|(_, bytes)| bytes.len()).collect::<Vec<_>>();
+    assert!(edith_tools_support::wait_until(5, || sound().iter().sum::<usize>() >= 25 * 640 - 3200), "{:?}", sound());
+    assert!(sound().iter().all(|size| *size >= 3200) && sound().len() <= 5, "{:?}", sound());
+    let start: Value = serde_json::from_slice(&heard()[0].1).unwrap();
+    assert_eq!(start["whisper"], false, "{start}");
+    for turn in ["t1", "t2"] {
+        voice.hears("speech_start", "");
+        voice.hears("final", "讲讲备份");
+        rig.take_turn(turn);
+        rig.push(turn, "text", json!({ "text": "昨晚的备份做完了。" }));
+        rig.client.event("assistant.entry", |p| p["entry"]["text"] == "昨晚的备份做完了。");
+        rig.finish(turn, "昨晚的备份做完了。");
+        rig.client.event("voice.state", |p| p["state"] == "listening" && p["mute"] == true);
+    }
+    let state = rig.client.request("powers.state", json!({}));
+    assert_eq!(state["powers"][0]["slow"], true, "{state}");
+    // 念一条回答：客户端自己也能念的，让它念
+    let asked = rig.client.send("voice.read", json!({ "text": "做完了", "part": 0, "own": true }));
+    let refused = rig.client.reply(asked);
+    assert!(refused["error"]["message"].as_str().is_some_and(|said| said.contains("没有可用的提供方")), "{refused}");
+    assert!(!rig.client.backlog.iter().any(|m| m["method"] == "voice.audio"), "还是念了");
 }
 
 /// 假的 SChat：机器人接口只答用得着的，/ws 上把两头的通话信令转来转去（机器人是 9，用户是 7）
@@ -6081,7 +6217,7 @@ fn fake_exchange() -> String {
 #[ignore]
 fn phone_call_goes_on_until_the_new_answer() {
     let home = scratch("friday-phone-call");
-    let voice = FakeVoice::install(&home);
+    let voice = FakeVoice::install(&home, 0.0);
     let raw = home.join("heard.raw");
     let mut rig = Rig::on(home, json!({}));
     let base = fake_exchange();

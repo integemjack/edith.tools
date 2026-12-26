@@ -85,7 +85,9 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   `keep` 的留给用户；`hand_over` 推 `browser.handOver`，用户点「好了」时网关照这段会话选的档位替用户说一句。
 - **本地能力**（Friday.Powers，`powers.*`）：常驻的那份取 Friday.Powers 的 index-v2.json（`FRIDAY_POWERS_INDEX` 可以换），这台能用的平台包
   （Metal / Vulkan / CUDA，共用运行库 cuda13）在这里装、更新、开关、选项、启停：断点续传、比大小和 SHA-256、系统的 tar 解开，
-  进程 `serve …` 报 `listening` 才算起来，关标准输入就退，闲 15 分钟停掉。目录 `~/.edith/friday/powers`（`FRIDAY_POWERS_DIR`）。
+  进程 `serve …` 报 `listening` 才算起来（没显卡的预热要一分多钟，五分钟还没好算失败），关标准输入就退，闲 15 分钟停掉。目录 `~/.edith/friday/powers`（`FRIDAY_POWERS_DIR`）。
+  Vulkan 的包要系统里有 Vulkan（Windows 是显卡驱动带的 `vulkan-1.dll`，Linux 是 `libvulkan.so.1`），没有的起都起不来：不列，`powers.state` 的 `lacks` 说缺什么；
+  本地语音那项的 `slow` 是念不过来（装着的看它上次用什么算，没装的看有没有显卡，只看得出 Linux 上的）。
   本地语音的用户音色导入、删（`powers.importVoice` / `deleteVoice`，先 `file.upload`）；`powers.tryVoice {name}` 试听：用那个音色（空 = 默认）
   按助手的语速念一句，声音直接回来（`{pcm, sampleRate}`，16 位单声道），不改设置，网关里不排队。
 - **本地模型**（`models.*`）：模型库是魔搭 / Hugging Face 的缓存布局（和这台的 Friday 桌面端共用），量化档、分片、视觉投影的规则同 llama.cpp；
@@ -168,12 +170,18 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   头一段新的声音前发 `voice.clearAudio {next: true}`（后面来的是新的：旧的放到它来为止，中间不空着）；写好了还没出声的已经过时，丢掉（`voice.clearAudio {}`），
   这一步剩下的字不念，看到插话的下一步照常念。附和（「嗯」「好的」；它刚问完你的那句算回答）、和它刚念的几乎一样的（喇叭里的回声）不交；
   说「停」「别说了」或者 `voice.interrupt` 当场停，大脑这一轮也停；打断之后、合成回「已打断」之前到的音频丢掉。一台同时一路：后开的接过来，原来那一路 `active` 变假、说明被谁接过去。
+  合成比说话慢的（M1 上念一秒要算 1.1–1.4 秒）：估一句里会断多久，晚这么久再放，要停就停在句子之间（`Pace`，同 Friday 的 SpeechBuffering；通话也一样）。
+  没有显卡的（念一秒要算十来秒）只写不念：本地语音起来时问它用什么算（`/v1/info` 的 `device.backend`，记在 `powers/state.json` 的 `onCpu`），
+  是 CPU 的 `voice.state` 带 `mute: true`，听写照常；有显卡、连着三句还慢过 3 倍的也这样。通话里没有字看，照念。
+  没有显卡的，听也省着来（听写一样）：录音攒 0.1 秒送一次（断句的模型每收一次都把前面 0.8 秒重算一遍，20 毫秒送一次的赶不上说话），
+  一句说完不再过一遍 Whisper（`whisper: false`，要二十多秒；英文词认得差一些）。
 - **客户端自己会听会念**（EDITH 桌面客户端在 macOS 上用系统自带的）：`voice.start {…, own: true}`，本地语音能用照旧用它；没装、关着才由客户端来，回的状态带 `own: true`、
   `pauseMs`（停多久算说完一句，设置「说完等多久」）。这时客户端当自己是本地语音，说的是同一套话：听到的报 `voice.listened {type, text}`（`speech_start` / `partial` / `final` / `speech_end`），
   要念的收 `voice.speak {type: start | text | flush | cancel, text?, speed?}`，念完、打断了报 `voice.spoken {type: done | cancelled}`；喇叭响没响照旧报 `voice.playing`。
   算不了声纹（谁说的都听）；打电话、登记声纹还是要本地语音。
 - **念一条回答**（EDITH 桌面客户端回答下面的「念」）：`voice.read {text, part}` 念 Markdown 的第 `part` 段（从 0 起），回 `{pcm, sampleRate, parts}`。
   代码块、公式、网址不念；头一段 60 字以内（早点出声），后面每段 300 字以内。用「说话」现在选的那个和助手的音色、语速；不要助手开着。客户端快放完了再要下一段。
+  带 `own: true`（客户端自己也能念）、要用的又是没有显卡的本地语音：回「没有可用的提供方…」，客户端就用系统自带的声音。
 - **语音输入**（特性 `dictation`，EDITH 桌面客户端的输入框用；同 Friday 的 Dictation）：`voice.dictate {sampleRate}` 开始，`voice.dictateFeed {pcm}` 送录音
   （base64，16 位单声道），`voice.dictateStop {cancel?}` 说完了 / 不要了；事件 `voice.dictation {active, text, error, online?}`，`text` 是到现在听到的全部。
   连本地语音的实时听写，不念、不交给助手，助手关着也能用；每个客户端一路，本地语音还在启动时录的先攒着。没有能用的本地语音、又有能听录音的在线服务时，

@@ -160,8 +160,8 @@ struct Brain {
 impl Brain {
     fn send(&self, message: &Value) {
         let mut writer = self.writer.lock().unwrap();
-        let _ = writeln!(writer, "{message}");
-        let _ = writer.flush();
+        // 一次写完：一小截一小截写的，后面的要等对方回执（Linux 上晚 40 毫秒）
+        let _ = writer.write_all(format!("{message}\n").as_bytes());
     }
 
     fn identity(&self) -> Value {
@@ -611,6 +611,7 @@ fn serve_control(hub: &Arc<Hub>, stream: TcpStream, token: &str) {
 /// 连到一个大脑的套接字、报令牌，之后这条连接上讲能力协议（大脑发 initialize……）
 fn dial(hub: &Arc<Hub>, address: &str, token: &str, name: &str) -> Result<(), String> {
     let mut stream = TcpStream::connect(address).map_err(|error| format!("连不上大脑 {address}：{error}"))?;
+    let _ = stream.set_nodelay(true);
     writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "method": "auth", "params": { "token": token } }))
         .map_err(|error| error.to_string())?;
     let reading = stream.try_clone().map_err(|error| error.to_string())?;
