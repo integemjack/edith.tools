@@ -27136,9 +27136,13 @@ mod voice {
     /// 听写来的（本地语音的连接、客户端自己听的都是这几种）：开口（插话时压低念着的）、实时字幕、定稿交给大脑
     fn listened(generation: u64, event: &Value) {
         match event["type"].as_str() {
-            Some("speech_start") => {
+            // 上一句的定稿可能比这一句的开口来得晚：有字幕了也看一眼要不要压低
+            Some(kind @ ("speech_start" | "partial")) => {
                 let duck = with(generation, |voice| {
                     voice.hearing = true;
+                    if kind == "partial" {
+                        voice.caption = event["text"].as_str().unwrap_or("").to_string();
+                    }
                     let duck = (voice.speaking || voice.playing) && !voice.ducked;
                     voice.ducked |= duck;
                     duck
@@ -27146,13 +27150,9 @@ mod voice {
                 if duck == Some(true) {
                     emit("voice.duck", json!({ "on": true }));
                 }
-            }
-            Some("partial") => {
-                with(generation, |voice| {
-                    voice.hearing = true;
-                    voice.caption = event["text"].as_str().unwrap_or("").to_string();
-                });
-                emit_state();
+                if kind == "partial" {
+                    emit_state();
+                }
             }
             Some("final") => {
                 let said = event["text"].as_str().unwrap_or("").trim().to_string();

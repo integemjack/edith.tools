@@ -5736,7 +5736,12 @@ fn talks_through_the_clients_own_ear_and_mouth() {
         rig.take_turn(turn);
         rig.push(turn, "text", json!({ "text": "跑完了。" }));
         assert_eq!(speaks(&mut rig), "跑完了。");
-        hears(&mut rig, "speech_start", "");
+        // 上一句定稿得晚，这一句的开口早报过了：有字幕也算
+        if turn == "a" {
+            hears(&mut rig, "speech_start", "")
+        } else {
+            hears(&mut rig, "partial", "再")
+        };
         rig.client.event("voice.duck", |p| p["on"] == true);
         rig.finish(turn, "跑完了。");
         assert_eq!(speaks(&mut rig), "flush");
