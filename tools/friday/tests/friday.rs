@@ -5804,9 +5804,10 @@ fn talks_through_the_clients_own_ear_and_mouth() {
     rig.client.event("voice.clearAudio", |p| p["next"].is_null());
     let asked = rig.resident.wait_for(5, |message| message["method"] == "sessions.stop").unwrap();
     reply(&mut rig.resident, &asked, json!({}));
-    rig.finish("t5", "");
     rig.client.request("voice.playing", json!({ "playing": false }));
+    // 停掉的那一轮收尾来得晚：不当成这一句的
     hears(&mut rig, "final", "换个事说");
+    rig.finish("t5", "");
     rig.take_turn("t6");
     // 念着旧的时候又说了一句，它不出声：旧的放完就回到「在听」
     rig.push("t6", "text", json!({ "text": "好，换一个。" }));

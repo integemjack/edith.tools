@@ -26834,6 +26834,8 @@ mod voice {
         muted: bool,
         /// 你又说了一句：正在念的照念，新的回答来了再换过去
         turnover: Turnover,
+        /// 叫停的那一轮：收尾来得晚的话，不当成下一句的
+        stopped: Option<String>,
         /// 最近念出去的字：听到的和它一样，就是喇叭里的回声；最后一句是在问你，这时的「好的」是回答，不是附和
         aloud: String,
         /// 这一句开口的时候它正响着（刚放完半秒内的也算）
@@ -27085,6 +27087,7 @@ mod voice {
             streaming: false,
             muted: false,
             turnover: Turnover::None,
+            stopped: None,
             aloud: String::new(),
             over: false,
             hushed: None,
@@ -27722,6 +27725,9 @@ mod voice {
         let (speaker, started) = {
             let mut voice = VOICE.lock().unwrap();
             let Some(voice) = voice.as_mut().filter(|voice| voice.session == session) else { return };
+            if voice.stopped.as_deref() == Some(turn) {
+                return;
+            }
             if kind == "turn.started" {
                 voice.turn = Some(turn.to_string());
                 voice.speaking = true;
@@ -27834,7 +27840,9 @@ mod voice {
             voice.state = "listening".into();
             voice.discarding = voice.speaker.is_some();
             voice.turnover = Turnover::None;
-            (voice.speaker.clone(), voice.turn.take())
+            let turn = voice.turn.take();
+            voice.stopped = turn.clone().filter(|turn| !turn.is_empty());
+            (voice.speaker.clone(), turn)
         })
         .unwrap_or((None, None));
         if let Some(speaker) = speaker {
