@@ -4659,7 +4659,7 @@ fn attach_all() {
     }
 }
 
-/// EDITH 程序在哪：EDITH_BIN → 同一个目录里的（装在一起的）→ PATH 里的 edith
+/// EDITH 程序在哪：EDITH_BIN → 同一个目录里的（装在一起的）→ 桌面客户端装的那份（`~/.edith/bin`，它把这个程序装在 tools 里）→ PATH 里的 edith
 fn edith_program() -> PathBuf {
     if let Ok(program) = std::env::var("EDITH_BIN")
         && !program.is_empty()
@@ -4667,12 +4667,9 @@ fn edith_program() -> PathBuf {
         return PathBuf::from(program);
     }
     let name = if cfg!(windows) { "edith.exe" } else { "edith" };
-    if let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf))
-        && dir.join(name).is_file()
-    {
-        return dir.join(name);
-    }
-    PathBuf::from(name)
+    let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let places = beside.into_iter().chain([user_home().join(".edith").join("bin")]).map(|dir| dir.join(name));
+    places.into_iter().find(|path| path.is_file()).unwrap_or_else(|| PathBuf::from(name))
 }
 
 /// 起一个大脑进程（脱离这次 SSH：断了照常干活）
@@ -13580,31 +13577,74 @@ mod startup {
     //! 只起 `edith-friday serve`，没有窗口；没有定时任务、助手也关着时它照常闲一会儿就退。
     //! macOS：`~/Library/LaunchAgents/com.integem.edith.plist`；Linux：crontab 的 @reboot（不用登录），没有 crontab 的写
     //! `~/.config/autostart/edith.desktop`；Windows：注册表 HKCU 的 Run。都是下次开机才生效，现在这份不动。
-    //! 那时候的环境很空：现在的 PATH、SHELL、LANG、EDITH_HOME 一起写在命令后面（`serve 名字=值 …`）。
+    //! 那时候的环境很空：现在的 PATH、SHELL、LANG、代理、EDITH_BIN（大脑的程序在哪，要它才起得来大脑）记在 `friday/boot.json`，
+    //! 命令后面只写数据目录（`serve EDITH_BOOT=1 EDITH_HOME=…`）。
 
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::sync::Mutex;
 
+    use serde_json::Value;
+
     /// 开着没有；None 是还没看过
     static ON: Mutex<Option<bool>> = Mutex::new(None);
     /// crontab 里认自己那行的记号
     const MARK: &str = "# edith-friday";
 
+    /// 开机时跑的命令。环境另放一个文件：crontab 一条最长 998 个字符，注册表 Run 的最长 260，PATH 长一点就放不下
     fn arguments() -> Vec<String> {
         let exe = crate::EXE.to_string_lossy().trim_start_matches(r"\\?\").to_string();
-        let mut all = vec![exe, "serve".into()];
-        let names: &[&str] = if cfg!(windows) { &["EDITH_HOME"] } else { &["EDITH_HOME", "PATH", "SHELL", "LANG"] };
-        all.extend(names.iter().filter_map(|name| Some(format!("{name}={}", std::env::var(name).ok().filter(|value| !value.is_empty())?))));
-        all
+        let home = std::env::var("EDITH_HOME").ok().filter(|home| !home.is_empty());
+        [exe, "serve".into(), BOOT.into()].into_iter().chain(home.map(|home| format!("EDITH_HOME={home}"))).collect()
     }
 
-    /// `serve` 后面的 名字=值：开机起的那份照着设上
+    const BOOT: &str = "EDITH_BOOT=1";
+
+    fn settings() -> PathBuf {
+        crate::serve_dir().join("boot.json")
+    }
+
+    /// 现在的环境里，开机时没有的
+    fn surroundings() -> serde_json::Map<String, Value> {
+        const NAMES: [&str; 12] = [
+            "EDITH_BIN",
+            "PATH",
+            "SHELL",
+            "LANG",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+        ];
+        // Windows 上别的开机时本来就有
+        let names = if cfg!(windows) { &NAMES[..1] } else { &NAMES[..] };
+        // 代理里带着账号密码的不往外写
+        let fit = |name: &str, value: &String| !value.is_empty() && !(name.to_lowercase().ends_with("_proxy") && value.contains('@'));
+        names
+            .iter()
+            .filter_map(|name| Some((name.to_string(), Value::from(std::env::var(name).ok().filter(|value| fit(name, value))?))))
+            .collect()
+    }
+
+    /// 开机起的那份（`serve` 后面有 名字=值 的）：照着设上，再照 boot.json 设（以前写的都在命令里，没有那个文件）
     pub fn adopt(arguments: &[String]) {
-        for (name, value) in arguments.iter().filter_map(|argument| argument.split_once('=')) {
-            // 刚进 main，还没有别的线程
-            unsafe { std::env::set_var(name, value) };
+        let set = |name: &str, value: &str| {
+            // 大脑的程序挪走了的：自己找
+            if name != "EDITH_BIN" || Path::new(value).is_file() {
+                // 刚进 main，还没有别的线程
+                unsafe { std::env::set_var(name, value) };
+            }
+        };
+        arguments.iter().filter(|one| *one != BOOT).filter_map(|one| one.split_once('=')).for_each(|(name, value)| set(name, value));
+        if !arguments.is_empty()
+            && let Some(all) = crate::read_json_file(&settings()).as_object()
+        {
+            all.iter().filter_map(|(name, value)| Some((name, value.as_str()?))).for_each(|(name, value)| set(name, value));
         }
     }
 
@@ -13723,6 +13763,10 @@ mod startup {
 
     pub fn set(on: bool) -> Result<(), String> {
         let arguments = arguments();
+        let _ = std::fs::remove_file(settings());
+        if on {
+            crate::write_json_file(&settings(), &Value::Object(surroundings())).map_err(|(_, why)| why)?;
+        }
         if cfg!(windows) {
             // conhost --headless：开机时不闪一个黑窗口
             let line =

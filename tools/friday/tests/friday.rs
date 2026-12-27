@@ -4614,7 +4614,7 @@ fn loops_that_failed_stay_listed() {
 }
 
 /// 开机后自动开始（edith.build 第 124 步）：默认关；开了写一条开机项，照着它跑起来的常驻那份就是这个数据目录的；关了就没了、别人的不动。
-/// 家目录、crontab 都是假的
+/// 起来的那份找得到大脑的程序（和它不在一个目录、也不在 PATH 里），断在半路的叫得起来（第 243 步）。家目录、crontab 都是假的
 #[cfg(unix)]
 #[test]
 fn starts_after_a_reboot() {
@@ -4630,7 +4630,23 @@ fn starts_after_a_reboot() {
     std::fs::write(bin.join("crontab"), fake).unwrap();
     std::fs::set_permissions(bin.join("crontab"), std::fs::Permissions::from_mode(0o755)).unwrap();
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    let start = || Client::start_with(&home, &work, &[("EDITH_FRIDAY_HUB_IDLE", "60"), ("HOME", home.to_str().unwrap()), ("PATH", &path)]);
+    // 客户端的 edith：起大脑时记一笔是哪个、在哪个目录
+    let install = |program: &Path| {
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(program, "#!/bin/sh\necho \"$0 $PWD\" >> \"$EDITH_HOME/woken\"\n").unwrap();
+        std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let program = home.join("app").join("edith");
+    install(&program);
+    let env = [
+        ("EDITH_FRIDAY_HUB_IDLE", "60"),
+        ("HOME", home.to_str().unwrap()),
+        ("PATH", &path),
+        ("EDITH_BIN", program.to_str().unwrap()),
+        ("https_proxy", "http://127.0.0.1:9"),
+        ("http_proxy", "http://me:word@127.0.0.1:9"),
+    ];
+    let start = || Client::start_with(&home, &work, &env);
     let mut client = start();
     client.request("hello", json!({ "protocol": 1 }));
     assert_eq!(client.request("loops.list", json!({}))["startup"], false, "默认关");
@@ -4647,15 +4663,41 @@ fn starts_after_a_reboot() {
         assert!(all.starts_with("0 3 * * * backup\n@reboot ") && all.lines().count() == 2, "{all}");
         all.lines().last().unwrap().trim_start_matches("@reboot ").to_string()
     };
+    // 环境不写在命令里（crontab、注册表有长度限制）；带账号密码的代理不记
+    let kept: Value = serde_json::from_slice(&std::fs::read(home.join("friday").join("boot.json")).unwrap()).unwrap();
+    assert!(kept["PATH"] == path && kept["https_proxy"] == "http://127.0.0.1:9" && kept["http_proxy"].is_null(), "{kept}");
+    assert!(!command.contains("PATH="), "{command}");
     client.close_gateway();
     stop_resident(&home);
     let registry = home.join("friday").join("serve.json");
     assert!(!registry.exists());
-    let mut booted = Command::new("/bin/sh");
-    // 换行再 &：crontab 那行最后是注释
-    booted.args(["-c", &format!("(\n{command}\n) &")]).env_clear().env("HOME", &home).stdout(Stdio::null()).stderr(Stdio::null());
-    assert!(booted.status().unwrap().success());
-    assert!(wait_until(10, || registry.exists()), "没起来：{command}");
+    // 关机时有一段断在半路
+    std::fs::write(home.join("config.json"), json!({ "autoContinue": true }).to_string()).unwrap();
+    let head = json!({ "about": { "cuts": 0, "input": { "turn": "t1", "text": "查账" } } });
+    std::fs::write(sessions_dir(&home).join(format!("{SESSION}.going")), format!("{head}\n")).unwrap();
+    let boot = |program: &Path, command: &str| {
+        let _ = std::fs::remove_file(home.join("woken"));
+        let mut booted = Command::new("/bin/sh");
+        // 换行再 &：crontab 那行最后是注释
+        booted.args(["-c", &format!("(\n{command}\n) &")]).env_clear().env("HOME", &home).stdout(Stdio::null()).stderr(Stdio::null());
+        assert!(booted.status().unwrap().success());
+        assert!(wait_until(10, || registry.exists()), "没起来：{command}");
+        let woken = || std::fs::read_to_string(home.join("woken")).unwrap_or_default();
+        assert!(wait_until(20, || !woken().is_empty()), "没叫起大脑");
+        assert!(woken().starts_with(&format!("{} {}\n", program.display(), common_path(&work))), "{}", woken());
+    };
+    boot(&program, &command);
+    // 以前写的：环境都在命令里，没有大脑在哪；edith 挪走了：都找客户端装的那份
+    stop_resident(&home);
+    std::fs::remove_file(&program).unwrap();
+    let usual = home.join(".edith").join("bin").join("edith");
+    install(&usual);
+    boot(&usual, &command);
+    stop_resident(&home);
+    std::fs::rename(home.join("friday").join("boot.json"), home.join("boot.json")).unwrap();
+    let old = format!("'{}' 'serve' 'EDITH_HOME={}' 'PATH={path}'", env!("CARGO_BIN_EXE_edith-friday"), home.display());
+    boot(&usual, &old);
+    std::fs::rename(home.join("boot.json"), home.join("friday").join("boot.json")).unwrap();
     // 起来的就是客户端要的那份；关掉
     let pid = |registry: &Path| serde_json::from_slice::<Value>(&std::fs::read(registry).unwrap()).unwrap()["pid"].clone();
     let booted = pid(&registry);
@@ -4664,7 +4706,7 @@ fn starts_after_a_reboot() {
     assert_eq!(client.request("loops.list", json!({}))["startup"], true);
     assert_eq!(pid(&registry), booted);
     assert_eq!(client.request("loops.setStartup", json!({ "on": false }))["startup"], false);
-    assert!(!plist.exists());
+    assert!(!plist.exists() && !home.join("friday").join("boot.json").exists());
     assert_eq!(std::fs::read_to_string(&table).unwrap(), "0 3 * * * backup\n");
 }
 
@@ -5359,7 +5401,9 @@ impl Rig {
 
     /// 大脑没了
     fn gone(&mut self) {
-        std::fs::remove_file(self.home.join("instances").join("work-1.json")).unwrap();
+        // 叫起来的那个（launcher）可能还在登记
+        let registered = self.home.join("instances").join("work-1.json");
+        assert!(wait_until(10, || std::fs::remove_file(&registered).is_ok()));
         self.resident.cut();
         std::thread::sleep(Duration::from_millis(1200));
     }
