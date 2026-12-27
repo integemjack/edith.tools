@@ -25,6 +25,7 @@
 //! 别的方法回 -32601（没有）或错误 4（这一版的 EDITH 还不支持）；server.features 只报做了的，客户端就不去用别的。
 
 mod bring;
+mod claims;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Seek, Write};
@@ -6729,6 +6730,14 @@ fn rest(workspace: &str, session: &str) {
 /// 刚连上时问「会话现在怎样」的那个请求
 const CATCH_UP: &str = "catch-up";
 
+/// 一段会话的事件交给助手（它自己的记下来、发到聊天工具，别人的看动静）和语音
+fn tell_session(session: &str, turn: &str, kind: &str, data: &Value) {
+    assistant::on_event(session, turn, kind, data);
+    if matches!(kind, "turn.started" | "text" | "stats" | "done") {
+        voice::on_event(session, turn, kind, data);
+    }
+}
+
 fn serve_brain_message(brain: &Arc<Brain>, message: Value, ready: &mut Option<Sender<()>>) {
     let method = message.get("method").and_then(Value::as_str);
     let id = message.get("id").filter(|id| !id.is_null()).cloned();
@@ -6797,6 +6806,14 @@ fn serve_brain_message(brain: &Arc<Brain>, message: Value, ready: &mut Option<Se
                         reply["additionalContext"] = json!(context);
                     }
                 }
+                // 助手自己那段：说的对不上，让它真的去做
+                if event == "Stop"
+                    && let Some(reason) = assistant::made_up(params["session_id"].as_str().unwrap_or(""))
+                {
+                    let others = reply["reason"].as_str().map(|others| format!("{others}\n\n")).unwrap_or_default();
+                    reply["decision"] = json!("block");
+                    reply["reason"] = json!(others + &reason);
+                }
                 // 用户这一轮打的命令（allowed-tools）放开了的：免确认（钩子自己有主意的照钩子的）
                 if event == "PreToolUse"
                     && reply.get("permissionDecision").is_none()
@@ -6842,9 +6859,10 @@ fn serve_brain_message(brain: &Arc<Brain>, message: Value, ready: &mut Option<Se
                 "done" => drop(TURNS.lock().unwrap().remove(&(brain.workspace.clone(), session.clone()))),
                 _ => {}
             }
-            assistant::on_event(&session, params["turn"].as_str().unwrap_or(""), kind, &params["data"]);
-            if matches!(kind, "turn.started" | "text" | "stats" | "done") {
-                voice::on_event(&session, params["turn"].as_str().unwrap_or(""), kind, &params["data"]);
+            let turn = params["turn"].as_str().unwrap_or("");
+            match assistant::sift(&session, turn, kind, &params["data"]) {
+                Some(events) => events.iter().for_each(|(kind, data)| tell_session(&session, turn, kind, data)),
+                None => tell_session(&session, turn, kind, &params["data"]),
             }
             match params["type"].as_str() {
                 Some("turn.started") => {
@@ -32464,6 +32482,7 @@ mod assistant {
     //!   助手页（assistant.answerQuestion）和聊天工具的按钮都能点；点了头才发的那句落款带「· 用户已确认」。
     //! - 会话做到一半停下来问用户（大脑的 question 事件）：同样一张卡片（data.question 带 call），在哪答都行，经 questions.answer 交回去。
 
+    use crate::claims::{Facts, Given, Sieve};
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::path::{Path, PathBuf};
     use std::sync::{LazyLock, Mutex};
@@ -33974,35 +33993,13 @@ mod assistant {
         !channel.is_empty() || text(&config(), "pushRule") != "none"
     }
 
-    /// 两段话开头有多像：0–1（相邻两个字一组的 Dice 系数，同 Friday 的 openingSimilarity）
-    fn opening_similarity(a: &str, b: &str, length: usize) -> f64 {
-        let x: Vec<char> = a.chars().take(length).collect();
-        let y: Vec<char> = b.chars().take(length).collect();
-        if x.len() < 2 || y.len() < 2 {
-            return if x == y { 1.0 } else { 0.0 };
-        }
-        let mut grams: HashMap<(char, char), i32> = HashMap::new();
-        for pair in x.windows(2) {
-            *grams.entry((pair[0], pair[1])).or_insert(0) += 1;
-        }
-        let mut common = 0;
-        for pair in y.windows(2) {
-            if let Some(left) = grams.get_mut(&(pair[0], pair[1])).filter(|left| **left > 0) {
-                *left -= 1;
-                common += 1;
-            }
-        }
-        2.0 * common as f64 / (x.len() - 1 + y.len() - 1) as f64
-    }
-
     /// 两轮的回答差不多（续做的那一轮没进展）：都空算一样，一个空一个不空不算；否则看开头 400 字像不像（不看空白、标点、大小写）
     fn same_answer(a: &str, b: &str) -> bool {
-        let bare = |words: &str| -> String { words.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect() };
-        let (x, y) = (bare(a), bare(b));
+        let (x, y) = (crate::claims::plain(a), crate::claims::plain(b));
         if x.is_empty() || y.is_empty() {
             return x.is_empty() && y.is_empty();
         }
-        opening_similarity(&x, &y, 400) >= 0.8
+        crate::claims::alike(&x, &y, 400) >= 0.8
     }
 
     /// 做完一轮的回执后面给大脑的一句：这是你自己让它接着做的第几轮、还能不能再续
@@ -35248,6 +35245,21 @@ mod assistant {
         Ok((brain, id))
     }
 
+    /// 用户隔了一阵（设置 idleMinutes）才又说话、这期间有会话做出了结果：隔了几分钟（同 Friday）
+    fn returned(source: &str) -> Option<i64> {
+        if source == "receipt" || source.starts_with("loop:") || !BOARD.lock().unwrap().tracks.values().any(|track| track.unreported) {
+            return None;
+        }
+        let entries = recent(usize::MAX);
+        let last = entries.iter().rfind(|entry| {
+            // 聊天工具里答命令、打招呼的那几句不算说过话
+            entry["kind"] == "assistant" && entry["data"]["silent"] != json!(true) && entry["data"]["command"] != json!(true)
+        })?;
+        let at = chrono::DateTime::parse_from_rfc3339(text(last, "at")).ok()?;
+        let minutes = (crate::clock::now() - at).num_minutes();
+        (minutes >= config()["idleMinutes"].as_i64().unwrap_or(30).clamp(1, 24 * 60)).then_some(minutes)
+    }
+
     /// 每句话后面附的：现在几点、状态板。ambient：随身模式下电话里说的（来源标「随身：不一定是对你说的」）
     fn context_block(source: &str, ambient: bool) -> String {
         let now = crate::clock::now();
@@ -35272,6 +35284,11 @@ mod assistant {
             weekday(&now),
             board_text()
         );
+        if let Some(minutes) = returned(source) {
+            block += &format!(
+                "\n用户隔了 {minutes} 分钟回来了：先用一两句话讲讲这段时间各会话的结果（状态板末尾「上次跟用户说话之后」），再回答用户。"
+            );
+        }
         // §19 还挂着的「是否按下面的继续做」「还可以做的」卡片
         let offers = pending_offer_lines();
         if !offers.is_empty() {
@@ -35517,7 +35534,8 @@ mod assistant {
         /// 这一轮是从哪来的：desktop / voice / receipt / 渠道 id
         source: String,
         last_emit: Option<Instant>,
-        details: Vec<String>,
+        /// 给看的内容，各发到哪几个渠道（同下面的 files）
+        details: Vec<(String, Vec<String>)>,
         /// 这一轮用 ask_user 问的（挂在这条回复上，一轮最多一张）
         question: Option<Value>,
         /// 这段说完、去用工具了：再说的另起一段
@@ -35582,7 +35600,9 @@ mod assistant {
     pub fn brain_gone() {
         let turn = REPLY.lock().unwrap().turn.clone();
         if replying() {
-            on_own_event(&turn, "done", &json!({ "error": "大脑断开了，这句没回完" }));
+            for (kind, data) in sift_own(&turn, "done", &json!({ "error": "大脑断开了，这句没回完" })) {
+                on_own_event(&turn, kind, &data);
+            }
         }
     }
 
@@ -35673,6 +35693,88 @@ mod assistant {
         crate::notify_all_clients("assistant.state", state());
     }
 
+    // MARK: - 说的话先过一遍（claims.rs）：嘴上说做了、其实没做的不给，用完工具又说一遍的不要
+
+    static SIEVE: LazyLock<Mutex<Sieve>> = LazyLock::new(|| Mutex::new(Sieve::default()));
+
+    fn sieving<T>(run: impl FnOnce(&mut Sieve, &Facts) -> T) -> T {
+        let facts = Facts {
+            session: &|short| resolve(short).is_some(),
+            quiet: &|| {
+                let config = config();
+                (config["quietStart"].as_i64().unwrap_or(0), config["quietEnd"].as_i64().unwrap_or(0))
+            },
+            unsent: &|| {
+                let here = turn_origin() == (true, false);
+                let reply = REPLY.lock().unwrap();
+                here && !reply.files.iter().chain(&reply.voices).chain(&reply.details).any(|(_, chats)| !chats.is_empty())
+            },
+            before: &|| {
+                let said: Vec<String> = recent(200).iter().map(crate::claims::texts).collect();
+                format!("{}\n{}", said.join("\n"), board_text())
+            },
+        };
+        run(&mut SIEVE.lock().unwrap(), &facts)
+    }
+
+    fn given(given: Given) -> Option<(&'static str, Value)> {
+        (given != Given::default()).then(|| ("text", json!({ "text": given.text, "back": given.back })))
+    }
+
+    /// 助手自己那段会话的事件：给界面、聊天工具、语音之前先过一遍；别的会话是 None
+    pub fn sift<'a>(session: &str, turn: &str, kind: &'a str, data: &Value) -> Option<Vec<(&'a str, Value)>> {
+        (Some(session.to_string()) == session_id()).then(|| sift_own(turn, kind, data))
+    }
+
+    fn sift_own<'a>(turn: &str, kind: &'a str, data: &Value) -> Vec<(&'a str, Value)> {
+        sieving(|sieve, facts| {
+            if kind == "turn.started" || sieve.turn != turn {
+                *sieve = Sieve::new(turn);
+            }
+            let mut data = data.clone();
+            let words = match kind {
+                "text" => return given(sieve.text(text(&data, "text"), facts)).into_iter().collect(),
+                "stats" => sieve.pause(facts),
+                "tool" => sieve.tool(&data["arguments"], facts),
+                "result" => sieve.result(text(&data, "name"), data["ok"] != json!(false), text(&data, "text"), facts),
+                "done" => {
+                    // 一个字都没报过的：回答在这里，过一遍再放回去
+                    let answer = std::mem::take(&mut data["answer"]);
+                    let whole = (!sieve.spoke()).then(|| sieve.text(answer.as_str().unwrap_or(""), facts).text);
+                    let fine = data["stopped"] != json!(true) && text(&data, "error").is_empty();
+                    let rest = sieve.finish(fine, facts);
+                    if !sieve.removed.is_empty() {
+                        data["unverified"] = json!(sieve.removed);
+                    }
+                    match whole {
+                        Some(whole) => {
+                            data["answer"] = json!(format!("{}{}", whole.strip_suffix(&rest.back).unwrap_or(&whole), rest.text));
+                            Given::default()
+                        }
+                        None => rest,
+                    }
+                }
+                _ => Given::default(),
+            };
+            given(words).into_iter().chain([(kind, data)]).collect()
+        })
+    }
+
+    /// 助手这一轮快做完了（Stop 钩子）：说的有对不上的，返回让它重来的那句（一轮一次）
+    pub fn made_up(session: &str) -> Option<String> {
+        if Some(session.to_string()) != session_id() {
+            return None;
+        }
+        let (words, turn, again) = sieving(|sieve, facts| {
+            let (words, again) = sieve.check(facts);
+            (words, sieve.turn.clone(), again)
+        });
+        given(words).iter().for_each(|(kind, data)| crate::tell_session(session, &turn, kind, data));
+        // 重来说的另起一段
+        REPLY.lock().unwrap().paused |= again.is_some();
+        again
+    }
+
     fn on_own_event(turn: &str, kind: &str, data: &Value) {
         match kind {
             "turn.started" => {
@@ -35704,6 +35806,8 @@ mod assistant {
                         item
                     });
                     let before = text(entry, "text");
+                    // 那句的前半给出去了、写完才知道对不上的：收回
+                    let before = before.strip_suffix(text(data, "back")).unwrap_or(before);
                     let after_tool = paused && !before.trim().is_empty() && !piece.trim().is_empty();
                     let whole =
                         if after_tool { format!("{}\n\n{}", before.trim_end(), piece.trim_start()) } else { format!("{before}{piece}") };
@@ -35791,7 +35895,12 @@ mod assistant {
                     extra.insert("error".into(), json!(error));
                 }
                 if !details.is_empty() {
-                    extra.insert("details".into(), json!(details.join("\n\n")));
+                    let all: Vec<&str> = details.iter().map(|(words, _)| words.as_str()).collect();
+                    extra.insert("details".into(), json!(all.join("\n\n")));
+                }
+                // 核对不上、没给看的那几句
+                if data["unverified"].is_array() {
+                    extra.insert("unverified".into(), data["unverified"].clone());
                 }
                 if data["stopped"] == json!(true) {
                     item["interrupted"] = json!(true);
@@ -35816,8 +35925,11 @@ mod assistant {
                     // 主动说的（会话动静叫醒的）按推送规则推给用户（LOUD）；用户自己问的回答就在助手页上
                     if source == "receipt" && !silent && loud {
                         crate::notify_all_clients("assistant.push", json!({ "text": item["text"], "kind": "reply", "targets": [] }));
-                        crate::channels::push(text(&item, "text"), "reply", None, text(&item, "id"));
-                        crate::calls::text_push(text(&item, "text"));
+                        // 聊天工具里带上给看的（同 Friday）；客户端的通知只写那一句
+                        let words = [text(&item, "text"), text(&item["data"], "details")];
+                        let words = words.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
+                        crate::channels::push(&words, "reply", None, text(&item, "id"));
+                        crate::calls::text_push(&words);
                     }
                     let telling = deliver(&source, &item, silent);
                     // 文件、语音跟在话后面：在聊天工具里说的回那个聊天，别的发到说好的那几个
@@ -35825,7 +35937,9 @@ mod assistant {
                     // 自己说了要发语音的：不再把回复也念一遍
                     let voiced = !left.voices.is_empty();
                     let from = if crate::channels::is_channel(chat) { chat } else { "" };
-                    crate::channels::send_after(telling, left.files, left.voices, from);
+                    // 给看的跟着话一起回了，只剩在桌面端说、要发到手机上的
+                    let details = details.into_iter().filter(|(_, chats)| !chats.is_empty()).collect();
+                    crate::channels::send_after(telling, left.files, left.voices, details, from);
                     // 问的那几题：聊天工具里单独一条，能加按钮的带按钮
                     if let Some(question) = &question {
                         push_card(question, source.strip_prefix("call:").unwrap_or(&source));
@@ -35997,8 +36111,11 @@ mod assistant {
             ),
             define(
                 "post_detail",
-                "发给看的内容（长内容、列表、链接）：显示在这次回复下面，不念出来",
-                json!({ "text": string("要给用户看的内容（Markdown）") }),
+                "把长内容（列表、细节、链接）作为「给看的」发给用户，语音时不念；正文只留一两句结论。用户在聊天工具里说的跟着回复发回那个聊天；你主动说的跟着消息推到开着通知的聊天工具；用户在桌面端说的只显示在这条回复下面，要发到手机 / 聊天工具上带 to_chat。结果里写明发到了哪，照它说",
+                json!({
+                    "text": string("要给用户看的内容（Markdown）"),
+                    "to_chat": { "type": "boolean", "description": "也发到聊天工具里（发给绑定的主人）：用户在桌面端说话、却要你发到手机上时带上（默认否）" },
+                }),
                 &["text"],
                 true,
             ),
@@ -36385,7 +36502,7 @@ mod assistant {
                         format!("{file}会显示在桌面端这条回复下面，不会发到聊天工具里；用户要在手机 / 聊天工具上收就带 to_chat 再调一次"),
                     );
                 }
-                let chats = crate::channels::reachable(!user, false);
+                let chats = crate::channels::reachable(!user, "file");
                 if chats.is_empty() {
                     return (
                         true,
@@ -36417,7 +36534,7 @@ mod assistant {
                 let (user, from_chat) = turn_origin();
                 let mut reply = REPLY.lock().unwrap();
                 let heard = reply.source.split(':').next_back().unwrap_or("").to_string();
-                let chats = if from_chat { vec![heard] } else { crate::channels::reachable(!user, true) };
+                let chats = if from_chat { vec![heard] } else { crate::channels::reachable(!user, "voice") };
                 let chats: Vec<String> = chats.into_iter().filter(|id| crate::channels::speaks(id)).collect();
                 if chats.is_empty() {
                     return (false, "没发：没有能发语音的聊天工具（没接、没连上或还没绑定主人）：这次先打字说".into());
@@ -36461,8 +36578,24 @@ mod assistant {
                 if words.is_empty() {
                     return (false, "没发：缺少 text".into());
                 }
-                REPLY.lock().unwrap().details.push(words);
-                (true, "已经放在这次回复下面给用户看了（不念出来）".into())
+                // 发到哪照实说（同 Friday）：以前一律说放在回复下面了，手机上问的它不知道也发过去了，要发到手机上的又没法发
+                const REST: &str = "正文里说过的不要再说一遍；没有要补充的就不用再输出文字";
+                let (user, from_chat) = turn_origin();
+                let turn = REPLY.lock().unwrap().turn.clone();
+                let ask = arguments.get("to_chat") == Some(&json!(true));
+                let wanted = !from_chat && if user { ask } else { LOUD.lock().unwrap().contains(&turn) };
+                let chats = if wanted { crate::channels::reachable(!user, "text") } else { Vec::new() };
+                let titles = crate::channels::titles(&chats);
+                // 主动说的跟着那条消息一起推，不另发
+                REPLY.lock().unwrap().details.push((words, if user { chats.clone() } else { Vec::new() }));
+                let told = match (user, from_chat, chats.is_empty()) {
+                    (_, true, _) => "说完这句就跟着回复发到聊天里（桌面端这条回复下面也有；语音时不念）".to_string(),
+                    (_, _, false) => format!("说完这句就发到 {titles} 里（桌面端这条下面也有）"),
+                    (false, ..) => "显示在桌面端这条消息下面（这次不往聊天工具发）".into(),
+                    _ if ask => "没有能发的聊天工具（没接、没连上或还没绑定主人）：只显示在桌面端这条回复下面，告诉用户到 设置 › 助手 里接一个，别说已经发到手机上了".into(),
+                    _ => "显示在桌面端这条回复下面，不会发到聊天工具 / 手机上；用户要在手机上看就带 to_chat 再调一次".into(),
+                };
+                (true, format!("{told}。{REST}"))
             }
             "call_user" => {
                 let video = arguments.get("video").and_then(Value::as_bool).unwrap_or(false);
@@ -37290,8 +37423,7 @@ mod assistant {
             // 只看开头 400 字：后面多出来的不算
             let long = "一二三四五六七八九十".repeat(40);
             assert!(same_answer(&long, &format!("{long}后面多出来的一大段")));
-            assert_eq!(opening_similarity("甲", "甲", 400), 1.0);
-            assert_eq!(opening_similarity("甲", "乙", 400), 0.0);
+            assert!(same_answer("甲", "甲") && !same_answer("甲", "乙"));
         }
 
         /// §19 回执后面给大脑的那一句：自己让它接着做的第几轮、还能不能再续
@@ -40254,15 +40386,19 @@ mod channels {
         at.or_else(|| first_owner_chat(id))
     }
 
-    /// 能把文件（voice：语音）发到哪几个渠道：连着的、有主人的；notice：没人问、主动发的，要开着「通知」
-    pub fn reachable(notice: bool, voice: bool) -> Vec<String> {
+    /// 能把字（text）、文件（file）、语音（voice）发到哪几个渠道：连着的、有主人的；notice：没人问、主动发的，要开着「通知」
+    pub fn reachable(notice: bool, what: &str) -> Vec<String> {
         let all = load();
         let wanted = all.iter().filter(|channel| channel["enabled"] != json!(false) && !(notice && channel["notify"] == json!(false)));
         wanted
             .map(|channel| text(channel, "id").to_string())
             .filter(|id| {
-                platform(id).is_some_and(|platform| if voice { platform.speaks() } else { platform.media() })
-                    && first_owner_chat(id).is_some()
+                let able = platform(id).is_some_and(|platform| match what {
+                    "voice" => platform.speaks(),
+                    "file" => platform.media(),
+                    _ => true,
+                });
+                able && first_owner_chat(id).is_some()
             })
             .collect()
     }
@@ -40275,15 +40411,16 @@ mod channels {
         ids.iter().map(|id| title(id)).collect::<Vec<_>>().join("、")
     }
 
-    /// 话发出去之后接着发的：文件、要念的话，按先后一件件来。发不成的在聊天里和助手页上说一声。
+    /// 话发出去之后接着发的：给看的内容、文件、要念的话，按先后一件件来。发不成的在聊天里和助手页上说一声。
     /// from：这句是在哪个渠道说的，都回那个聊天；空 = 不在聊天工具里说的，各发到说好的那几个渠道的主人（只私聊，不进群）
     pub fn send_after(
         telling: Option<std::thread::JoinHandle<()>>,
         files: Vec<(String, Vec<String>)>,
         voices: Vec<(String, Vec<String>)>,
+        details: Vec<(String, Vec<String>)>,
         from: &str,
     ) {
-        if files.is_empty() && voices.is_empty() {
+        if files.is_empty() && voices.is_empty() && details.is_empty() {
             return;
         }
         let here = reply_chat(from).filter(|_| !from.is_empty()).map(|chat| vec![(from.to_string(), chat)]);
@@ -40293,6 +40430,13 @@ mod channels {
         std::thread::spawn(move || {
             if let Some(telling) = telling {
                 let _ = telling.join();
+            }
+            for (words, ids) in &details {
+                for (id, chat) in places(ids) {
+                    if let Err(error) = send_split(&id, &chat, words, "", &Vec::new()) {
+                        hint(&id, &chat, &format!("（给看的内容没发出去：{error}）"));
+                    }
+                }
             }
             for (path, ids) in &files {
                 for (id, chat) in places(ids) {

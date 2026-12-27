@@ -5357,6 +5357,83 @@ fn a_brain_slow_to_shake_hands_is_not_attached_twice() {
     assert!(again.wait_for(20, |message| message["method"] == "sessions.list").is_some() && !again.closed(0));
 }
 
+/// 嘴上说做了、其实没做的（编的短号、没发出去的）：不给看、不发到聊天工具，这一轮快完时让它真的去做；还编的照实补一句。
+/// 「给看的」在桌面端说的带 to_chat 才发到手机上。隔了一阵才又说话、这期间有结果的，先讲讲
+#[test]
+fn made_up_words_are_not_told() {
+    let home = scratch("friday-made-up");
+    let past = chrono::Local::now() - chrono::Duration::minutes(45);
+    let journal = home.join("friday").join("assistant").join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    let old = json!({ "id": "old", "at": past.to_rfc3339(), "kind": "assistant", "text": "早" });
+    std::fs::write(journal.join(format!("{}.jsonl", past.format("%Y-%m-%d"))), format!("{old}\n")).unwrap();
+    let mut rig = Rig::on(home, json!({}));
+    rig.add("telegram", "7");
+    push(&mut rig.resident, SESSION, "s1", "turn.started", json!({ "text": "跑单测", "origin": { "kind": "user" } }));
+    push(&mut rig.resident, SESSION, "s1", "done", json!({ "answer": "都过了", "stopped": false, "error": null }));
+    let stop = |rig: &mut Rig| -> Value {
+        let fields = json!({ "hook_event_name": "Stop", "session_id": rig.session, "cwd": rig.work, "last_assistant_message": "" });
+        let call = rig.resident.start("hook", fields);
+        rig.resident.reply_to(call, 20)["result"].clone()
+    };
+    // 说完的那条（发到聊天工具后会再来一份）
+    let told = |rig: &mut Rig, words: &str| -> Value {
+        let told = rig.client.event("assistant.entry", |params| {
+            assert!(!params["entry"]["text"].as_str().unwrap().contains("#d5e0"), "给看了：{params}");
+            params["entry"]["text"] == words && params["entry"]["streaming"].is_null()
+        });
+        told["params"]["entry"]["data"].clone()
+    };
+
+    // 聊天工具里说的：编了一个，让它重来，真的交给了一段
+    rig.updates.lock().unwrap().push(json!({ "update_id": 1, "message": { "message_id": 5, "chat": { "id": 7, "type": "private" },
+        "from": { "id": 7, "first_name": "小王" }, "text": "找一下 secret check" } }));
+    let context = rig.take_turn("c1");
+    assert!(context.contains("上次跟用户说话之后：#5d0c") && context.contains("用户隔了 45 分钟回来了"), "{context}");
+    for piece in ["好，我", "看看。已派本机", " #d5e0 去找", "，做完告诉你。\n"] {
+        rig.push("c1", "text", json!({ "text": piece }));
+    }
+    let again = stop(&mut rig);
+    let reason = again["reason"].as_str().unwrap_or("");
+    assert!(again["decision"] == "block" && reason.contains("#d5e0 不在状态板上"), "{again}");
+    rig.push("c1", "text", json!({ "text": "已经让 #5d0c 去找了。" }));
+    assert_eq!(stop(&mut rig)["decision"], Value::Null);
+    rig.finish("c1", "好，我看看。已派本机 #d5e0 去找，做完告诉你。已经让 #5d0c 去找了。");
+    let data = told(&mut rig, "好，我看看。\n\n已经让 #5d0c 去找了。");
+    assert_eq!(data["unverified"], json!(["已派本机 #d5e0 去找，做完告诉你。"]));
+    let log = rig.log.clone();
+    let chat = || log.lock().unwrap().iter().map(|(_, body)| body.to_string()).collect::<Vec<_>>().join("\n");
+    assert!(wait_until(10, || chat().contains("已经让 #5d0c 去找了")) && !chat().contains("#d5e0"), "{}", chat());
+
+    // 桌面端说的：说发到手机上了，其实没发；重来还这么说
+    let saying = rig.client.send("assistant.say", json!({ "text": "清单发我手机上" }));
+    assert!(!rig.take_turn("c2").contains("分钟回来了"));
+    rig.client.reply(saying);
+    let claim = json!({ "text": "清单已经发到你手机上了。" });
+    rig.push("c2", "text", claim.clone());
+    assert_eq!(stop(&mut rig)["decision"], "block");
+    rig.push("c2", "text", claim.clone());
+    assert_eq!(stop(&mut rig)["decision"], Value::Null);
+    rig.finish("c2", "");
+    told(&mut rig, "抱歉，刚才说发到了手机 / 聊天工具上，其实没发过去。");
+
+    // 真发了的照常
+    let saying = rig.client.send("assistant.say", json!({ "text": "清单发我手机上" }));
+    rig.take_turn("c3");
+    rig.client.reply(saying);
+    let call = rig.act("c3", "post_detail", json!({ "text": "清单：甲、乙" }));
+    assert!(rig.result(call).1.contains("带 to_chat 再调一次"));
+    let call = rig.act("c3", "post_detail", json!({ "text": "清单：丙、丁", "to_chat": true }));
+    let (_, done) = rig.result(call);
+    assert!(done.contains("发到 测试 里"), "{done}");
+    rig.push("c3", "text", claim);
+    assert_eq!(stop(&mut rig)["decision"], Value::Null);
+    rig.finish("c3", "");
+    let data = told(&mut rig, "清单已经发到你手机上了。");
+    assert_eq!(data, json!({ "details": "清单：甲、乙\n\n清单：丙、丁" }));
+    assert!(wait_until(10, || chat().contains("清单：丙、丁")) && !chat().contains("清单：甲、乙"), "{}", chat());
+}
+
 /// 助手发文件给用户（send_file）：在聊天工具里说的发回那个聊天，桌面端说的带 to_chat 才发；挂在那条回复上。
 /// 用户给的附件转给会话（send_to_session 的 attachments）：写在话后面，图片直接给模型看
 #[test]
