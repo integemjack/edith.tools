@@ -26,6 +26,8 @@
 
 mod bring;
 mod claims;
+#[cfg(windows)]
+mod desktop;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Seek, Write};
@@ -4679,8 +4681,14 @@ fn spawn_brain(workspace: &Path, linger: Option<&str>) -> Result<std::process::C
     let _ = std::fs::create_dir_all(&logs);
     // 一个网关起好几个目录的：各写各的，不互相冲掉
     static STARTED: AtomicU64 = AtomicU64::new(0);
-    let name = format!("brain-{}-{}.log", std::process::id(), STARTED.fetch_add(1, Ordering::Relaxed));
-    let log_file = std::fs::File::create(logs.join(name)).map_err(|error| error.to_string())?;
+    let log = logs.join(format!("brain-{}-{}.log", std::process::id(), STARTED.fetch_add(1, Ordering::Relaxed)));
+    #[cfg(windows)]
+    if let Some(child) =
+        desktop::send(&edith_program(), ["run", "--idle"].into_iter().chain(linger.iter().flat_map(|n| ["--linger", n])), workspace, &log)
+    {
+        return Ok(child);
+    }
+    let log_file = std::fs::File::create(log).map_err(|error| error.to_string())?;
     let mut command = std::process::Command::new(edith_program());
     command.args(["run", "--idle"]);
     if let Some(seconds) = linger {
@@ -4701,19 +4709,8 @@ fn spawn_brain(workspace: &Path, linger: Option<&str>) -> Result<std::process::C
         });
     }
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // 不挂在这次 SSH 的作业里、不开窗口（DETACHED_PROCESS 不行：没有控制台的，它跑 git 这些时每次冒一个黑窗口）
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
-        // 作业不许脱离（有的 SSH 服务这样）：退回不脱离（SSH 断了大脑可能跟着结束，下次连上来再起）
-        if let Ok(child) = command.spawn() {
-            return Ok(child);
-        }
-        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-    }
+    return desktop::apart(&mut command).map_err(failed);
+    #[cfg(unix)]
     command.spawn().map_err(failed)
 }
 
@@ -7525,6 +7522,14 @@ fn retire_old_hub(entry: &Value) -> bool {
 
 /// 在后台起常驻的那份（serve）、搬数据的（__move）：脱离这次 SSH，网关退了它还在。回进程号
 fn spawn_apart(what: &str) -> Result<u32, String> {
+    #[cfg(windows)]
+    if what == "serve"
+        && let Some(mut child) = desktop::send(&EXE, [what], &user_home(), &serve_dir().join("start.log"))
+    {
+        let pid = child.id();
+        std::thread::spawn(move || child.wait());
+        return Ok(pid);
+    }
     let mut process = std::process::Command::new(&*EXE);
     process.arg(what).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     #[cfg(unix)]
@@ -7536,13 +7541,8 @@ fn spawn_apart(what: &str) -> Result<u32, String> {
         });
     }
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        // 有一个不露面的控制台，起的命令接着用。不能再加 DETACHED_PROCESS：那样这个就不算数了
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        process.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-    }
+    let mut child = desktop::apart(&mut process).map_err(|error| format!("起不了 {what}：{error}"))?;
+    #[cfg(unix)]
     let mut child = process.spawn().map_err(|error| format!("起不了 {what}：{error}"))?;
     let pid = child.id();
     // 常驻那份在起它的网关还在时退了（被新版本请退、闲够了）：收掉，不留僵尸进程
