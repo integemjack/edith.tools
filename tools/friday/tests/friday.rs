@@ -3367,7 +3367,16 @@ fn finished_turns_are_reviewed_and_continued() {
     std::fs::write(home.join("config.json"), config.to_string()).unwrap();
     let answer = client.send("assistant.answerQuestion", json!({ "id": start["id"], "engine": "m2", "answer": { "answers": ["开始"] } }));
     let create = resident.wait_for(60, |message| message["method"] == "sessions.create").expect("点了「开始」没开会话");
-    assert_eq!(create["params"]["cwd"], json!(work.to_string_lossy()));
+    // 算那段的子会话；卡片上记着开出来的是哪段
+    assert_eq!((&create["params"]["cwd"], &create["params"]["parent"]), (&json!(work.to_string_lossy()), &json!(SESSION)));
+    let begun = client.event("assistant.entry", |params| params["entry"]["data"]["question"]["opened"].is_string());
+    let begun = begun["params"]["entry"]["data"]["question"].clone();
+    assert_eq!((&begun["state"], &begun["opened"]), (&json!("answered"), &create["params"]["id"]), "{begun}");
+    assert!(begun["openedAt"].as_i64().is_some(), "{begun}");
+    // 那段要是删掉了：不挂在谁下面，照样开
+    resident.send(json!({ "jsonrpc": "2.0", "id": create["id"], "error": { "code": -32602, "message": "parent 不是这里的会话" } }));
+    let create = resident.wait_for(60, |message| message["method"] == "sessions.create").expect("没再单独开");
+    assert!(create["params"]["id"] == begun["opened"] && create["params"].get("parent").is_none(), "{create}");
     reply(&mut resident, &create, json!({}));
     let sense = resident.wait_for(60, |message| message["method"] == "sense").expect("开了没交给它");
     let sent = &sense["params"];

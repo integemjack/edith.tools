@@ -34763,7 +34763,7 @@ mod assistant {
     // 卡片是日志里一条说明的 data.question（同 Friday 的 AssistantRuntime::Question）：{id, state: pending / answered / closed, answer?,
     // session（「#3f2a 登录页」）, machineID, conversationID, questions: [{question, multiple, recommended, options: [{label, detail}]}],
     // proposal（等用户点头才发给会话的那句）, proposalFrom, proposalExtra?（「还可以做的」）, proposalApart?（跟那段无关、另开一段做的）,
-    // directory（另开的那段在哪）}。点第一个选项（是 / 开始）就发，别的什么也不做。
+    // directory（另开的那段在哪）, opened?（开出来的是哪段）, openedAt?（什么时候，毫秒）}。点第一个选项（是 / 开始）就发，别的什么也不做。
 
     /// 卡片（日志里那条的 data.question；最近的几百条、更早还没答的里找）
     pub fn question(id: &str) -> Option<Value> {
@@ -35244,8 +35244,13 @@ mod assistant {
     /// 用户点了「开始」：另开一段会话做，在原来那段的目录里
     fn accept_apart(mut item: Value, display: &str, source: &str, engine: &str) -> Result<String, String> {
         let question = item["data"]["question"].clone();
+        // 开出来的是哪段记在卡片上：界面上它接着显示那段的标题、在不在跑
+        let id = uuid::Uuid::new_v4().to_string().to_lowercase();
+        item["data"]["question"]["opened"] = json!(id);
+        item["data"]["question"]["openedAt"] = json!(chrono::Utc::now().timestamp_millis());
         settle_question(&mut item, "answered", display);
-        match open_with(text(&question, "proposal"), "", text(&question, "directory"), "", &[], engine, true) {
+        let under = text(&question, "conversationID").to_lowercase();
+        match open_with(text(&question, "proposal"), "", text(&question, "directory"), "", &[], engine, Some((&id, &under))) {
             Ok((id, opened)) => {
                 let data = json!({ "machineID": "local", "conversationID": crate::upper(&id) });
                 record(&entry("notice", source, &format!("开了 {opened}（你点了「{PROPOSAL_START}」）"), data));
@@ -35253,6 +35258,10 @@ mod assistant {
             }
             Err(error) => {
                 // 没开成：卡片放回去，用户可以再点
+                if let Some(question) = item["data"]["question"].as_object_mut() {
+                    question.remove("opened");
+                    question.remove("openedAt");
+                }
                 settle_question(&mut item, "pending", "");
                 note(&format!("没开成新会话：{error}"), source);
                 Err(format!("没开成：{error}"))
@@ -37783,10 +37792,10 @@ mod assistant {
 
     /// 替用户开一段会话、把 task 交给它（「/命令」在那边展开）；mode：权限模式，空的按默认。回「#短号「标题」在 哪」
     pub fn open_session(task: &str, title: &str, directory: &str, mode: &str, files: &[String]) -> Result<String, String> {
-        open_with(task, title, directory, mode, files, "", false).map(|(_, opened)| opened)
+        open_with(task, title, directory, mode, files, "", None).map(|(_, opened)| opened)
     }
 
-    /// engine：指定用哪个模型（空的照设置里选的）；confirmed：task 是助手写的、用户看过点了头的。回（会话 id，「#短号「标题」在 哪」）
+    /// engine：指定用哪个模型（空的照设置里选的）；card：点了卡片开的（task 是助手写的、用户看过点了头的）——新会话的 id、算哪段的子会话。回（会话 id，「#短号「标题」在 哪」）
     #[allow(clippy::too_many_arguments)]
     fn open_with(
         task: &str,
@@ -37795,12 +37804,18 @@ mod assistant {
         mode: &str,
         files: &[String],
         engine: &str,
-        confirmed: bool,
+        card: Option<(&str, &str)>,
     ) -> Result<(String, String), String> {
-        let id = uuid::Uuid::new_v4().to_string().to_lowercase();
+        let id = card.map_or_else(|| uuid::Uuid::new_v4().to_string().to_lowercase(), |(id, _)| id.to_string());
         let title = if title.is_empty() { truncate(&one_line(task), 30) } else { title.to_string() };
         let brain = crate::serve_brain_for(directory)?;
-        brain.request("sessions.create", json!({ "id": id, "cwd": directory }), Duration::from_secs(30))?;
+        let create = |params: Value| brain.request("sessions.create", params, Duration::from_secs(30));
+        let alone = json!({ "id": id, "cwd": directory });
+        match card {
+            // 那段会话要是删掉了，就单独一段
+            Some((_, under)) => create(json!({ "id": id, "cwd": directory, "parent": under })).or_else(|_| create(alone))?,
+            None => create(alone)?,
+        };
         if let Some(path) = session_file(&id) {
             crate::append_title(&path, &title);
         }
@@ -37828,13 +37843,14 @@ mod assistant {
             }
         }
         // 用户自己打的命令是原话：那边不加「助手转达的」说明
-        let from = match confirmed {
-            true => format!("{FROM} {CONFIRMED_SUFFIX}"),
-            false if task.starts_with('/') => format!("{FROM} · 原话"),
-            false => FROM.to_string(),
+        let from = match card {
+            Some(_) => format!("{FROM} {CONFIRMED_SUFFIX}"),
+            None if task.starts_with('/') => format!("{FROM} · 原话"),
+            None => FROM.to_string(),
         };
         let task = with_files(task, files);
-        let mut request = json!({ "session": id, "text": task, "urgency": "queue", "kind": "user", "from": from, "commands": !confirmed });
+        let mut request =
+            json!({ "session": id, "text": task, "urgency": "queue", "kind": "user", "from": from, "commands": card.is_none() });
         crate::with_prefs(&mut request, &id, &files.iter().map(String::as_str).collect::<Vec<_>>());
         brain.request("sense", request, Duration::from_secs(30))?;
         let all: Vec<String> = rows().iter().map(|(id, _)| hex(id)).collect();

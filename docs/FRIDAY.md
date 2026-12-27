@@ -316,7 +316,8 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
       每句话后面（`[等用户点头的卡片]`）。
       EDITH 开着「自动继续」（config.json 的 `autoContinue`）、还没到上限的直接发，不弹卡片；
     - **跟那段无关的**：`send_to_session` 带 `apart: true`：成一张「另开一段会话做」卡片（`proposalApart`，只有「开始」；带 `directory`），点了才在那个目录里
-      另开一段。`assistant.answerQuestion` 可以带 `engine`（用户在卡片上挑的模型）。从来不自己开，那段会话又开了一轮也不关；
+      另开一段，算那段的子会话（那段删掉了就单独一段）。卡片上记着开出来的是哪段、什么时候（`opened`、`openedAt` 毫秒，没开成的去掉），界面照着
+      显示它的标题、在不在跑。`assistant.answerQuestion` 可以带 `engine`（用户在卡片上挑的模型）。从来不自己开，那段会话又开了一轮也不关；
     - **会话自己弹过的**：EDITH 的 `done` 带 `next`（大脑的 `offer_next`，界面已经弹了「可以接着做」）时，交给助手的那段里写明，不再弹第二张；
     - 聊天工具里卡片单独一条：「#3f2a 登录页 做完了一轮：/ 是否按下面的继续做？/ … / 1. 是 / 2. 否」，能加按钮的带一行「是 / 否」或「开始」
       （回调 `qa:<卡片>:0:<选项>`，同 Friday）；点了那条消息后面写上结局、去掉按钮（同 Friday 的 syncCards；没答成、
