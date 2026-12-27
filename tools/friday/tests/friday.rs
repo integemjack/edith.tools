@@ -5434,6 +5434,79 @@ fn made_up_words_are_not_told() {
     assert!(wait_until(10, || chat().contains("清单：丙、丁")) && !chat().contains("清单：甲、乙"), "{}", chat());
 }
 
+/// 用的工具记着跟哪条回复、写到哪去用的（重开后照样）；说到哪段会话，就把那段的细节带给助手
+#[test]
+fn tools_and_topics_of_the_assistant() {
+    // 上次说着的时候来的回执：先写进文件，读回来在那条回复后面
+    let home = scratch("friday-tool-places");
+    let journal = home.join("friday").join("assistant").join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    let lines = [("r", "receipt", "10:00:05"), ("a", "assistant", "10:00:01"), ("u", "user", "10:00:09"), ("x", "notice", "")];
+    let lines = lines.map(|(id, kind, at)| json!({ "id": id, "at": format!("2026-12-20T{at}Z"), "kind": kind, "text": id }).to_string());
+    std::fs::write(journal.join("2026-12-20.jsonl"), lines.join("\n") + "\n").unwrap();
+    let mut rig = Rig::on(home, json!({}));
+    let shown = rig.client.request("assistant.subscribe", json!({ "count": 10 }));
+    let order: Vec<&str> = shown["entries"].as_array().unwrap().iter().map(|entry| entry["id"].as_str().unwrap()).collect();
+    assert_eq!(order[..4], ["a", "r", "u", "x"], "{order:?}");
+    push(&mut rig.resident, SESSION, "s1", "turn.started", json!({ "text": "跑一遍单测", "origin": { "kind": "user" } }));
+    push(&mut rig.resident, SESSION, "s1", "done", json!({ "answer": "都过了", "stopped": false, "error": null }));
+    // 没说到哪段：不带
+    let saying = rig.client.send("assistant.say", json!({ "text": "早" }));
+    let context = rig.take_turn("c1");
+    rig.client.reply(saying);
+    assert!(context.contains("#5d0c") && !context.contains("[正在说的会话]"), "{context}");
+    // 没说话先用的工具：在 0；跟的那条还没写也定好了
+    let shell = json!({ "id": "k1", "name": "run_shell", "arguments": { "command": "ls", "note": "长".repeat(3000) } });
+    rig.push("c1", "tool", shell);
+    rig.push("c1", "result", json!({ "id": "k1", "name": "run_shell", "ok": false, "text": "没有这个目录" }));
+    let tool = |rig: &mut Rig, name: &str| -> Value {
+        rig.client.event("assistant.entry", |params| params["entry"]["kind"] == "tool" && params["entry"]["data"]["name"] == name)["params"]
+            ["entry"]
+            .clone()
+    };
+    let first = tool(&mut rig, "run_shell");
+    assert_eq!((first["data"]["offset"].as_u64(), first["data"]["ok"].as_bool()), (Some(0), Some(false)), "{first}");
+    assert!(first["text"].as_str().unwrap().ends_with(" · ls"), "{first}");
+    assert!(first["data"]["arguments"]["note"].as_str().unwrap().chars().count() < 2100);
+    // 取回工具是它自己的事，不记
+    rig.push("c1", "tool", json!({ "id": "k2", "name": "load_tools", "arguments": { "names": ["x"] } }));
+    rig.push("c1", "result", json!({ "id": "k2", "name": "load_tools", "ok": true, "text": "好" }));
+    rig.push("c1", "text", json!({ "text": "好😀，我去问。\n" }));
+    let ask = json!({ "session": "#5d0c", "text": "再跑一遍" });
+    rig.push("c1", "tool", json!({ "id": "k3", "name": "friday__send_to_session", "arguments": ask }));
+    rig.push(
+        "c1",
+        "result",
+        json!({ "id": "k3", "name": "friday__send_to_session", "ok": true, "text": "发给 #5d0c 了；它正在忙，排到它下一轮看" }),
+    );
+    let second = tool(&mut rig, "send_to_session");
+    assert_eq!(second["data"]["offset"].as_u64(), Some("好😀，我去问。".encode_utf16().count() as u64), "{second}");
+    assert!(second["text"].as_str().unwrap().ends_with(" · 发给 #5d0c 了") && second["data"]["arguments"] == ask, "{second}");
+    rig.push("c1", "text", json!({ "text": "问了。" }));
+    rig.finish("c1", "好😀，我去问。\n问了。");
+    let told = rig.client.event("assistant.entry", |params| {
+        params["entry"]["kind"] == "assistant" && params["entry"]["streaming"].is_null() && params["entry"]["text"] != ""
+    });
+    let told = told["params"]["entry"].clone();
+    assert!(told["id"] == first["data"]["reply"] && told["id"] == second["data"]["reply"], "{told}");
+    // 存进文件的也记着
+    let days = std::fs::read_dir(&journal).unwrap();
+    let saved: String = days.map(|day| std::fs::read_to_string(day.unwrap().path()).unwrap()).collect();
+    let saved: Vec<Value> = saved.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let tools: Vec<&Value> = saved.iter().filter(|entry| entry["kind"] == "tool").collect();
+    assert_eq!(tools, [&first, &second], "只有这两个");
+    assert!(saved.iter().any(|entry| entry["id"] == told["id"]) && saved.iter().all(|entry| entry["streaming"].is_null()));
+
+    // 说到了那段：在哪、交给它的、上次怎么样
+    let saying = rig.client.send("assistant.say", json!({ "text": "看看 #5D0C 怎么样了，#beef 不用管" }));
+    let context = rig.take_turn("c2");
+    rig.client.reply(saying);
+    let topic = context.split("[正在说的会话]").nth(1).unwrap_or_else(|| panic!("{context}"));
+    let work = rig.work.file_name().unwrap().to_str().unwrap();
+    assert!(topic.trim_start().starts_with("#5d0c"), "{topic}");
+    assert!(topic.contains(work) && topic.contains("交给它的：跑一遍单测") && topic.contains("最近一次：都过了"), "{topic}");
+}
+
 /// 助手发文件给用户（send_file）：在聊天工具里说的发回那个聊天，桌面端说的带 to_chat 才发；挂在那条回复上。
 /// 用户给的附件转给会话（send_to_session 的 attachments）：写在话后面，图片直接给模型看
 #[test]

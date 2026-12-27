@@ -32681,7 +32681,7 @@ mod assistant {
         files
     }
 
-    /// 一个文件里的条目（同一个 id 后写的算，按第一次出现的先后）
+    /// 一个文件里的条目（同一个 id 后写的算），按什么时候开始的排：回复说完才写进文件，说着的时候来的回执比它先写，读回来还得在它后面
     fn read_file(path: &Path) -> Vec<Value> {
         let mut order: Vec<String> = Vec::new();
         let mut entries: HashMap<String, Value> = HashMap::new();
@@ -32693,7 +32693,17 @@ mod assistant {
             }
             entries.insert(id, entry);
         }
-        order.into_iter().filter_map(|id| entries.remove(&id)).collect()
+        let mut last = 0;
+        let mut all: Vec<(i64, Value)> = order
+            .into_iter()
+            .filter_map(|id| {
+                let entry = entries.remove(&id)?;
+                last = chrono::DateTime::parse_from_rfc3339(text(&entry, "at")).map_or(last, |at| at.timestamp());
+                Some((last, entry))
+            })
+            .collect();
+        all.sort_by_key(|(at, _)| *at);
+        all.into_iter().map(|(_, entry)| entry).collect()
     }
 
     fn ensure_loaded(journal: &mut Journal) {
@@ -35245,6 +35255,38 @@ mod assistant {
         Ok((brain, id))
     }
 
+    /// 半小时内说到过的会话（最近的两段）：在哪、交给它的、现在怎么样（同 Friday 的 dossiers）——状态板上只有半句，追问时不用再去读一遍
+    fn topics() -> Vec<String> {
+        let rows = rows();
+        let all: Vec<String> = rows.iter().map(|(id, _)| hex(id)).collect();
+        let recently = |track: &Track| track.mentioned.filter(|at| at.elapsed() < Duration::from_secs(1800));
+        let mut lately: Vec<_> = rows.iter().filter_map(|(id, track)| Some((recently(track)?, id, track))).collect();
+        lately.sort_by_key(|(at, ..)| std::cmp::Reverse(*at));
+        let lines = |(_, id, track): (Instant, &String, &Track)| {
+            let mut lines = vec![format!("{}：{}", session_label(&short_id(id, &all), track), status_text(track))];
+            let mut add = |what: &str, words: &str| {
+                if !words.trim().is_empty() {
+                    lines.push(format!("{what}：{}", truncate(&one_line(words), 400)));
+                }
+            };
+            add("目录", &compact_path(&track.cwd));
+            add("交给它的", &track.request);
+            add(if track.busy() { "正在" } else { "最近一次" }, &line_of(track));
+            lines.join("\n")
+        };
+        lately.into_iter().take(2).map(lines).collect()
+    }
+
+    /// 用户的话里提到的会话（#3f2a）：记成说到过
+    fn mentions(words: &str) {
+        static SHORT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"#([0-9a-fA-F]{4,12})\b").unwrap());
+        for found in SHORT.captures_iter(words) {
+            if let Some((session, _)) = resolve(&found[1]) {
+                mention(&session);
+            }
+        }
+    }
+
     /// 用户隔了一阵（设置 idleMinutes）才又说话、这期间有会话做出了结果：隔了几分钟（同 Friday）
     fn returned(source: &str) -> Option<i64> {
         if source == "receipt" || source.starts_with("loop:") || !BOARD.lock().unwrap().tracks.values().any(|track| track.unreported) {
@@ -35284,6 +35326,10 @@ mod assistant {
             weekday(&now),
             board_text()
         );
+        let topics = topics();
+        if !topics.is_empty() {
+            block += &format!("\n[正在说的会话]\n{}", topics.join("\n\n"));
+        }
         if let Some(minutes) = returned(source) {
             block += &format!(
                 "\n用户隔了 {minutes} 分钟回来了：先用一两句话讲讲这段时间各会话的结果（状态板末尾「上次跟用户说话之后」），再回答用户。"
@@ -35461,6 +35507,9 @@ mod assistant {
         };
         // 随身模式：电话里用户说的不一定是对它说的——来源标「随身」，最后接怎么判断要不要回
         let ambient_words = ambient_on && kind == "user" && source.starts_with("call:");
+        if kind == "user" {
+            mentions(&said.text);
+        }
         let attached = format!("{}{}", heard_before.unwrap_or_default(), context_block(source, ambient_words));
         let rule = if ambient_words { format!("\n\n{}", ambient_rule()) } else { String::new() };
         let mut request = json!({ "session": session, "text": format!("{words}\n\n{attached}{rule}"), "urgency": urgency, "kind": kind });
@@ -35530,7 +35579,11 @@ mod assistant {
     struct Reply {
         /// 正在写的那条（日志条目）
         entry: Option<Value>,
+        /// 那条的编号（还没写字也定好了：先用的工具记着跟哪条）
+        id: String,
         turn: String,
+        /// 去用的工具：写到哪去的（UTF-16 的第几个，同 Friday）、参数
+        calls: HashMap<String, (usize, Value)>,
         /// 这一轮是从哪来的：desktop / voice / receipt / 渠道 id
         source: String,
         last_emit: Option<Instant>,
@@ -35545,6 +35598,33 @@ mod assistant {
         /// 说完要发的文件、要念的话（send_file / send_voice），各发到哪几个渠道（空 = 只在助手页上；在聊天工具里说的回那个聊天）
         files: Vec<(String, Vec<String>)>,
         voices: Vec<(String, Vec<String>)>,
+    }
+
+    impl Reply {
+        /// 这一轮的那条回复，还没写字
+        fn blank(&self) -> Value {
+            let mut item = entry("assistant", if self.source == "receipt" { "" } else { &self.source }, "", json!({}));
+            if !self.id.is_empty() {
+                item["id"] = json!(self.id);
+            }
+            item
+        }
+    }
+
+    /// 工具对着什么做（一行）
+    fn about(arguments: &Value) -> String {
+        let keys = ["path", "file_path", "command", "query", "pattern", "url", "name", "title"];
+        truncate(&one_line(keys.iter().find_map(|key| arguments[*key].as_str()).unwrap_or("")), 80)
+    }
+
+    /// 参数里长的字截短（记日志用）
+    fn shortened(value: &Value) -> Value {
+        match value {
+            Value::String(text) => json!(truncate(text, 2000)),
+            Value::Array(all) => all.iter().map(shortened).collect(),
+            Value::Object(all) => Value::Object(all.iter().map(|(key, value)| (key.clone(), shortened(value))).collect()),
+            value => value.clone(),
+        }
     }
 
     static REPLY: LazyLock<Mutex<Reply>> = LazyLock::new(|| Mutex::new(Reply::default()));
@@ -35784,6 +35864,8 @@ mod assistant {
                 reply.turn = turn.to_string();
                 reply.source = source;
                 reply.entry = None;
+                reply.id = uuid::Uuid::new_v4().to_string();
+                reply.calls.clear();
                 reply.details.clear();
                 reply.question = None;
                 reply.paused = false;
@@ -35799,9 +35881,9 @@ mod assistant {
                 let piece = text(data, "text").to_string();
                 let snapshot = {
                     let mut reply = REPLY.lock().unwrap();
-                    let (source, paused) = (reply.source.clone(), reply.paused);
+                    let (blank, paused) = (reply.blank(), reply.paused);
                     let entry = reply.entry.get_or_insert_with(|| {
-                        let mut item = entry("assistant", if source == "receipt" { "" } else { &source }, "", json!({}));
+                        let mut item = blank;
                         item["streaming"] = json!(true);
                         item
                     });
@@ -35824,7 +35906,8 @@ mod assistant {
                 if let Some(entry) = snapshot {
                     // 看着像「（不说）」的先不给看
                     if !is_silent(text(&entry, "text")) {
-                        crate::notify_all_clients("assistant.entry", json!({ "entry": entry }));
+                        // 也放进内存里的日志：半路连上来的看得到，用的工具排在它后面
+                        record(&entry);
                         crate::channels::writing(text(&entry, "source"), text(&entry, "id"), text(&entry, "text"), false);
                     }
                 }
@@ -35834,11 +35917,9 @@ mod assistant {
                 let said = {
                     let mut reply = REPLY.lock().unwrap();
                     reply.paused = true;
-                    let about = ["path", "file_path", "command", "query", "pattern", "url", "name", "title"]
-                        .iter()
-                        .find_map(|key| data["arguments"][*key].as_str())
-                        .unwrap_or("");
-                    reply.doing = Some(json!({ "id": data["id"], "name": data["name"], "brief": truncate(&one_line(about), 80) }));
+                    let at = reply.entry.as_ref().map_or(0, |entry| text(entry, "text").trim().encode_utf16().count());
+                    reply.calls.insert(text(data, "id").to_string(), (at, data["arguments"].clone()));
+                    reply.doing = Some(json!({ "id": data["id"], "name": data["name"], "brief": about(&data["arguments"]) }));
                     reply.entry.clone().filter(|entry| !is_silent(text(entry, "text")))
                 };
                 if let Some(entry) = said {
@@ -35852,15 +35933,34 @@ mod assistant {
                 if over {
                     reacting_changed();
                 }
-                // 管会话的工具：日志里记一行
-                let name = text(data, "name");
-                // 问你的：卡片自己看得见，不另记一行
-                let shown = |action: &&str| ACTIONS.contains(action) && !(*action == "ask_user" && data["ok"] != json!(false));
-                if let Some(action) = name.split_once("__").map(|(_, action)| action).filter(shown) {
-                    let result = truncate(text(data, "text"), 300);
-                    let words = format!("{}：{}", action_title(action), truncate(&one_line(&result), 80));
-                    record(&entry("tool", "", &words, json!({ "name": action, "result": result })));
+                // 日志里记一行（同 Friday）：跟着哪条回复、写到哪去用的。问你的卡片自己看得见，取回工具是它自己的事
+                let (name, ok, result) = (text(data, "name"), data["ok"] != json!(false), text(data, "text"));
+                let action = name.split_once("__").map(|(_, action)| action).filter(|action| ACTIONS.contains(action));
+                let (id, call) = {
+                    let mut reply = REPLY.lock().unwrap();
+                    (reply.id.clone(), reply.calls.remove(text(data, "id")))
+                };
+                if name == "load_tools" || (action == Some("ask_user") && ok) {
+                    return;
                 }
+                let (at, arguments) = call.unwrap_or_default();
+                let words = match action {
+                    // 做成了的写做了什么那半句，后面是说给大脑的；没做成的连原因
+                    Some(action) => {
+                        let end = if ok { result.find(['，', '。', '；', '：', '（', '\n']) } else { None };
+                        format!("{} · {}", action_title(action), truncate(&one_line(&result[..end.unwrap_or(result.len())]), 80))
+                    }
+                    None => {
+                        let title = crate::tool_look(name).map_or(name, |look| look.0);
+                        [title.to_string(), about(&arguments)].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
+                    }
+                };
+                let mut said = json!({ "name": action.unwrap_or(name), "arguments": shortened(&arguments), "result": truncate(result, 2000),
+                    "reply": id, "offset": at });
+                if !ok {
+                    said["ok"] = json!(false);
+                }
+                record(&entry("tool", "", &words, said));
             }
             "done" => {
                 let mut left = {
@@ -35871,6 +35971,7 @@ mod assistant {
                 if data["stopped"] == json!(true) {
                     (left.question, left.files, left.voices) = (None, Vec::new(), Vec::new());
                 }
+                let blank = left.blank();
                 let (finished, source, details, question) = (left.entry.take(), left.source, left.details, left.question);
                 // 这一轮核对完了（§19）
                 REVIEWS.lock().unwrap().remove(turn);
@@ -35878,8 +35979,7 @@ mod assistant {
                 let spoken = SPOKEN_TURNS.lock().unwrap().remove(turn);
                 let elsewhere = finished_asked(turn, &source);
                 let answer = text(data, "answer").to_string();
-                let mut item =
-                    finished.unwrap_or_else(|| entry("assistant", if source == "receipt" { "" } else { &source }, "", json!({})));
+                let mut item = finished.unwrap_or(blank);
                 if let Some(object) = item.as_object_mut() {
                     object.remove("streaming");
                 }
