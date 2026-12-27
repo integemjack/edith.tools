@@ -206,7 +206,10 @@ fn register(home: &Path, brain: &FakeBrain, work: &Path) {
         // 照 v0.1.99 以前的 EDITH 在 Windows 上登记的样子（带 \\?\）
         "workspace": std::fs::canonicalize(work).unwrap(), "started": "2026-10-24T10:00:00+08:00",
     });
-    std::fs::write(dir.join("work-1.json"), entry.to_string()).unwrap();
+    // 整份换上去（同 EDITH）：常驻那份随时会来读
+    let fresh = home.join("work-1.new");
+    std::fs::write(&fresh, entry.to_string()).unwrap();
+    std::fs::rename(&fresh, dir.join("work-1.json")).unwrap();
 }
 
 /// 同网关（和 EDITH）认的路径：真实路径，Windows 去掉 \\?\
@@ -1834,7 +1837,9 @@ fn slow_clients_get_the_latest_and_never_block_the_rest() {
         last = message["params"]["n"].as_u64().unwrap();
     }
     let seen = String::from_utf8_lossy(&seen);
-    assert!(seen.contains("线路跟不上，跳过") && seen.contains("LINE60000\r\n") && seen.len() < 600_000, "{}", seen.len());
+    let end: String = seen.chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect();
+    let skips: Vec<&str> = seen.lines().filter(|line| line.contains("跳过")).collect();
+    assert!(!skips.is_empty() && seen.contains("LINE60000\r\n") && seen.len() < 600_000, "{} 字节，{skips:?}，最后：{end:?}", seen.len());
     let close = client.send("term.close", json!({ "id": "T1" }));
     client.reply(close);
     client.close_gateway();
@@ -5325,6 +5330,43 @@ impl Rig {
         Rig { home, work, client, resident: resident.unwrap(), session: String::new(), base, log, updates, brain }
     }
 
+    /// SESSION 在状态板上写着什么、动静里的几条回执
+    fn board(&mut self) -> (String, Vec<Value>) {
+        // 常驻那份正在重新起来时答不了
+        let asking = self.client.send("assistant.subscribe", json!({ "count": 50 }));
+        let got = self.client.reply(asking)["result"].clone();
+        if got.is_null() {
+            return Default::default();
+        }
+        let entries = got["entries"].as_array().unwrap().iter().filter(|entry| entry["kind"] == "receipt").cloned().collect();
+        let rows = got["board"]["machines"][0]["entries"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["conversationID"] == SESSION.to_uppercase());
+        (row.map_or("", |row| row["status"].as_str().unwrap()).to_string(), entries)
+    }
+
+    /// 大脑没了
+    fn gone(&mut self) {
+        std::fs::remove_file(self.home.join("instances").join("work-1.json")).unwrap();
+        self.resident.cut();
+        std::thread::sleep(Duration::from_millis(1200));
+    }
+
+    /// 大脑又起来了，说它那段会话现在是 row
+    fn back(&mut self, row: Value) {
+        register(&self.home, &self.brain, &self.work);
+        let mut link = self.brain.accept(60).expect("常驻那份没连上新的大脑");
+        link.handshake(json!({ "name": "EDITH", "version": "test" }));
+        let list = link.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
+        reply(&mut link, &list, json!([row]));
+        self.resident = link;
+    }
+
+    /// 常驻那份也没了
+    fn restart(&mut self) {
+        let resident: Value = serde_json::from_slice(&std::fs::read(self.home.join("friday").join("serve.json")).unwrap()).unwrap();
+        kill_resident(resident["pid"].as_u64().unwrap());
+    }
+
     /// 接一个聊天工具，主人是小王（7）
     fn add(&mut self, kind: &str, chat: &str) {
         self.client.request(
@@ -5480,39 +5522,11 @@ fn the_assistants_own_nods_can_be_given() {
 #[test]
 fn what_waits_for_you_outlives_the_brain() {
     let mut rig = Rig::new("friday-outlives");
-    let entry = rig.home.join("instances").join("work-1.json");
     let going = sessions_dir(&rig.home).join(format!("{SESSION}.going"));
     let hold = |waiting: &Value| {
         let head = json!({ "start": 1, "first": 0, "about": { "input": { "turn": "t1", "text": "清一下旧的" } } });
         let last = json!({ "paused": { "events": [], "n": 3, "waiting": waiting, "batch": { "calls": [], "images": [] }, "tries": 0 } });
         std::fs::write(&going, format!("{head}\n{last}\n")).unwrap();
-    };
-    let row = |board: &Value| {
-        board["machines"][0]["entries"].as_array().unwrap().iter().find(|e| e["conversationID"] == SESSION.to_uppercase()).unwrap().clone()
-    };
-    // 状态、动静里的几条回执
-    let now = |rig: &mut Rig| -> (String, Vec<Value>) {
-        // 常驻那份正在重新起来时答不了
-        let asking = rig.client.send("assistant.subscribe", json!({ "count": 50 }));
-        let got = rig.client.reply(asking)["result"].clone();
-        if got.is_null() {
-            return Default::default();
-        }
-        let entries = got["entries"].as_array().unwrap().iter().filter(|entry| entry["kind"] == "receipt").cloned().collect();
-        (row(&got["board"])["status"].as_str().unwrap().to_string(), entries)
-    };
-    let gone = |rig: &mut Rig| {
-        std::fs::remove_file(&entry).unwrap();
-        rig.resident.cut();
-        std::thread::sleep(Duration::from_millis(1200));
-    };
-    let back = |rig: &mut Rig, row: Value| {
-        register(&rig.home, &rig.brain, &rig.work);
-        let mut link = rig.brain.accept(60).expect("常驻那份没连上新的大脑");
-        link.handshake(json!({ "name": "EDITH", "version": "test" }));
-        let list = link.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
-        reply(&mut link, &list, json!([row]));
-        rig.resident = link;
     };
     let ask = json!({ "call": "call_1", "tool": "run_shell", "summary": "跑命令：rm -rf old", "agent": null, "waiting": true });
     push(&mut rig.resident, SESSION, "t1", "turn.started", json!({ "text": "清一下旧的", "origin": { "kind": "user" } }));
@@ -5522,14 +5536,13 @@ fn what_waits_for_you_outlives_the_brain() {
     hold(&waiting);
     let settled = |receipts: &[Value]| receipts.iter().filter(|entry| entry["data"]["approval"].is_object()).count();
 
-    gone(&mut rig);
-    let (status, receipts) = now(&mut rig);
+    rig.gone();
+    let (status, receipts) = rig.board();
     assert_eq!((status.as_str(), receipts.len(), settled(&receipts)), ("approval", 1, 0), "{receipts:?}");
     // 常驻那份也没了，再起来
-    let resident: Value = serde_json::from_slice(&std::fs::read(rig.home.join("friday").join("serve.json")).unwrap()).unwrap();
-    kill_resident(resident["pid"].as_u64().unwrap());
-    assert!(wait_until(20, || now(&mut rig).0 == "approval"));
-    let (_, receipts) = now(&mut rig);
+    rig.restart();
+    assert!(wait_until(20, || rig.board().0 == "approval"));
+    let (_, receipts) = rig.board();
     assert_eq!((receipts.len(), settled(&receipts)), (1, 0), "{receipts:?}");
     let working = json!({ "id": SESSION, "cwd": common_path(&rig.work), "working": true, "waiting": waiting, "turn": { "id": "t1", "text": "清一下旧的" } });
     // 点了批准：交给起来的那个
@@ -5537,7 +5550,7 @@ fn what_waits_for_you_outlives_the_brain() {
         json!({ "machineID": "local", "eventID": receipts[0]["data"]["approvalEventID"], "approved": true, "entryID": receipts[0]["id"] });
     register(&rig.home, &rig.brain, &rig.work);
     let clicking = rig.client.send("assistant.resolveApproval", click);
-    back(&mut rig, working);
+    rig.back(working);
     let resolve = rig.resident.wait_for(60, |message| message["method"] == "approvals.resolve").expect("没交给新的大脑");
     assert_eq!(resolve["params"]["call"], "call_1");
     reply(&mut rig.resident, &resolve, json!({ "resolved": true }));
@@ -5549,25 +5562,117 @@ fn what_waits_for_you_outlives_the_brain() {
         "approval",
         json!({ "call": "call_1", "tool": "run_shell", "waiting": false, "approved": true }),
     );
-    assert!(wait_until(20, || now(&mut rig).0 == "running"));
+    assert!(wait_until(20, || rig.board().0 == "running"));
 
     // 等你回答的也一样；新的大脑没接着做：说一声，卡片收掉
     let ask = json!({ "call": "q1", "waiting": true, "questions": [{ "question": "哪种样式", "options": [{ "label": "卡片" }, { "label": "列表" }] }] });
     push(&mut rig.resident, SESSION, "t1", "question", ask.clone());
     rig.client.event("assistant.entry", |params| params["entry"]["data"]["question"]["call"] == "q1");
     hold(&json!([{ "type": "question", "data": ask }]));
-    gone(&mut rig);
-    let (status, receipts) = now(&mut rig);
+    rig.gone();
+    let (status, receipts) = rig.board();
     assert_eq!((status.as_str(), receipts.len()), ("question", 2), "{receipts:?}");
     std::fs::remove_file(&going).unwrap();
     let idle = json!({ "id": SESSION, "cwd": common_path(&rig.work), "working": false, "waiting": [] });
-    back(&mut rig, idle);
-    assert!(wait_until(20, || now(&mut rig).0 == "error"));
-    let (_, receipts) = now(&mut rig);
+    rig.back(idle);
+    assert!(wait_until(20, || rig.board().0 == "error"));
+    let (_, receipts) = rig.board();
     assert!(receipts.len() == 3 && receipts[2]["text"].as_str().unwrap().contains("EDITH 中途退出了"), "{receipts:?}");
     let all = rig.client.request("assistant.subscribe", json!({ "count": 50 }))["entries"].clone();
     let card = all.as_array().unwrap().iter().find(|entry| entry["data"]["question"]["call"] == "q1").unwrap().clone();
     assert_eq!(card["data"]["question"]["state"], "closed", "{card}");
+}
+
+/// 派出去的子智能体在等确认时也一样：主智能体说完「派出去了」、大脑没了、常驻那份也没了，那条都还在，点了交给起来的那个（带着是哪一个的）；
+/// 两个的调用号碰巧一样的各是各的；没停着等的，断了照样说一声
+#[test]
+fn what_helpers_wait_for_outlives_the_brain() {
+    let mut rig = Rig::new("friday-helpers-outlive");
+    let going = sessions_dir(&rig.home).with_file_name("agents").join(SESSION).join("going");
+    std::fs::create_dir_all(&going).unwrap();
+    let ask = |agent: &str, waiting: bool| json!({ "call": "call_0", "tool": "run_shell", "summary": format!("跑命令：rm {agent}"), "agent": agent, "waiting": waiting });
+    let helper = |rig: &mut Rig, id: &str, state: &str| {
+        push(&mut rig.resident, SESSION, "t1", "agent", json!({ "id": id, "name": id, "state": state }))
+    };
+    let open = |receipts: &[Value]| -> Vec<String> {
+        let open = receipts.iter().filter(|entry| entry["data"]["event"] == "approval" && !entry["data"]["approval"].is_object());
+        open.map(|entry| entry["data"]["approvalAgent"].as_str().unwrap().to_string()).collect()
+    };
+    let row = |asking: &[Value]| {
+        let asking: Vec<Value> = asking.iter().map(|data| json!({ "type": "approval", "data": data })).collect();
+        json!({ "id": SESSION, "cwd": common_path(&rig.work), "working": false, "more": true, "team": 2, "asking": asking })
+    };
+    let (both, one) = (row(&[ask("a1", true), ask("a2", true)]), row(&[ask("a2", true)]));
+    push(&mut rig.resident, SESSION, "t1", "turn.started", json!({ "text": "清一下", "origin": { "kind": "user" } }));
+    helper(&mut rig, "a1", "running");
+    helper(&mut rig, "a2", "running");
+    push(&mut rig.resident, SESSION, "t1", "approval", ask("a1", true));
+    push(&mut rig.resident, SESSION, "t1", "approval", ask("a2", true));
+    // 在等着的时候主智能体这一轮说完了
+    push(&mut rig.resident, SESSION, "t1", "done", json!({ "answer": "派出去了", "more": true }));
+    let waits = |rig: &mut Rig, who: &[&str]| {
+        let mut seen = Default::default();
+        let good = wait_until(20, || {
+            seen = rig.board();
+            seen.0 == "approval" && open(&seen.1) == who
+        });
+        assert!(good, "{who:?}：{seen:?}");
+        std::mem::take(&mut seen.1)
+    };
+    waits(&mut rig, &["a1", "a2"]);
+    std::thread::sleep(Duration::from_millis(500));
+    waits(&mut rig, &["a1", "a2"]);
+
+    for id in ["a1", "a2"] {
+        let waiting = json!([{ "type": "approval", "data": ask(id, true) }]);
+        let last = json!({ "paused": { "events": [], "n": 0, "waiting": waiting, "tries": 0 } });
+        std::fs::write(going.join(id), format!("{{}}\n{last}\n")).unwrap();
+    }
+    rig.gone();
+    assert_eq!(waits(&mut rig, &["a1", "a2"]).len(), 2);
+    rig.restart();
+    let receipts = waits(&mut rig, &["a1", "a2"]);
+    assert_eq!(receipts.len(), 2, "{receipts:?}");
+    // 点了第二个的：交给起来的那个
+    let of = |agent: &str| receipts.iter().find(|entry| entry["data"]["approvalAgent"] == agent).unwrap().clone();
+    register(&rig.home, &rig.brain, &rig.work);
+    let click =
+        json!({ "machineID": "local", "eventID": of("a1")["data"]["approvalEventID"], "approved": true, "entryID": of("a1")["id"] });
+    let clicking = rig.client.send("assistant.resolveApproval", click);
+    rig.back(both);
+    let resolve = rig.resident.wait_for(60, |message| message["method"] == "approvals.resolve").expect("没交给新的大脑");
+    assert_eq!((&resolve["params"]["call"], &resolve["params"]["agent"]), (&json!("call_0"), &json!("a1")));
+    reply(&mut rig.resident, &resolve, json!({ "resolved": true }));
+    rig.client.reply(clicking);
+    // 接着问的还是那一件：不出第二条
+    push(&mut rig.resident, SESSION, "t1", "approval", ask("a2", true));
+    let mut over = ask("a1", false);
+    over["approved"] = json!(true);
+    push(&mut rig.resident, SESSION, "t1", "approval", over);
+    assert_eq!(waits(&mut rig, &["a2"]).len(), 2);
+
+    // 又没了，常驻那份连上的那个说只剩第二个；批完了不再写等确认
+    std::fs::write(going.join("a1"), "{}\n{\"paused\":null}\n").unwrap();
+    rig.gone();
+    rig.back(one);
+    assert_eq!(waits(&mut rig, &["a2"]).len(), 2);
+    let mut over = ask("a2", false);
+    over["approved"] = json!(false);
+    push(&mut rig.resident, SESSION, "t1", "approval", over);
+    assert!(wait_until(20, || rig.board().0 == "idle"), "{:?}", rig.board());
+
+    // 没有停着等的：断了就是没做完
+    std::fs::remove_dir_all(&going).unwrap();
+    rig.gone();
+    let mut seen = Default::default();
+    assert!(
+        wait_until(20, || {
+            seen = rig.board();
+            seen.0 == "error"
+        }),
+        "{seen:?}"
+    );
+    assert!(seen.1.len() == 3 && seen.1[2]["text"].as_str().unwrap().contains("派出去的没做完"), "{seen:?}");
 }
 
 /// 聊天工具里等确认的那条发出去以后，紧跟着回「可以」「不要」、或者引用它回，同点它下面的按钮；隔着别的话的照常交给助手；

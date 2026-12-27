@@ -353,7 +353,7 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
       按钮和改消息：`telegram_messages_follow_the_outcome`、`schat_messages_follow_the_outcome`（假服务器；SChat 的 `replyMarkup.inline`
       照它服务端的规矩查，2026-12-23 以前写成 `inlineKeyboard`，带按钮的整条被退回），没用真的 SChat 点过。
     - 常驻那份重启、大脑重起：连上时问一次 `sessions.list`，在干活的、停下来等着用户的（`waiting`）重新上状态板，已经不等了的卡片和回执收掉。
-      大脑没了、但停在那儿等用户的（会话的 `.going` 最后一行记着）不算中途退出：卡片和回执留着，点了就把那边的大脑起来交给它；它再起来自己接着问。
+      大脑没了、但停在那儿等用户的（会话的 `.going`、派出去的 `agents/<会话>/going/<id>` 最后一行记着）不算中途退出：卡片和回执留着，点了就把那边的大脑起来交给它；它再起来自己接着问。
       它意外退了（`serve.json` 还在），连着它的网关 1 秒后再起一份（一分钟里又退就不再试）。
   - **聊天工具渠道**（`assistant.channels.*`，同 Friday 的 ChannelHub）：SChat 机器人（`/bot/v1` 长轮询；服务器是 HTTPS 自签证书时按 SPKI 指纹认，
     第一次连上记下 `options.pin`，之后对不上不连）、Telegram（Bot API 长轮询）、脚本渠道（`options.script`，stdin / stdout 一行一个 JSON：出

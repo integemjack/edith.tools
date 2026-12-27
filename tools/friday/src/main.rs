@@ -4760,19 +4760,21 @@ fn brain_for(directory: &str) -> Result<Arc<Brain>, String> {
     if let Some(brain) = STATE.lock().unwrap().brains.get(&key).cloned() {
         return Ok(brain);
     }
-    let running = || registry().into_iter().find(|entry| entry["workspace"].as_str() == Some(key.as_str()));
-    let entry = match running() {
-        Some(entry) => entry,
-        None => {
-            // 和 edith attach --stdio（桌面客户端）用同一把锁：同时打开也只起一个，拿到了再看一眼
-            let _lock = start_lock(&key)?;
-            match running() {
-                Some(entry) => entry,
-                None => launch_brain(Path::new(&key))?,
-            }
-        }
-    };
-    attach_brain(&entry, Duration::from_secs(30))
+    attach_brain(&found_or_launched(&key)?, Duration::from_secs(30))
+}
+
+/// 登记着的这个目录的大脑，没有就起一个
+fn found_or_launched(key: &str) -> Result<Value, String> {
+    let running = || registry().into_iter().find(|entry| entry["workspace"].as_str() == Some(key));
+    if let Some(entry) = running() {
+        return Ok(entry);
+    }
+    // 和 edith attach --stdio（桌面客户端）用同一把锁：同时打开也只起一个，拿到了再看一眼
+    let _lock = start_lock(key)?;
+    match running() {
+        Some(entry) => Ok(entry),
+        None => launch_brain(Path::new(key)),
+    }
 }
 
 /// 已经连着的、这段会话所在目录的大脑（停下、删的时候用：没连着说明没在干活）
@@ -7386,11 +7388,7 @@ fn serve_brain_for(directory: &str) -> Result<Arc<Brain>, String> {
     if let Some(brain) = SERVED.lock().unwrap().get(&key).cloned() {
         return Ok(brain);
     }
-    let entry = match registry().into_iter().find(|entry| entry["workspace"].as_str() == Some(key.as_str())) {
-        Some(entry) => entry,
-        None => launch_brain(Path::new(&key))?,
-    };
-    serve_attach(&entry, Duration::from_secs(30))?;
+    serve_attach(&found_or_launched(&key)?, Duration::from_secs(30))?;
     SERVED.lock().unwrap().get(&key).cloned().ok_or_else(|| format!("连不上 {key} 的大脑"))
 }
 
@@ -12881,8 +12879,8 @@ mod loops {
             if crate::workspace_key(if session.cwd.is_empty() { continue } else { &session.cwd }) != workspace {
                 continue;
             }
-            // 停在那儿等用户的：大脑再起来接着做
-            if crate::assistant::holds_on(&session.id) {
+            // 停在那儿等用户的（它自己、它派出去的）：大脑再起来接着做
+            if crate::assistant::holds_on(&session.id, true) || crate::assistant::holds_on(&session.id, false) {
                 continue;
             }
             let brains = brains.get_or_insert_with(crate::registry);
@@ -34282,6 +34280,11 @@ mod assistant {
             matches!(self.status.as_str(), "running" | "approval" | "quota") || self.asking()
         }
 
+        /// 它自己那一轮还没完（自己停下了、派出去的在等确认时，状态也写着等确认）
+        fn working(&self) -> bool {
+            self.busy() && !self.held
+        }
+
         /// 做到一半停下来问用户、要密钥
         fn asking(&self) -> bool {
             self.status == "question" && self.brief.is_none()
@@ -36084,26 +36087,31 @@ mod assistant {
             let session = text(one, "id");
             let own = Some(session.to_string()) == session_id();
             let waiting = one["waiting"].as_array().cloned().unwrap_or_default();
-            let waits = |kind: &str, call: &str| waiting.iter().any(|item| item["type"] == kind && item["data"]["call"] == call);
+            // 派出去的在等的那几件。没写的是旧的大脑（或者没有大脑）：不知道
+            let asking = one["asking"].as_array();
+            let waits = |kind: &str, call: &str, agent: &str| {
+                let mut all = waiting.iter().chain(asking.into_iter().flatten());
+                all.any(|item| item["type"] == kind && item["data"]["call"] == call && text(&item["data"], "agent") == agent)
+            };
             let conversation = json!(crate::upper(session));
             // 在干活、没说在等什么的是旧的大脑：不知道还等不等，不动
             let told = one["working"] != json!(true) || one["waiting"].is_array();
             for item in pending.iter().filter(|item| told && item["data"]["conversationID"] == conversation) {
-                if !waits("question", text(&item["data"]["question"], "call")) {
+                if !waits("question", text(&item["data"]["question"], "call"), "") {
                     settle_question(&mut item.clone(), "closed", "它已经不等这个回答了");
                 }
             }
             {
                 let mut approvals = approvals();
-                // 派出去的还在干：它们等着的不写在 waiting 里（只有自己这一轮的），不动
-                let out = one["team"].as_u64().is_some_and(|out| out > 0);
+                // 派出去的还在干、不知道它们在等什么：不动
+                let unsure = one["team"].as_u64().is_some_and(|out| out > 0) && asking.is_none();
                 let gone = |item: &&Value| {
                     let data = &item["data"];
                     let here = data["conversationID"] == conversation || text(data, "approvalSession").eq_ignore_ascii_case(session);
                     told && here
                         && text(item, "at") < since
-                        && !waits("approval", text(data, "approvalCall"))
-                        && !(out && data["approvalAgent"].is_string())
+                        && !waits("approval", text(data, "approvalCall"), text(data, "approvalAgent"))
+                        && !(unsure && data["approvalAgent"].is_string())
                 };
                 let gone: Vec<String> = approvals.receipts.iter().filter(|(_, item)| gone(item)).map(|(event, _)| event.clone()).collect();
                 gone.iter().for_each(|event| settle_receipt(&mut approvals, event));
@@ -36114,9 +36122,27 @@ mod assistant {
             if own {
                 continue;
             }
+            // 上一个大脑没了时停在那儿的，这个没接着做；派出去的接着做的有几个、是哪些，它们一动就知道
+            let adrift =
+                BOARD.lock().unwrap().tracks.get_mut(session).and_then(|track| std::mem::take(&mut track.adrift).then(|| track.working()));
+            let out = one["team"].as_u64().is_some_and(|out| out > 0);
+            if let Some(busy) = adrift {
+                if one["working"] != json!(true) && (busy || !out) {
+                    tell_cut(session, busy, out);
+                }
+                if out {
+                    with_track(session, |track| {
+                        track.team.clear();
+                        track.held = one["working"] != json!(true);
+                    });
+                }
+            }
             // 断着的时候交回了、大脑换了一份：没有在干的了
             if one["team"].is_null() && BOARD.lock().unwrap().tracks.get(session).is_some_and(|track| !track.team.is_empty()) {
-                with_track(session, |track| track.team.clear());
+                with_track(session, |track| {
+                    track.team.clear();
+                    track.approvals.retain(|item| !item["agent"].is_string());
+                });
             }
             // 这份后来才起的：在等派出去的回来的也标上
             if one["more"] == json!(true)
@@ -36126,32 +36152,34 @@ mod assistant {
             {
                 with_track(session, |track| track.held = true);
             }
-            // 上一个大脑没了时停在那儿的，这个没接着做
-            if BOARD.lock().unwrap().tracks.get_mut(session).is_some_and(|track| std::mem::take(&mut track.adrift))
-                && one["working"] != json!(true)
-            {
-                tell_cut(session, true);
+            // 派出去的在等的：先都写上，下面一件件报的时候按状态板核对回执
+            let asking = asking.map(|all| &all[..]).unwrap_or_default();
+            if !asking.is_empty() && crate::stored_session(session).is_some() {
+                with_track(session, |track| {
+                    track.approvals.retain(|item| !item["agent"].is_string());
+                    track.approvals.extend(asking.iter().map(|item| approval_of(session, &item["data"])));
+                });
             }
             let known = BOARD.lock().unwrap().tracks.get(session).is_some_and(Track::busy);
-            if one["working"] != json!(true) || known || crate::stored_session(session).is_none() {
-                continue;
-            }
-            let words = text(&one["turn"], "text").to_string();
-            let status = if one["quota"] == json!(true) { "quota" } else { "running" };
-            with_track(session, |track| {
-                track.status = status.into();
-                track.brief = None;
-                track.by = "user".into();
-                track.started = Some(Instant::now());
-                track.last_event = Some(Instant::now());
-                track.request = truncate(&words, 600);
-                if track.title.is_empty() {
-                    track.title = truncate(&one_line(&words), 40);
+            if one["working"] == json!(true) && !known && crate::stored_session(session).is_some() {
+                let words = text(&one["turn"], "text").to_string();
+                let status = if one["quota"] == json!(true) { "quota" } else { "running" };
+                with_track(session, |track| {
+                    track.status = status.into();
+                    track.brief = None;
+                    track.by = "user".into();
+                    track.started = Some(Instant::now());
+                    track.last_event = Some(Instant::now());
+                    track.request = truncate(&words, 600);
+                    if track.title.is_empty() {
+                        track.title = truncate(&one_line(&words), 40);
+                    }
+                });
+                for item in &waiting {
+                    on_event(session, text(&one["turn"], "id"), text(item, "type"), &item["data"]);
                 }
-            });
-            for item in &waiting {
-                on_event(session, text(&one["turn"], "id"), text(item, "type"), &item["data"]);
             }
+            asking.iter().for_each(|item| on_event(session, "", text(item, "type"), &item["data"]));
         }
     }
 
@@ -36185,24 +36213,52 @@ mod assistant {
         Some(json!({ "id": id, "working": true, "waiting": waiting, "quota": waiting.is_empty(), "turn": turn }))
     }
 
-    /// 见 [`on_hold`]
-    pub fn holds_on(id: &str) -> bool {
-        session_file(id).is_some_and(|path| on_hold(&path.with_extension("going")).is_some())
+    /// 它自己那一轮（own）、它派出去的，有没有停在那儿的：见 [`on_hold`]、[`team_on_hold`]
+    pub fn holds_on(id: &str, own: bool) -> bool {
+        match own {
+            true => session_file(id).is_some_and(|path| on_hold(&path.with_extension("going")).is_some()),
+            false => team_holds(id).is_some(),
+        }
+    }
+
+    fn team_holds(id: &str) -> Option<Vec<Value>> {
+        let path = session_file(id)?;
+        team_on_hold(&path.ancestors().nth(2)?.join("agents").join(crate::lower(id)))
+    }
+
+    /// 派出去的停在那儿的在等什么（等额度的是空的），没有停着的 None：大脑再起来也接着等（edith 第 238 步 revive.rs，
+    /// 各记各的在 agents/<会话>/going 里）
+    fn team_on_hold(agents: &Path) -> Option<Vec<Value>> {
+        let files = std::fs::read_dir(agents.join("going")).ok()?.flatten();
+        let last = |text: Vec<u8>| serde_json::from_slice::<Value>(text.trim_ascii_end().rsplit(|byte| *byte == b'\n').next()?).ok();
+        let paused = files.filter_map(|file| last(draft(&file.path()).ok()?)?["paused"]["waiting"].as_array().cloned());
+        paused.reduce(|mut all, more| {
+            all.extend(more);
+            all
+        })
     }
 
     /// 停在那儿等用户、那个目录的大脑还没起来的
     fn held_over() -> Vec<Value> {
         let alive: Vec<String> = crate::registry().iter().map(|entry| text(entry, "workspace").to_string()).collect();
         let projects = std::fs::read_dir(crate::edith_home().join("projects")).into_iter().flatten().flatten();
+        let list = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path());
         projects
-            .flat_map(|project| std::fs::read_dir(project.path().join("sessions")).into_iter().flatten().flatten())
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().is_some_and(|kind| kind == "going"))
+            .flat_map(|project| {
+                let own = list(project.path().join("sessions")).filter(|path| path.extension().is_some_and(|kind| kind == "going"));
+                own.chain(list(project.path().join("agents")).filter(|path| path.join("going").is_dir()))
+            })
             .filter(|path| {
                 let session = path.file_stem().and_then(|id| crate::stored_session(&id.to_string_lossy()));
                 session.is_some_and(|session| !alive.contains(&crate::workspace_key(&session.cwd)))
             })
-            .filter_map(|path| on_hold(&path))
+            .filter_map(|path| match path.is_dir() {
+                true => {
+                    let (asking, id) = (team_on_hold(&path)?, path.file_name()?.to_str()?);
+                    Some(json!({ "id": id, "working": false, "more": true, "team": 1, "asking": asking }))
+                }
+                false => on_hold(&path),
+            })
             .collect()
     }
 
@@ -36235,14 +36291,35 @@ mod assistant {
                 true => !alive.contains(&crate::workspace_key(&own_directory(id))),
                 false => crate::stored_session(id).is_none_or(|session| !alive.contains(&crate::workspace_key(&session.cwd))),
             })
-            .filter(|id| !holds_on(id))
-            .map(|id| json!({ "id": id, "working": false }))
+            .filter(|id| !holds_on(id, true))
+            // 它派出去的停在那儿的：那几件还等着
+            .map(|id| match team_holds(&id) {
+                Some(asking) => json!({ "id": id, "working": false, "team": 1, "asking": asking }),
+                None => json!({ "id": id, "working": false }),
+            })
             .collect()
     }
 
     /// 这段会话只是派完了，那一轮还没报（在问你的、出错的、它自己那段的都已经报过）
     pub fn holds(session: &str) -> bool {
         BOARD.lock().unwrap().tracks.get(session).is_some_and(|track| track.held)
+    }
+
+    /// 等确认的那件的编号。派出去的各编各的调用号，会重：带上是哪一个
+    fn approval_event(session: &str, data: &Value) -> String {
+        match text(data, "agent") {
+            "" => crate::stable_uuid(&[session, "approval", text(data, "call")]),
+            agent => crate::stable_uuid(&[session, "approval", text(data, "call"), agent]),
+        }
+    }
+
+    /// 状态板上的一件等确认的。call、agent：替用户答这一件时交给大脑（approvals.resolve）
+    fn approval_of(session: &str, data: &Value) -> Value {
+        json!({
+            "eventID": approval_event(session, data), "tool": data["tool"],
+            "title": crate::tool_look(text(data, "tool")).map_or(text(data, "tool"), |look| look.0), "summary": data["summary"],
+            "call": text(data, "call"), "agent": data["agent"],
+        })
     }
 
     /// 大脑那边的事件（常驻那份收着全部会话的）
@@ -36252,7 +36329,7 @@ mod assistant {
         }
         if Some(session.to_string()) == session_id() {
             if kind == "approval" {
-                let event = crate::stable_uuid(&[session, "approval", text(data, "call")]);
+                let event = approval_event(session, data);
                 match data["waiting"] == json!(true) {
                     true => {
                         ask_own_approval(session, &event, data);
@@ -36270,7 +36347,7 @@ mod assistant {
         // 2026-12-05 大脑报一件确认不再等了（waiting false；approved 是怎么答的，没有是没人答、停了）：助手页那条回执写上结局。
         // 在下面认不认这段会话之前（常驻那份重启后没在跟的会话的也算）
         if kind == "approval" && data["waiting"] != json!(true) {
-            approval_ended(&crate::stable_uuid(&[session, "approval", text(data, "call")]), data);
+            approval_ended(&approval_event(session, data), data);
         }
         // 停下来问用户的问完了：在会话里答的、停了的，卡片关掉（在卡片上答的那时已经不挂着了）
         if kind == "question" && data["waiting"] != json!(true) {
@@ -36325,6 +36402,7 @@ mod assistant {
                         stuck: old.stuck,
                         own_text: old.own_text,
                         team: old.team,
+                        approvals: old.approvals.into_iter().filter(|item| item["agent"].is_string()).collect(),
                         ..Default::default()
                     };
                     let said = truncate(&words, 600);
@@ -36459,13 +36537,7 @@ mod assistant {
             }
             "approval" => {
                 let waiting = data["waiting"] == json!(true);
-                let call = text(data, "call").to_string();
-                // call、agent：替用户答这一件时交给大脑（approvals.resolve）
-                let approval = json!({
-                    "eventID": crate::stable_uuid(&[session, "approval", &call]), "tool": data["tool"],
-                    "title": crate::tool_look(text(data, "tool")).map_or(text(data, "tool"), |look| look.0), "summary": data["summary"],
-                    "call": call, "agent": data["agent"],
-                });
+                let approval = approval_of(session, data);
                 with_track(session, |track| {
                     track.last_event = Some(Instant::now());
                     track.approvals.retain(|item| item["eventID"] != approval["eventID"]);
@@ -36473,7 +36545,7 @@ mod assistant {
                         track.approvals.push(approval.clone());
                         track.status = "approval".into();
                     } else if track.status == "approval" && track.approvals.is_empty() {
-                        track.status = "running".into();
+                        track.status = if track.held { "idle" } else { "running" }.into();
                     }
                 });
                 // 回执已经出过了（常驻那份重启过、又连上来时补的）：不出第二条
@@ -36489,7 +36561,7 @@ mod assistant {
                         text(data, "summary")
                     );
                     // call、agent 也记在回执上：常驻那份重启过、状态板上没了这件时，助手页上点的照样能交给大脑
-                    let mut extra = json!({ "approvalEventID": approval["eventID"], "approvalCall": call });
+                    let mut extra = json!({ "approvalEventID": approval["eventID"], "approvalCall": approval["call"] });
                     if approval["agent"].is_string() {
                         extra["approvalAgent"] = approval["agent"].clone();
                     }
@@ -36508,12 +36580,16 @@ mod assistant {
                     }
                     .into();
                     track.tool = None;
-                    track.approvals.clear();
+                    // 派出去的还在等的留着
+                    track.approvals.retain(|item| data["more"] == json!(true) && item["agent"].is_string());
                     track.stalled_told = false;
                     // 只是派完了（出错、停了、在问你的照常报）
                     track.held = data["more"] == json!(true) && text(&brief, "status") == "done";
                     if track.held {
                         track.brief = None;
+                        if !track.approvals.is_empty() {
+                            track.status = "approval".into();
+                        }
                         return;
                     }
                     track.unreported = true;
@@ -37215,7 +37291,7 @@ mod assistant {
     /// 和这个目录的大脑断开了：它那几段在干的先标上。新的大脑可能这就连上来，先来先看（catch_up）
     pub fn adrift(workspace: &str) {
         let mut board = BOARD.lock().unwrap();
-        let there = |track: &&mut Track| track.busy() && crate::workspace_key(&track.cwd) == workspace;
+        let there = |track: &&mut Track| (track.busy() || track.out() > 0) && crate::workspace_key(&track.cwd) == workspace;
         board.tracks.values_mut().filter(there).for_each(|track| track.adrift = true);
     }
 
@@ -37224,32 +37300,28 @@ mod assistant {
     pub fn cut_off(workspace: &str) {
         let cut: Vec<(String, bool)> = {
             let board = BOARD.lock().unwrap();
-            let there = |track: &Track| crate::workspace_key(&track.cwd) == workspace;
-            board
-                .tracks
-                .iter()
-                .filter(|(_, track)| (track.busy() && track.adrift || !track.busy() && track.out() > 0) && there(track))
-                .map(|(id, track)| (id.clone(), track.busy()))
-                .collect()
+            let there = |(_, track): &(&String, &Track)| track.adrift && crate::workspace_key(&track.cwd) == workspace;
+            board.tracks.iter().filter(there).map(|(id, track)| (id.clone(), track.working())).collect()
         };
         // 新的已经起来了：连上了问它
         let back = crate::registry().iter().any(|entry| text(entry, "workspace") == workspace);
         for (session, working) in cut {
-            if working && (back || holds_on(&session)) {
+            if back || holds_on(&session, working) {
                 continue;
             }
-            tell_cut(&session, working);
+            tell_cut(&session, working, holds_on(&session, false));
         }
         // 停下来等着用户的卡片：没人在等了
         catch_up(&orphans(), &now_iso());
     }
 
-    fn tell_cut(session: &str, working: bool) {
+    /// working：断的是它自己那一轮，不是派出去的；more：派出去的还有接着等的
+    fn tell_cut(session: &str, working: bool, more: bool) {
         with_track(session, |track| {
             track.team.clear();
             track.adrift = false;
         });
-        on_event(session, "", "done", &json!({ "answer": "", "error": if working { CUT_TURN } else { CUT_TEAM } }));
+        on_event(session, "", "done", &json!({ "answer": "", "error": if working { CUT_TURN } else { CUT_TEAM }, "more": more }));
     }
 
     fn working_file() -> PathBuf {
@@ -37264,7 +37336,7 @@ mod assistant {
             .tracks
             .iter()
             .filter(|(_, track)| track.busy() || track.out() > 0)
-            .map(|(id, track)| (id.clone(), json!(track.busy())))
+            .map(|(id, track)| (id.clone(), json!(track.working())))
             .collect();
         if last.as_object() != Some(&now) {
             *last = Value::Object(now);
@@ -37276,7 +37348,7 @@ mod assistant {
     /// 上次记着在干活的，是不是半路断了。大脑（draft.rs、ledger.rs）做着时留着 .going / .ledger：没有大脑、或者现在这个是后来才起的，
     /// 就是断了；它已经接进存档、删掉了的，看最后一句之后写没写「EDITH 中途退出」。都没有的是好好做完了、或者还在做
     pub fn was_cut(id: &str, brains: &[Value]) -> bool {
-        let Some(session) = crate::stored_session(id).filter(|_| !holds_on(id)) else { return false };
+        let Some(session) = crate::stored_session(id) else { return false };
         // 锁着读不了的：有大脑正做着
         if session_file(id).is_some_and(|path| draft(&path.with_extension("going")).is_err_and(|error| taken(&error))) {
             return false;
@@ -37305,8 +37377,9 @@ mod assistant {
         }
         let brains = crate::registry();
         for (session, turn) in working.as_object().into_iter().flatten() {
-            if was_cut(session, &brains) {
-                tell_cut(session, turn == &json!(true));
+            let own = turn == &json!(true);
+            if !holds_on(session, own) && was_cut(session, &brains) {
+                tell_cut(session, own, holds_on(session, false));
             }
         }
     }
@@ -47156,11 +47229,7 @@ mod agent_terminals {
     fn sense(workspace: &str, session: &str, text: String) {
         let connected = crate::SERVED.lock().unwrap().get(workspace).cloned();
         let brain = connected.or_else(|| {
-            let entry = match crate::registry().into_iter().find(|entry| entry["workspace"].as_str() == Some(workspace)) {
-                Some(entry) => entry,
-                None => crate::launch_brain(Path::new(workspace)).ok()?,
-            };
-            crate::serve_attach(&entry, Duration::from_secs(30)).ok()?;
+            crate::serve_attach(&crate::found_or_launched(workspace).ok()?, Duration::from_secs(30)).ok()?;
             crate::SERVED.lock().unwrap().get(workspace).cloned()
         });
         match brain {
