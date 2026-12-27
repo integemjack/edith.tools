@@ -3296,6 +3296,11 @@ struct Tally {
     last_tool: Option<Instant>,
 }
 
+/// 派子智能体的一次调用派了几个（一个、一起派几个、一串步骤）
+fn delegated(arguments: &Value) -> i64 {
+    arguments["tasks"].as_array().or(arguments["steps"].as_array()).map_or(1, Vec::len) as i64
+}
+
 impl Tally {
     /// 记下一个工具；值得一提的（跑命令、写文件、派子智能体、上网）每段会话每 2 秒最多推一条
     fn note_tool(&mut self, name: &str, arguments: &Value) -> Option<Value> {
@@ -3309,14 +3314,10 @@ impl Tally {
                 self.commands += 1;
                 text("command")
             }
-            "delegate_task" => {
-                self.agents += 1;
-                text("task")
-            }
-            "run_parallel_tasks" | "run_workflow" => {
-                let count = arguments["tasks"].as_array().or(arguments["steps"].as_array()).map_or(1, Vec::len);
-                self.agents += count as i64;
-                format!("{count} 个子智能体")
+            "delegate_task" | "run_parallel_tasks" | "run_workflow" => {
+                let count = delegated(arguments);
+                self.agents += count;
+                if arguments["task"].is_string() { text("task") } else { format!("{count} 个子智能体") }
             }
             "fetch_url" => text("url"),
             "web_search" => text("query"),
@@ -6241,6 +6242,8 @@ static NEXT_CLIENT: AtomicU64 = AtomicU64::new(1);
 /// 连着的大脑（工作目录 → 连接）、正在连的
 static SERVED: LazyLock<Mutex<HashMap<String, Arc<Brain>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static SERVING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+/// 停下来了、事还没完的会话（同 TURNS 的键）：派出去的还没都回来，回来了接着还有一轮（大脑的 done 带 more）
+static UNFINISHED: LazyLock<Mutex<HashMap<(String, String), Unfinished>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 /// 在干活的（工作目录, 会话）：闲着不退
 static TURNS: LazyLock<Mutex<HashSet<(String, String)>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 /// 网关要搬文件存放位置（serve.exit）：收好退出
@@ -6553,7 +6556,7 @@ fn serve_initialize() -> Value {
         "actions": actions,
         // text、stats：语音会话的回复边写边念、插话时哪段不念了（voice）；input、tool、result：复盘记这一轮做了什么（learn）；
         // notice：等额度（带 quota）时助手的状态板标「等额度」（2026-11-26；没订的话大脑不推，239 实测时状态板一直是在跑）
-        "receives": ["turn.started", "input", "text", "tool", "result", "stats", "approval", "question", "notice", "agent", "done"],
+        "receives": ["turn.started", "input", "text", "tool", "result", "stats", "approval", "question", "notice", "agent", "agent.event", "done", "rest"],
         "sessions": "all",
         "hooks": hooks::EVENTS,
         // 本地模型（power://llm）的真地址由这里给（能力协议 §6.6）
@@ -6691,6 +6694,38 @@ fn serve_act(params: &Value, brain: &Brain) -> Value {
     }
 }
 
+/// 一件事到现在的几轮
+#[derive(Default)]
+struct Unfinished {
+    /// 哪几轮；空的一项是没看着的（这份后来才起的）
+    turns: Vec<String>,
+    /// 每一轮的回答
+    said: Vec<String>,
+    /// 最后一轮的 done
+    data: Value,
+}
+
+impl Unfinished {
+    /// 真的做完了：整理、定时任务收结果、收掉它开的网页
+    fn over(mut self, session: &str) {
+        learn::over(session, self.data["answer"].as_str().unwrap_or(""));
+        self.data["answer"] = json!(self.said.join("\n\n"));
+        loops::on_done(session, &self.turns, &self.data);
+        let session = session.to_string();
+        // 带 keep 的、正交给用户的网页留着
+        std::thread::spawn(move || browser::close_agent_tabs(&session));
+    }
+}
+
+/// 说过后面还有，可不会再有一轮了（派出去的都被用户停了）：上一轮就是最后一轮
+fn rest(workspace: &str, session: &str) {
+    let Some(held) = UNFINISHED.lock().unwrap().remove(&(workspace.to_string(), session.to_string())) else { return };
+    let mut data = held.data.clone();
+    data["more"] = json!(false);
+    assistant::on_event(session, held.turns.last().map_or("", String::as_str), "done", &data);
+    held.over(session);
+}
+
 /// 刚连上时问「会话现在怎样」的那个请求
 const CATCH_UP: &str = "catch-up";
 
@@ -6720,8 +6755,21 @@ fn serve_brain_message(brain: &Arc<Brain>, message: Value, ready: &mut Option<Se
                 }
                 TURNS.lock().unwrap().insert((brain.workspace.clone(), one["id"].as_str().unwrap_or("").to_string()));
             }
-            let working: Vec<&str> =
-                sessions.iter().filter(|one| one["working"] == json!(true)).filter_map(|one| one["id"].as_str()).collect();
+            // 自己停下了、派出去的还没回来的（more）也算在做
+            let busy = |one: &&Value| one["working"] == json!(true) || one["more"] == json!(true);
+            let working: Vec<&str> = sessions.iter().filter(busy).filter_map(|one| one["id"].as_str()).collect();
+            for id in sessions.iter().filter(|one| one["more"] == json!(true)).filter_map(|one| one["id"].as_str()) {
+                let unseen = || Unfinished { turns: vec![String::new()], ..Unfinished::default() };
+                UNFINISHED.lock().unwrap().entry((brain.workspace.clone(), id.to_string())).or_insert_with(unseen);
+            }
+            let waited: Vec<String> = {
+                let held = UNFINISHED.lock().unwrap();
+                held.keys()
+                    .filter(|(owner, id)| *owner == brain.workspace && !working.contains(&id.as_str()))
+                    .map(|(_, id)| id.clone())
+                    .collect()
+            };
+            waited.iter().for_each(|id| rest(&brain.workspace, id));
             loops::settle(&brain.workspace, Some(&working));
             sessions.extend(assistant::orphans());
             assistant::catch_up(&sessions, &brain.since);
@@ -6807,12 +6855,21 @@ fn serve_brain_message(brain: &Arc<Brain>, message: Value, ready: &mut Option<Se
                     learn::on_event(&session, params["turn"].as_str().unwrap_or(""), kind, &params["data"]);
                 }
                 Some("done") => {
-                    learn::on_event(&session, params["turn"].as_str().unwrap_or(""), "done", &params["data"]);
+                    let (turn, data) = (params["turn"].as_str().unwrap_or(""), &params["data"]);
+                    learn::on_event(&session, turn, "done", data);
                     commands::clear_grants(&session);
-                    loops::on_done(&session, params["turn"].as_str().unwrap_or(""), &params["data"]);
-                    // 智能体这一轮开的网页：关掉（带 keep 的、正交给用户的留着）
-                    std::thread::spawn(move || browser::close_agent_tabs(&session));
+                    let key = (brain.workspace.clone(), session);
+                    let mut held = UNFINISHED.lock().unwrap().remove(&key).unwrap_or_default();
+                    held.turns.push(turn.to_string());
+                    held.said.extend(data["answer"].as_str().filter(|answer| !answer.trim().is_empty()).map(str::to_string));
+                    held.data = data.clone();
+                    if data["more"] == json!(true) {
+                        UNFINISHED.lock().unwrap().insert(key, held);
+                    } else {
+                        held.over(&key.1);
+                    }
                 }
+                Some("rest") => rest(&brain.workspace, &session),
                 _ => {}
             }
         }
@@ -6894,6 +6951,7 @@ fn serve_attach(entry: &Value, wait: Duration) -> Result<(), String> {
                 serve_log("brain", &format!("{} 的大脑断开了", brain.workspace));
                 // 只是这条连接断了（它还在）的不算；重新起的那份地址不一样
                 if !registry().iter().any(|entry| entry["address"] == address) {
+                    UNFINISHED.lock().unwrap().retain(|(owner, _), _| *owner != brain.workspace);
                     loops::settle(&brain.workspace, None);
                     assistant::cut_off(&brain.workspace);
                 }
@@ -7231,6 +7289,7 @@ fn serve() -> Result<(), String> {
         if !CLIENTS.lock().unwrap().is_empty()
             || pty::any_running()
             || !TURNS.lock().unwrap().is_empty()
+            || !UNFINISHED.lock().unwrap().is_empty()
             || powers::busy()
             || models::busy()
             || loops::active()
@@ -13001,14 +13060,19 @@ mod loops {
         }
     }
 
-    /// 大脑里一轮做完了（done）：是哪个任务的那一次就收下结果
-    pub fn on_done(session: &str, turn: &str, data: &Value) {
+    /// 一件事做完了（几轮：派出去的回来了接着的都算）：是哪个任务的那一次就收下结果；有没看着的（空的一项）认会话
+    pub fn on_done(session: &str, turns: &[String], data: &Value) {
         let session = place(session);
         let id = with(|loops| {
             loops
                 .tasks
                 .iter()
-                .find(|task| task.running() && !task.run_turn.is_empty() && task.run_turn == turn && task.conversation == session)
+                .find(|task| {
+                    task.running()
+                        && !task.run_turn.is_empty()
+                        && task.conversation == session
+                        && turns.iter().any(|turn| turn.is_empty() || *turn == task.run_turn)
+                })
                 .map(|task| task.id.clone())
         });
         let Some(id) = id else { return };
@@ -30126,30 +30190,20 @@ mod learn {
                         }
                     }
                 });
-                let session = session.to_string();
-                let turn = turn.to_string();
-                std::thread::spawn(move || {
-                    improve::task_done(&session, &turn, data_answer(&turn));
-                    // 等「做完」的收尾落定，这段会话全部做完了再整理
-                    std::thread::sleep(Duration::from_millis(organize_delay()));
-                    organize(&session);
-                });
             }
             _ => {}
         }
     }
 
-    fn data_answer(turn: &str) -> String {
-        read(|store| {
-            store["turns"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .rev()
-                .find(|entry| text(entry, "id") == turn)
-                .map(|entry| text(entry, "answer").to_string())
-        })
-        .unwrap_or_default()
+    /// 一件事做完了（派出去的也都回来了）
+    pub fn over(session: &str, answer: &str) {
+        let (session, answer) = (session.to_string(), truncate(answer, 1500));
+        std::thread::spawn(move || {
+            improve::task_done(&session, answer);
+            // 等「做完」的收尾落定，这段会话全部做完了再整理
+            std::thread::sleep(Duration::from_millis(organize_delay()));
+            organize(&session);
+        });
     }
 
     fn organize_delay() -> u64 {
@@ -32095,7 +32149,7 @@ path CLAUDE.md
         }
 
         /// 一轮结束：是在做改代码的那段会话的话，核对提交了什么
-        pub fn task_done(session: &str, _turn: &str, answer: String) {
+        pub fn task_done(session: &str, answer: String) {
             let Some(proposal) =
                 all().into_iter().find(|proposal| text(proposal, "status") == "working" && text(proposal, "conversation") == session)
             else {
@@ -33016,6 +33070,8 @@ mod assistant {
         agents: i64,
         /// 派出去、还在干的子智能体
         team: HashSet<String>,
+        /// 这一轮做完停下了，派出去的（子智能体、别的会话）还没都回来：接着还有一轮，那一轮做完才算做完（同 Friday 的 deferredBrief）
+        held: bool,
         /// 正在跑的工具（标题、摘要、名字；在问用户的没有名字）
         tool: Option<(String, String, String)>,
         approvals: Vec<Value>,
@@ -33031,6 +33087,21 @@ mod assistant {
     }
 
     impl Track {
+        /// 改了几个文件、跑了几条命令、派了几个子智能体
+        fn tally(&mut self, name: &str, arguments: &Value) {
+            match name {
+                "write_file" | "edit_file" => drop(self.files.insert(text(arguments, "path").to_string())),
+                "run_shell" => self.commands += 1,
+                "delegate_task" | "run_parallel_tasks" | "run_workflow" => self.agents += crate::delegated(arguments),
+                _ => {}
+            }
+        }
+
+        /// 自己停下了，派出去的还有几个没回来
+        fn out(&self) -> usize {
+            self.team.len().max(self.held as usize)
+        }
+
         /// 存着的一段，没在干
         fn of(stored: crate::Stored) -> Track {
             Track { title: stored.title, cwd: stored.cwd, parent: stored.parent, status: "idle".into(), ..Default::default() }
@@ -33119,7 +33190,7 @@ mod assistant {
         let rank = |track: &Track| match track.status.as_str() {
             "approval" | "question" | "error" => 0,
             "running" | "quota" => 1,
-            _ if !track.team.is_empty() => 1,
+            _ if track.out() > 0 => 1,
             _ => 2,
         };
         rows.sort_by(|a, b| rank(&a.1).cmp(&rank(&b.1)).then(b.1.changed.cmp(&a.1.changed)));
@@ -33156,6 +33227,7 @@ mod assistant {
             "quota" => "等额度".into(),
             // 它自己说完了，派出去的还没回来
             _ if !track.team.is_empty() => format!("{} 个子智能体在干", track.team.len()),
+            _ if track.held => "等派出去的回来".into(),
             _ => track.brief.as_ref().map(|brief| label(text(brief, "status")).to_string()).unwrap_or_else(|| "空闲".into()),
         }
     }
@@ -33200,7 +33272,7 @@ mod assistant {
                     "approvals": track.approvals,
                     // 在用哪个工具：界面照它画图标
                     // 主智能体停下了、派出去的还在干：几个
-                    "team": track.team.len(),
+                    "team": track.out(),
                     "tool": track.tool.as_ref().filter(|_| track.busy()).map(|tool| tool.2.as_str()).unwrap_or(""),
                 })
             })
@@ -33220,7 +33292,7 @@ mod assistant {
             if track.unreported {
                 since.push(format!("{short} {}", status_text(track)));
             }
-            if track.status == "idle" && track.team.is_empty() && !awaited(track) {
+            if track.status == "idle" && track.out() == 0 && !awaited(track) {
                 idle.push((short, track));
                 continue;
             }
@@ -33758,9 +33830,12 @@ mod assistant {
         }
     }
 
-    /// 回执（代码模板，ASSISTANT.md §4.2）：「完成｜本机｜跑单测 #3f2a」「312 个测试全部通过」「改了 0 个文件 · 跑了 2 条命令 · 4 分 12 秒」
+    /// 回执（代码模板，ASSISTANT.md §4.2）：「完成｜本机｜跑单测 #3f2a」「312 个测试全部通过」「改了 2 个文件 · 跑了 2 条命令 · 4 分 12 秒」
     fn receipt_text(short: &str, track: &Track, brief: &Value) -> String {
-        let mut stats = vec![format!("改了 {} 个文件", brief["filesChanged"])];
+        let mut stats = Vec::new();
+        if brief["filesChanged"].as_i64().unwrap_or(0) > 0 {
+            stats.push(format!("改了 {} 个文件", brief["filesChanged"]));
+        }
         let commands = brief["commands"].as_i64().unwrap_or(0);
         if commands > 0 {
             let failed = brief["commandsFailed"].as_i64().unwrap_or(0);
@@ -33773,13 +33848,14 @@ mod assistant {
         if brief["subAgents"].as_i64().unwrap_or(0) > 0 {
             stats.push(format!("派了 {} 个子智能体", brief["subAgents"]));
         }
-        stats.push(duration_text(brief["seconds"].as_u64().unwrap_or(0)));
+        if brief["seconds"].as_u64().unwrap_or(0) > 0 {
+            stats.push(duration_text(brief["seconds"].as_u64().unwrap_or(0)));
+        }
         let mut lines = vec![format!("{}｜{}｜{} {short}", label(text(brief, "status")), crate::hostname(), truncate(&track.title, 30))];
         if !text(brief, "line").is_empty() {
             lines.push(text(brief, "line").to_string());
         }
-        // 没看着它开始的（重启后补的）：改了什么、多久都不知道，不写
-        if track.started.is_some() || brief["seconds"] != json!(0) {
+        if !stats.is_empty() {
             lines.push(stats.join(" · "));
         }
         lines.join("\n")
@@ -34655,6 +34731,14 @@ mod assistant {
             if one["team"].is_null() && BOARD.lock().unwrap().tracks.get(session).is_some_and(|track| !track.team.is_empty()) {
                 with_track(session, |track| track.team.clear());
             }
+            // 这份后来才起的：在等派出去的回来的也标上
+            if one["more"] == json!(true)
+                && one["working"] != json!(true)
+                && crate::stored_session(session).is_some()
+                && !BOARD.lock().unwrap().tracks.contains_key(session)
+            {
+                with_track(session, |track| track.held = true);
+            }
             let known = BOARD.lock().unwrap().tracks.get(session).is_some_and(Track::busy);
             if one["working"] != json!(true) || known || crate::stored_session(session).is_none() {
                 continue;
@@ -34736,15 +34820,24 @@ mod assistant {
                 };
                 let words = crate::shown_user_text(data["text"].as_str().unwrap_or(""));
                 with_track(session, |track| {
-                    let old = std::mem::take(track);
+                    let mut old = std::mem::take(track);
+                    // 等着派出去的回来：还是同一件事，改了几个文件、跑了几条命令、用了多久接着算
+                    if !old.held {
+                        (old.started, old.files, old.commands, old.failed, old.agents) = Default::default();
+                    }
+                    let same = old.held && by == "agent";
                     *track = Track {
                         title: old.title,
                         cwd: old.cwd,
                         parent: old.parent,
                         status: "running".into(),
-                        by: by.into(),
-                        relayed: crate::relayed_origin(&data["origin"]),
-                        started: Some(Instant::now()),
+                        by: if same { old.by } else { by.into() },
+                        relayed: if same { old.relayed } else { crate::relayed_origin(&data["origin"]) },
+                        started: old.started.or_else(|| Some(Instant::now())),
+                        files: old.files,
+                        commands: old.commands,
+                        failed: old.failed,
+                        agents: old.agents,
                         last_event: Some(Instant::now()),
                         dispatched: old.dispatched,
                         watched: old.watched,
@@ -34837,17 +34930,7 @@ mod assistant {
                             .find_map(|key| arguments[*key].as_str())
                             .unwrap_or(text(&arguments["questions"][0], "question"));
                     }
-                    match name.as_str() {
-                        "write_file" | "edit_file" => {
-                            track.files.insert(summary.to_string());
-                        }
-                        "run_shell" => track.commands += 1,
-                        "delegate_task" => track.agents += 1,
-                        "run_parallel_tasks" | "run_workflow" => {
-                            track.agents += arguments["tasks"].as_array().or(arguments["steps"].as_array()).map_or(1, Vec::len) as i64
-                        }
-                        _ => {}
-                    }
+                    track.tally(&name, &arguments);
                     let title = crate::tool_look(&name).map_or(name.as_str(), |look| look.0).to_string();
                     track.tool = Some((title, truncate(&one_line(summary), 80), name.clone()));
                 });
@@ -34866,6 +34949,18 @@ mod assistant {
                         track.failed += 1;
                     }
                 });
+            }
+            // 子智能体做的也算它的（同 Friday 的 TurnBrief）
+            "agent.event" => {
+                let step = &data["data"];
+                if let Some(track) = BOARD.lock().unwrap().tracks.get_mut(session) {
+                    track.last_event = Some(Instant::now());
+                    match text(data, "type") {
+                        "tool" => track.tally(text(step, "name"), &step["arguments"]),
+                        "result" if step["ok"] == json!(false) && text(step, "name") == "run_shell" => track.failed += 1,
+                        _ => {}
+                    }
+                }
             }
             "text" | "thinking" | "stats" => {
                 let waited = BOARD.lock().unwrap().tracks.get_mut(session).is_some_and(|track| {
@@ -34938,8 +35033,14 @@ mod assistant {
                     .into();
                     track.tool = None;
                     track.approvals.clear();
-                    track.unreported = true;
                     track.stalled_told = false;
+                    // 只是派完了（出错、停了、在问你的照常报）
+                    track.held = data["more"] == json!(true) && text(&brief, "status") == "done";
+                    if track.held {
+                        track.brief = None;
+                        return;
+                    }
+                    track.unreported = true;
                     // 助手自己让它接着做的那一轮做完了：什么也没干、回答也跟上一轮差不多 → 没进展，不再自动续（§19）
                     if track.continues > 0 && text(&brief, "status") == "done" {
                         let idle = ["filesChanged", "commands", "subAgents"].iter().all(|key| brief[*key].as_i64().unwrap_or(0) == 0);
@@ -34948,8 +35049,8 @@ mod assistant {
                     track.brief = Some(brief.clone());
                     finished = Some((track.clone(), brief));
                 });
-                let Some((track, brief)) = finished else { return };
                 reconcile_receipts(session);
+                let Some((track, brief)) = finished else { return };
                 // 别的会话派的：回答送回那边去了，由那边收尾时说
                 if track.by == "session" && !awaited(&track) {
                     return with_track(session, |track| track.dispatched = false);
@@ -35100,6 +35201,9 @@ mod assistant {
 
     /// 助手会话（没有就在默认工作目录建一段）：(那里的大脑, 会话 id)
     pub fn session() -> Result<(std::sync::Arc<crate::Brain>, String), String> {
+        // 头一回：几件事同时来的，也只开一段
+        static OPENING: Mutex<()> = Mutex::new(());
+        let _one = OPENING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let saved = session_id().filter(|id| session_file(id).is_some());
         let directory = saved
             .as_ref()
@@ -35494,7 +35598,7 @@ mod assistant {
             board
                 .tracks
                 .iter()
-                .filter(|(_, track)| (track.busy() || !track.team.is_empty()) && there(track))
+                .filter(|(_, track)| (track.busy() || track.out() > 0) && there(track))
                 .map(|(id, track)| (id.clone(), track.busy()))
                 .collect()
         };
@@ -35521,7 +35625,7 @@ mod assistant {
             .unwrap()
             .tracks
             .iter()
-            .filter(|(_, track)| track.busy() || !track.team.is_empty())
+            .filter(|(_, track)| track.busy() || track.out() > 0)
             .map(|(id, track)| (id.clone(), json!(track.busy())))
             .collect();
         if last.as_object() != Some(&now) {
@@ -37073,10 +37177,7 @@ mod assistant {
             let track = Track { title: "跑单测".into(), ..Default::default() };
             let brief = json!({ "status": "done", "line": "312 个测试全部通过", "filesChanged": 0, "commands": 2, "commandsFailed": 0, "subAgents": 0, "seconds": 252 });
             let text = receipt_text("#3f2a", &track, &brief);
-            assert!(
-                text.starts_with("完成｜") && text.contains("跑单测 #3f2a\n312 个测试全部通过\n改了 0 个文件 · 跑了 2 条命令 · 4 分 12 秒"),
-                "{text}"
-            );
+            assert!(text.starts_with("完成｜") && text.contains("跑单测 #3f2a\n312 个测试全部通过\n跑了 2 条命令 · 4 分 12 秒"), "{text}");
             let asked = super::brief(&Track::default(), &json!({ "answer": "做好了。\n\n要我提交吗？" }));
             assert_eq!((asked["status"].as_str(), asked["line"].as_str()), (Some("question"), Some("要我提交吗？")));
             // 助手派 / 转达的一轮（.51 #ac6c 股市热门抓取，2026-11-25）：「等你统一决定」等的是派活的助手——照常算完成，问句留给大脑

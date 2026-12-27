@@ -7,7 +7,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use edith_tools_support::{FakeBrain, Link, scratch};
+use edith_tools_support::{FakeBrain, Link, scratch, wait_until};
 use serde_json::{Value, json};
 
 const SESSION: &str = "5d0c1a2b-3c4d-4e5f-8a9b-0c1d2e3f4a5b";
@@ -46,7 +46,7 @@ fn stop_resident(home: &Path) {
         let mut line = String::new();
         let _ = BufReader::new(stream).read_line(&mut line);
     }
-    if edith_tools_support::wait_until(10, || !registry.exists()) {
+    if wait_until(10, || !registry.exists()) {
         return;
     }
     if let Some(pid) = entry["pid"].as_u64() {
@@ -1442,11 +1442,8 @@ fn storage_moves_there_and_back() {
     };
     let restart = |client: &mut Client| {
         client.request("storage.restart", json!({}));
-        assert!(
-            edith_tools_support::wait_until(40, || client.child.try_wait().is_ok_and(|status| status.is_some())),
-            "该退出，让客户端重连"
-        );
-        assert!(edith_tools_support::wait_until(40, || !old.join("storage.moving").exists()), "搬完了删掉标记");
+        assert!(wait_until(40, || client.child.try_wait().is_ok_and(|status| status.is_some())), "该退出，让客户端重连");
+        assert!(wait_until(40, || !old.join("storage.moving").exists()), "搬完了删掉标记");
     };
     let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
 
@@ -1667,7 +1664,7 @@ fn terminals_live_in_the_resident_part() {
         assert!(seen.contains(&wanted), "漏了或乱了：{}", seen.len());
         assert!(messages < 100, "{messages} 条");
         say(&mut client, &format!("sh -c 'echo $$ > \"{}\"; while :; do echo x; done'\n", file.display()));
-        assert!(edith_tools_support::wait_until(10, || std::fs::read_to_string(&file).is_ok_and(|text| text.ends_with('\n'))));
+        assert!(wait_until(10, || std::fs::read_to_string(&file).is_ok_and(|text| text.ends_with('\n'))));
         std::fs::read_to_string(&file).unwrap().trim().parse::<i32>().unwrap()
     };
     client.backlog.clear();
@@ -1675,7 +1672,7 @@ fn terminals_live_in_the_resident_part() {
     kill_resident(registered["pid"].as_u64().unwrap());
     client.event("terminals", |params| params["terminals"].as_array().unwrap().is_empty());
     #[cfg(unix)]
-    assert!(edith_tools_support::wait_until(10, || unsafe { libc::kill(flood, 0) } != 0), "里面的命令还在");
+    assert!(wait_until(10, || unsafe { libc::kill(flood, 0) } != 0), "里面的命令还在");
     // 正好撞上没了的那一刻的：马上说断了，不干等到超时；再来就行
     assert!(one(&mut client, "T4") || one(&mut client, "T4"));
     let close = client.send("term.close", json!({ "id": "T4" }));
@@ -1683,7 +1680,7 @@ fn terminals_live_in_the_resident_part() {
     client.event("terminals", |params| params["terminals"].as_array().unwrap().is_empty());
     // 客户端走了、没有在跑的终端：闲 2 秒就退，登记删掉
     client.close_gateway();
-    assert!(edith_tools_support::wait_until(15, || !home.join("friday").join("serve.json").exists()), "常驻的那份没退");
+    assert!(wait_until(15, || !home.join("friday").join("serve.json").exists()), "常驻的那份没退");
 }
 
 /// 常驻的那份换新的（升级、闲够了退）那几秒里照样有人在用：一句都不白问，换上的是新的一份
@@ -1729,7 +1726,7 @@ fn slow_clients_get_the_latest_and_never_block_the_rest() {
     let open = client.send("term.open", json!({ "id": "T1", "conversationID": SESSION, "cols": 90, "rows": 20, "command": command }));
     client.reply(open);
     // 一条都没回，命令照样跑得完；只来了窗口那么多，请求照样有回音
-    assert!(edith_tools_support::wait_until(60, || done.exists()), "命令被卡住了");
+    assert!(wait_until(60, || done.exists()), "命令被卡住了");
     // 积着的过了 1 秒才算落后太多（快的机器上不到 1 秒就跑完了）
     std::thread::sleep(Duration::from_millis(1500));
     let ping = client.send("server.status", json!({}));
@@ -1848,7 +1845,7 @@ fn agent_terminal_pushes_back() {
     let read = resident.wait_for(30, |message| message["id"] == 3).expect("读终端没回");
     assert!(read["result"]["text"].as_str().is_some_and(|text| text.contains("done-line")), "{read}");
     // 后台命令跑完了：它自己退（换新版）
-    assert!(edith_tools_support::wait_until(patience, || !home.join("friday").join("serve.json").exists()), "跑完了常驻的那份没退");
+    assert!(wait_until(patience, || !home.join("friday").join("serve.json").exists()), "跑完了常驻的那份没退");
     drop(client);
 }
 
@@ -2093,9 +2090,8 @@ fn browser_tabs_live_in_the_resident_part() {
     input(&mut client, json!({ "kind": "key", "press": true, "key": "a", "code": "KeyA", "text": "a" }));
     let all = json!({ "kind": "key", "press": true, "key": "a", "code": "KeyA", "modifiers": 0x0400_0000 });
     input(&mut client, all.clone());
-    let picked = |client: &mut Client, want: &str| {
-        edith_tools_support::wait_until(10, || client.request("browser.selection", json!({ "tab": tab }))["text"] == want)
-    };
+    let picked =
+        |client: &mut Client, want: &str| wait_until(10, || client.request("browser.selection", json!({ "tab": tab }))["text"] == want);
     assert!(picked(&mut client, "你好a"), "选着的字没拿到");
     input(&mut client, json!({ "kind": "key", "press": true, "key": "Tab", "code": "Tab" }));
     input(&mut client, json!({ "kind": "text", "text": "secret" }));
@@ -2140,7 +2136,7 @@ fn browser_tabs_live_in_the_resident_part() {
     assert!(client.reply(close).get("error").is_none());
     client.event("browser", |params| params["tabs"].as_array().unwrap().iter().all(|item| item["id"] != json!(tab)));
     client.close_gateway();
-    assert!(edith_tools_support::wait_until(15, || !home.join("friday").join("serve.json").exists()), "常驻的那份没退");
+    assert!(wait_until(15, || !home.join("friday").join("serve.json").exists()), "常驻的那份没退");
 }
 
 /// 假服务收到的请求（路径、正文）
@@ -2361,7 +2357,7 @@ fn tool_models_pick_from_services() {
     // 设置页：看图是能看图的对话模型，生图等模型列表拉到后自动挑最新的
     let mut models = Value::Null;
     assert!(
-        edith_tools_support::wait_until(20, || {
+        wait_until(20, || {
             models = client.request("capabilities.state", json!({}))["toolModels"].clone();
             models.as_array().is_some_and(|list| {
                 list.iter().any(|item| item["kind"] == "imageGeneration" && item["candidates"].as_array().is_some_and(|all| all.len() == 2))
@@ -2448,7 +2444,7 @@ fn tool_models_pick_from_services() {
         speech = all.as_array().unwrap().iter().find(|item| item["kind"] == "speech").cloned().unwrap();
         speech.clone()
     };
-    assert!(edith_tools_support::wait_until(20, || !look(&mut client)["voice"].is_null()), "没列出音色");
+    assert!(wait_until(20, || !look(&mut client)["voice"].is_null()), "没列出音色");
     let state = look(&mut client)["voice"].clone();
     assert_eq!((state["value"].as_str(), state["choices"].as_array().unwrap().len()), (Some("alloy"), 9), "{state}");
     client.request("capabilities.setOption", json!({ "id": state["entry"], "key": "speechVoice", "value": "nova" }));
@@ -2627,7 +2623,7 @@ fn busy_and_dropping_vision_models_are_skipped() {
         models.as_array().unwrap().iter().find(|item| item["kind"] == "vision").cloned().unwrap()
     };
     // 模型列表拉到了（发布时间排先后要它）
-    assert!(edith_tools_support::wait_until(20, || vision(&mut client)["current"]["id"] == "engine:busy"), "{}", vision(&mut client));
+    assert!(wait_until(20, || vision(&mut client)["current"]["id"] == "engine:busy"), "{}", vision(&mut client));
 
     let started = std::time::Instant::now();
     let params = json!({ "call": "c1", "action": "analyze_image", "arguments": { "image": image.to_string_lossy(), "question": "图里是什么" },
@@ -3939,7 +3935,7 @@ fn sent_messages_follow_the_outcome(kind: &str) {
     // 发出去的那条（说到 what 的）
     let posted = |what: &str| -> Value {
         assert!(
-            edith_tools_support::wait_until(10, || find("sendMessage", &|body| words(body).contains(what)).is_some()),
+            wait_until(10, || find("sendMessage", &|body| words(body).contains(what)).is_some()),
             "没发到 {kind}：{what}；{:?}",
             log.lock().unwrap()
         );
@@ -3950,7 +3946,7 @@ fn sent_messages_follow_the_outcome(kind: &str) {
     let edited = |post: &Value, outcome: &str| {
         let wanted = |body: &Value| body[editing.1] == post["_id"] && words(body) == format!("{}\n——{outcome}", words(post));
         assert!(
-            edith_tools_support::wait_until(10, || find(editing.0, &wanted).is_some()),
+            wait_until(10, || find(editing.0, &wanted).is_some()),
             "没改成「{outcome}」：{:?}",
             log.lock().unwrap().iter().filter(|(name, _)| name == editing.0).collect::<Vec<_>>()
         );
@@ -4398,7 +4394,7 @@ fn starts_after_a_reboot() {
     // 换行再 &：crontab 那行最后是注释
     booted.args(["-c", &format!("(\n{command}\n) &")]).env_clear().env("HOME", &home).stdout(Stdio::null()).stderr(Stdio::null());
     assert!(booted.status().unwrap().success());
-    assert!(edith_tools_support::wait_until(10, || registry.exists()), "没起来：{command}");
+    assert!(wait_until(10, || registry.exists()), "没起来：{command}");
     // 起来的就是客户端要的那份；关掉
     let pid = |registry: &Path| serde_json::from_slice::<Value>(&std::fs::read(registry).unwrap()).unwrap()["pid"].clone();
     let booted = pid(&registry);
@@ -4637,10 +4633,7 @@ fn interrupted_words_are_answered_with_the_next_ones() {
         push(resident, &session, turn, kind, data);
         // 等常驻的那份收到了：在回、不在回变过来（机器慢时光等一会儿不够）
         let reacting = kind == "turn.started";
-        assert!(
-            edith_tools_support::wait_until(20, || client.request("assistant.status", json!({}))["reacting"] == reacting),
-            "{turn} {kind}"
-        );
+        assert!(wait_until(20, || client.request("assistant.status", json!({}))["reacting"] == reacting), "{turn} {kind}");
     };
     let stopped = json!({ "answer": "", "stopped": true, "error": null });
     let header = |text: &str| text.split("\n\n").next().unwrap_or("").to_string();
@@ -4771,7 +4764,7 @@ fn channel_replies_show_on_the_assistant_page() {
         json!({ "kind": "script", "name": "测试", "options": { "script": script.to_string_lossy() }, "owners": owners }),
     );
     let id = added["id"].as_str().unwrap().to_string();
-    assert!(edith_tools_support::wait_until(10, || chat.join("started").exists()), "脚本渠道没起来");
+    assert!(wait_until(10, || chat.join("started").exists()), "脚本渠道没起来");
     let inbound = |words: &str| {
         let line = json!({ "type": "message", "chatKey": "c1", "senderID": "u1", "senderName": "我", "text": words });
         let mut inbox = std::fs::OpenOptions::new().create(true).append(true).open(chat.join("inbox.jsonl")).unwrap();
@@ -4787,7 +4780,7 @@ fn channel_replies_show_on_the_assistant_page() {
             .collect()
     };
     let wait_sent = |count: usize| -> Vec<String> {
-        assert!(edith_tools_support::wait_until(10, || sent().len() >= count), "聊天里没收到第 {count} 条：{:?}", sent());
+        assert!(wait_until(10, || sent().len() >= count), "聊天里没收到第 {count} 条：{:?}", sent());
         sent()
     };
     let entry = |client: &mut Client, what: &str, wanted: &dyn Fn(&Value) -> bool| -> Value {
@@ -5184,6 +5177,158 @@ fn listens_with_an_online_service() {
     rig.finish("t1", "好");
 }
 
+/// 派出去的还没回来，停下的那一轮不算做完（大脑的 done 带 more）：回执只出一条，改了几个、跑了几条连前面的一起算；定时任务也等到最后才收结果。
+/// 派出去的都被用户停了、不会再有一轮（rest）：上一轮就算做完。头一回两段同时做完，也只开一段助手的对话
+#[test]
+fn work_is_over_when_everyone_is_back() {
+    let home = scratch("friday-everyone-back");
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    write_session(&home, &work);
+    let other = "9b8c7d6e-0000-4000-8000-000000000124";
+    let meta = json!({ "type": "meta", "id": other, "cwd": work.to_string_lossy(), "created": "2026-12-23T10:00:00+08:00" });
+    std::fs::write(sessions_dir(&home).join(format!("{other}.jsonl")), format!("{meta}\n")).unwrap();
+    let soon = (chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+    let task = json!({ "id": "A", "number": 1, "trigger": { "kind": "once", "at": soon }, "content": "看 CI", "conversationID": SESSION.to_uppercase(),
+        "createdBy": "user", "createdAt": "2026-12-20T00:00:00Z", "runCount": 0, "history": [], "nextRun": soon });
+    std::fs::create_dir_all(home.join("friday").join("assistant")).unwrap();
+    std::fs::write(home.join("friday").join("loops.json"), json!({ "nextNumber": 2, "tasks": [task] }).to_string()).unwrap();
+    std::fs::write(home.join("friday").join("assistant").join("settings.json"), r#"{"enabled":true}"#).unwrap();
+    // 这段是「自我改进」派来改代码的：派出去的没回来就核对，工作目录会被收掉
+    let git = |arguments: &[&str]| {
+        let out =
+            Command::new("git").arg("-C").arg(&work).args(["-c", "user.name=t", "-c", "user.email=t@t.example"]).args(arguments).output();
+        String::from_utf8(out.unwrap().stdout).unwrap().trim().to_string()
+    };
+    std::fs::remove_dir_all(work.join(".git")).unwrap();
+    git(&["init", "-q"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "起点"]);
+    let change = json!({ "id": "p1", "kind": "code", "status": "working", "conversation": SESSION, "worktree": work, "base": git(&["rev-parse", "HEAD"]) });
+    std::fs::write(home.join("friday").join("learn.json"), json!({ "proposals": [change] }).to_string()).unwrap();
+    let brain = FakeBrain::new();
+    register(&home, &brain, &work);
+    let mut client = Client::start_with(&home, &work, &[("EDITH_FRIDAY_HUB_IDLE", "60")]);
+    let hello = client.send("hello", json!({ "protocol": 1 }));
+    let (mut gateway, mut resident) = (None, None);
+    for _ in 0..2 {
+        let mut link = brain.accept(60).expect("少了一条连接");
+        match link.handshake(json!({ "name": "EDITH", "version": "test" }))["name"].as_str() {
+            Some("friday-client") => gateway = Some(link),
+            _ => resident = Some(link),
+        }
+    }
+    let (mut gateway, mut resident) = (gateway.unwrap(), resident.unwrap());
+    let list = gateway.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
+    reply(&mut gateway, &list, json!([]));
+    let agents = gateway.wait_for(60, |message| message["method"] == "agents.list").unwrap();
+    reply(&mut gateway, &agents, json!([]));
+    assert!(client.reply(hello).get("error").is_none());
+    let list = resident.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
+    reply(&mut resident, &list, json!([]));
+    client.request("assistant.subscribe", json!({ "count": 1 }));
+    let mine = |params: &Value| -> Value {
+        let rows = params["board"]["machines"][0]["entries"].as_array().cloned().unwrap_or_default();
+        rows.into_iter().find(|entry| entry["conversationID"] == SESSION.to_uppercase()).unwrap_or_default()
+    };
+    let status = |client: &mut Client, wanted: &str| {
+        let board = client.event("assistant.board", |params| mine(params)["statusText"] == wanted);
+        mine(&board["params"])["team"].as_u64().unwrap()
+    };
+    let receipts = |client: &mut Client| -> Vec<String> {
+        let entries = client.request("assistant.subscribe", json!({ "count": 50 }))["entries"].as_array().unwrap().clone();
+        entries.iter().filter(|entry| entry["kind"] == "receipt").map(|entry| entry["text"].as_str().unwrap().to_string()).collect()
+    };
+    let told = |client: &mut Client, count: usize| {
+        assert!(wait_until(20, || receipts(client).len() >= count), "{:?}", receipts(client));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(receipts(client).len(), count, "{:?}", receipts(client));
+        receipts(client).pop().unwrap()
+    };
+    let start = |link: &mut Link, session: &str, turn: &str, kind: &str| {
+        push(link, session, turn, "turn.started", json!({ "text": "看 CI", "origin": { "kind": kind } }))
+    };
+    let shell = |link: &mut Link, turn: &str| {
+        push(link, SESSION, turn, "tool", json!({ "id": turn, "name": "run_shell", "arguments": { "command": "gh run list" } }));
+        push(link, SESSION, turn, "result", json!({ "id": turn, "name": "run_shell", "ok": true, "text": "" }));
+    };
+    let end = |link: &mut Link, session: &str, turn: &str, answer: &str, more: bool| {
+        let mut data = json!({ "answer": answer, "stopped": false, "error": null });
+        if more {
+            data["more"] = json!(true);
+        }
+        push(link, session, turn, "done", data);
+    };
+    let agent = |state: &str| json!({ "id": "a1", "name": "查资料", "state": state });
+
+    let sense = resident.wait_for(60, |message| message["method"] == "sense").expect("没到点发出去");
+    reply(&mut resident, &sense, json!({ "session": SESSION, "disposition": "started", "turn": "t1" }));
+    start(&mut resident, SESSION, "t1", "loop");
+    shell(&mut resident, "t1");
+    let two = json!({ "tasks": [{ "task": "查 CI" }, { "task": "查日志" }] });
+    push(&mut resident, SESSION, "t1", "tool", json!({ "id": "d", "name": "delegate_task", "arguments": two }));
+    push(&mut resident, SESSION, "t1", "agent", agent("running"));
+    end(&mut resident, SESSION, "t1", "派了一个去查。", true);
+    // 子智能体改的、跑的也算
+    let step = |link: &mut Link, kind: &str, data: Value| {
+        push(link, SESSION, "t1", "agent.event", json!({ "agent": "a1", "type": kind, "data": data }))
+    };
+    step(&mut resident, "tool", json!({ "id": "w", "name": "write_file", "arguments": { "path": "a.txt" } }));
+    step(&mut resident, "tool", json!({ "id": "s", "name": "run_shell", "arguments": { "command": "false" } }));
+    step(&mut resident, "result", json!({ "id": "s", "name": "run_shell", "ok": false, "text": "" }));
+    assert_eq!(status(&mut client, "1 个子智能体在干"), 1);
+    push(&mut resident, SESSION, "t1", "agent", agent("done"));
+    // 交回了、还没开始看：也还没完
+    assert_eq!(status(&mut client, "等派出去的回来"), 1);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(receipts(&mut client), Vec::<String>::new());
+    let task = |client: &mut Client| client.request("loops.list", json!({}))["tasks"][0].clone();
+    assert!(task(&mut client)["runStartedAt"].is_string());
+    let improving =
+        |client: &mut Client| client.request("improve.get", json!({}))["proposals"][0]["status"].as_str().unwrap_or("").to_string();
+    assert_eq!(improving(&mut client), "working");
+    std::fs::write(work.join("a.txt"), "改好了").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "改"]);
+
+    // 收回来的那一轮做完才算；另一段正好同时做完
+    start(&mut resident, other, "u1", "user");
+    start(&mut resident, SESSION, "t2", "agent");
+    shell(&mut resident, "t2");
+    end(&mut resident, SESSION, "t2", "CI 都过了。", false);
+    end(&mut resident, other, "u1", "也好了。", false);
+    let first = resident.wait_for(60, |message| message["method"] == "sessions.create").expect("没开助手的对话");
+    let second = resident.wait_for(2, |message| message["method"] == "sessions.create");
+    assert!(second.is_none(), "开了两段：{second:?}");
+    let id = first["params"]["id"].as_str().unwrap().to_string();
+    let meta =
+        json!({ "type": "meta", "id": id, "cwd": work.to_string_lossy(), "owner": "#assistant", "created": "2026-12-27T10:00:00+08:00" });
+    std::fs::write(sessions_dir(&home).join(format!("{id}.jsonl")), format!("{meta}\n")).unwrap();
+    reply(&mut resident, &first, json!({}));
+    for turn in ["n1", "n2"] {
+        let sense = resident.wait_for(60, |message| message["method"] == "sense").expect("没告诉助手");
+        assert_eq!(sense["params"]["session"], id.as_str());
+        reply(&mut resident, &sense, json!({ "session": id, "disposition": "started", "turn": turn }));
+    }
+    told(&mut client, 2);
+    let own = receipts(&mut client).into_iter().find(|words| words.contains("CI 都过了")).expect("没有回执");
+    assert!(own.contains("改了 1 个文件 · 跑了 3 条命令（1 条没成） · 派了 2 个子智能体"), "{own}");
+    assert!(own.starts_with("完成｜") && !own.contains("派了一个去查"), "{own}");
+    // 一次的做完就没了：结果收下了
+    assert!(wait_until(20, || task(&mut client).is_null()), "{}", task(&mut client));
+
+    assert!(wait_until(20, || improving(&mut client) == "branch"), "{}", improving(&mut client));
+
+    // 用户把派出去的停了：不会再有一轮，上一轮就是最后一轮
+    start(&mut resident, SESSION, "t3", "user");
+    end(&mut resident, SESSION, "t3", "先派出去了。", true);
+    status(&mut client, "等派出去的回来");
+    assert_eq!(receipts(&mut client).len(), 2);
+    push(&mut resident, SESSION, "", "rest", json!({}));
+    let last = told(&mut client, 3);
+    assert!(last.starts_with("完成｜") && last.contains("先派出去了") && !last.contains("改了"), "{last}");
+    assert_eq!(status(&mut client, "完成"), 0);
+}
+
 /// 大脑忙得没空握手：常驻那份不等了、重连时，原来那条要关掉。不关的话大脑缓过来又握上，同一个大脑连着两条，事件来两份
 #[test]
 fn a_brain_slow_to_shake_hands_is_not_attached_twice() {
@@ -5227,7 +5372,7 @@ fn assistant_sends_files_and_passes_them_on() {
 
     let log = rig.log.clone();
     let wait = |what: &str, seen: &dyn Fn() -> bool| {
-        assert!(edith_tools_support::wait_until(10, seen), "{what}：{:?}", log.lock().unwrap());
+        assert!(wait_until(10, seen), "{what}：{:?}", log.lock().unwrap());
     };
     let media = |body: &Value| body["type"] != "text" && !body["content"].is_null();
 
@@ -5321,7 +5466,7 @@ fn assistant_sends_files_and_passes_them_on() {
         let all = rig.client.request("capabilities.state", json!({}))["toolModels"].clone();
         all.as_array().unwrap().iter().any(|item| item["kind"] == "speech" && !item["current"].is_null())
     };
-    assert!(edith_tools_support::wait_until(20, &mut ready), "没认出能念话的服务");
+    assert!(wait_until(20, &mut ready), "没认出能念话的服务");
     let saying = rig.client.send("assistant.say", json!({ "text": "发条语音跟我说做完了" }));
     rig.take_turn("f5");
     rig.client.reply(saying);
@@ -5348,7 +5493,7 @@ fn replies_are_written_out_as_they_come_in_schat() {
         rig.take_turn(turn);
     };
     let wait = |what: &str, seen: &dyn Fn() -> bool| {
-        assert!(edith_tools_support::wait_until(10, seen), "{what}：{:?}", log.lock().unwrap());
+        assert!(wait_until(10, seen), "{what}：{:?}", log.lock().unwrap());
     };
     let deltas = || -> Vec<String> { sent(&log, "append").iter().map(|body| body["delta"].as_str().unwrap().to_string()).collect() };
     let said = |words: &str| sent(&log, "sendMessage").iter().any(|body| body["content"] == words);
@@ -5426,7 +5571,7 @@ fn replies_go_back_where_they_were_asked() {
     std::fs::write(&note, "# 说明").unwrap();
     let log = rig.log.clone();
     let wait = |what: &str, seen: &dyn Fn() -> bool| {
-        assert!(edith_tools_support::wait_until(10, seen), "{what}：{:?}", log.lock().unwrap());
+        assert!(wait_until(10, seen), "{what}：{:?}", log.lock().unwrap());
     };
     let to = |words: &str| -> Vec<String> {
         let all = sent(&log, "sendMessage");
@@ -5626,7 +5771,7 @@ fn loops_can_be_typed_to_the_assistant() {
     let log = rig.log.clone();
     let count = |what: &str| sent(&log, "sendMessage").iter().filter(|body| body.to_string().contains(what)).count();
     let wait = |what: &str| {
-        assert!(edith_tools_support::wait_until(10, || count(what) > 0), "没发到 {what}：{:?}", log.lock().unwrap());
+        assert!(wait_until(10, || count(what) > 0), "没发到 {what}：{:?}", log.lock().unwrap());
     };
     let mut id = 0;
     let mut type_in = |words: &str| {
@@ -5689,7 +5834,7 @@ fn the_assistant_keeps_its_own_loops() {
     let log = rig.log.clone();
     let wait = |what: &str| {
         let seen = || sent(&log, "sendMessage").iter().any(|body| body.to_string().contains(what));
-        assert!(edith_tools_support::wait_until(10, seen), "没发到 {what}：{:?}", log.lock().unwrap());
+        assert!(wait_until(10, seen), "没发到 {what}：{:?}", log.lock().unwrap());
     };
     rig.updates.lock().unwrap().push(json!({ "update_id": 1, "message": { "message_id": 5, "chat": { "id": 7, "type": "private" },
         "from": { "id": 7, "first_name": "小王" }, "text": "每天九点提醒我喝水" } }));
@@ -6108,7 +6253,7 @@ impl FakeVoice {
     }
 
     fn hears(&self, kind: &str, text: &str) {
-        assert!(edith_tools_support::wait_until(10, || self.0.lock().unwrap().is_some()), "没来连听写");
+        assert!(wait_until(10, || self.0.lock().unwrap().is_some()), "没来连听写");
         ws_send(self.0.lock().unwrap().as_ref().unwrap(), 1, json!({ "type": kind, "text": text }).to_string().as_bytes());
     }
 }
@@ -6248,7 +6393,7 @@ fn voice_without_a_card_only_writes() {
     }
     let heard = || voice.1.lock().unwrap().clone();
     let sound = || heard().iter().filter(|(kind, _)| *kind == 2).map(|(_, bytes)| bytes.len()).collect::<Vec<_>>();
-    assert!(edith_tools_support::wait_until(5, || sound().iter().sum::<usize>() >= 25 * 640 - 3200), "{:?}", sound());
+    assert!(wait_until(5, || sound().iter().sum::<usize>() >= 25 * 640 - 3200), "{:?}", sound());
     assert!(sound().iter().all(|size| *size >= 3200) && sound().len() <= 5, "{:?}", sound());
     let start: Value = serde_json::from_slice(&heard()[0].1).unwrap();
     assert_eq!(start["whisper"], false, "{start}");
