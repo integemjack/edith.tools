@@ -100,7 +100,8 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
 - **Claude Code**（Friday.Powers 的 claudecode Power，桥 friday-claudecode，协议见 Friday.Powers 的 `docs/claudecode-protocol.md`；
   交给别的智能体做的能力，`mod agent_powers`）：装着、开着时常驻的那份问桥 `/v1/models`（桥现问 Claude Code，不写死：它更新出了新模型这里跟着有），
   每个模型在 `config.json` 建一个引擎（`power://claudecode`、标题「Claude Code · 名字」、`supportsTools: false`、`effortLevels`（它报的这个模型能选的思考档）、
-  `summary`（它的一句说明）、`group`（`overflow` = 其他版本，客户端放进「更多版本」）；它那边没了的删掉，留下的按它报的顺序排，能力关了标 `disabled`），装好 / 打开时取一次，之后客户端打开模型菜单
+  `summary`（它的一句说明）、`group`（`overflow` = 其他版本，客户端放进「更多版本」）、`needsUpdate`（更新 Claude Code 以后还能选的几个叫什么，
+  记在头一个引擎上，客户端列在它的菜单最下面）；它那边没了的删掉，留下的按它报的顺序排，能力关了标 `disabled`），装好 / 打开时取一次，之后客户端打开模型菜单
   （`models.refresh`）隔 10 分钟再取。客户端的思考档位按 `effortLevels` 列（关 + 它报的；空 = 只能开 / 关）。
   Claude Code 用的是这台装的 Claude Code 和它自己的登录（桥只拉起没改过的 `claude`，不碰凭据）。
   `model.endpoint` 回桥的地址、令牌和 `x_friday`（`session`：`edith-<会话>`，子智能体 `edith-<会话>/<子智能体>`；`cwd`、`permission` 用大脑报的

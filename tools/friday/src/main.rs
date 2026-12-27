@@ -11940,7 +11940,7 @@ mod agent_powers {
             result.is_ok()
         };
         match result {
-            Ok(body) if ok => apply(kind, body["data"].as_array().map(Vec::as_slice).unwrap_or_default()),
+            Ok(body) if ok => apply(kind, body["data"].as_array().map(Vec::as_slice).unwrap_or_default(), &body["backend"]["needsUpdate"]),
             Ok(_) => {}
             Err(error) => crate::serve_log("agent-powers", &format!("取 {} 的模型失败：{error}", kind.name)),
         }
@@ -12012,10 +12012,19 @@ mod agent_powers {
         Some(engine)
     }
 
+    /// 桥报的模型 → 引擎；later 是更新 Claude Code 以后还能选的几个叫什么，记在头一个上（客户端列在菜单最下面）
+    fn wanted(kind: &Kind, models: &[Value], later: &Value) -> Vec<Value> {
+        let mut wanted: Vec<Value> = models.iter().filter_map(|model| engine_json(kind, model)).collect();
+        if let (Some(first), true) = (wanted.first_mut(), later.as_array().is_some_and(|later| !later.is_empty())) {
+            first["needsUpdate"] = later.clone();
+        }
+        wanted
+    }
+
     /// 按桥报的模型改 config.json：新的加上、有的更新名字 / 看图 / 计费 / 思考档 / 说明（用户改过的并发等留着），它那边不再有的删掉，
     /// 留下的按它报的顺序排（各占原来的位置）
-    fn apply(kind: &Kind, models: &[Value]) {
-        let wanted: Vec<Value> = models.iter().filter_map(|model| engine_json(kind, model)).collect();
+    fn apply(kind: &Kind, models: &[Value], later: &Value) {
+        let wanted = wanted(kind, models, later);
         let path = crate::config_path();
         let _lock = crate::hold();
         let mut config = crate::read_json_file(&path);
@@ -12034,7 +12043,7 @@ mod agent_powers {
                     for key in ["title", "baseURL", "model", "supportsVision", "supportsTools", "thinking", "billing", "disabled"] {
                         existing[key] = engine[key].clone();
                     }
-                    for key in ["effortLevels", "summary", "group"] {
+                    for key in ["effortLevels", "summary", "group", "needsUpdate"] {
                         match engine.get(key) {
                             Some(value) => existing[key] = value.clone(),
                             None => {
@@ -12194,6 +12203,11 @@ mod agent_powers {
                     .unwrap();
             assert_eq!((older["title"].as_str(), older["group"].as_str()), (Some("Claude Code · Opus 4.7"), Some("overflow")));
             assert!(kind_for_base("power://claudecode").is_some() && kind_for_base("power://opencode").is_none());
+            // 更新以后还能选的记在头一个上；没有就不写
+            let two = [json!({ "id": "default" }), json!({ "id": "opus" })];
+            let later = wanted(&KINDS[0], &two, &json!(["Opus 5.6", "Sonnet 5.6"]));
+            assert_eq!((later[0]["needsUpdate"].clone(), later[1].get("needsUpdate")), (json!(["Opus 5.6", "Sonnet 5.6"]), None));
+            assert!([Value::Null, json!([])].iter().all(|later| wanted(&KINDS[0], &two, later)[0].get("needsUpdate").is_none()));
         }
 
         /// 头一回只记下；别名换了模型也算新的；默认的没了换成后继
