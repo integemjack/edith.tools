@@ -6309,10 +6309,15 @@ fn local_voice_goes_on_until_the_new_answer() {
     let (old, how) = heard_until(&mut rig, "voice.clearAudio");
     assert!(how["next"] == true && old.contains(&440) && !old.contains(&880), "{how} {old:?}");
     rig.finish("t2", "在外置盘。");
+    // 紧跟着就是新的那句
+    let first = heard_until(&mut rig, "voice.audio").1;
+    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, first["pcm"].as_str().unwrap()).unwrap();
+    let new = pitches(&bytes.as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair)).collect::<Vec<_>>(), 24000);
+    assert!(new.contains(&880) && !new.contains(&440), "{new:?}");
     // 叫停：当场清掉
     voice.hears("final", "停");
-    let (new, how) = heard_until(&mut rig, "voice.clearAudio");
-    assert!(how["next"].is_null() && new.contains(&880) && !new.contains(&440), "{how} {new:?}");
+    let (rest, how) = heard_until(&mut rig, "voice.clearAudio");
+    assert!(how["next"].is_null() && !rest.contains(&440), "{how} {rest:?}");
 }
 
 /// 本地语音起得慢时别的不跟着等；说着话它没了，说一声、收掉
