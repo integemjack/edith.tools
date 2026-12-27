@@ -1,5 +1,5 @@
-//! 从这台的 Friday 搬过来的另一半（`bring.list` / `bring.take`，参数都带 `data`、`assistant`：它的数据在哪、助手的数据在哪）：归这个工具管的
-//! 定时任务、脚本工具、钩子、助手的设置、和助手聊过的、聊天工具、声纹。对话、模型、记忆这些是大脑搬的（edith 的 src/friday.rs），
+//! 从这台的 Friday 搬过来的另一半（`bring.list` / `bring.take`，参数都带 `data`、`assistant`：它的数据在哪、助手的数据在哪；`prefs`：它的设置，大脑读好的）：
+//! 归这个工具管的定时任务、脚本工具、钩子、助手的设置、和助手聊过的、聊天工具、声纹、内置钩子的开关、去哪下模型。对话、模型、记忆这些是大脑搬的（edith 的 src/friday.rs），
 //! 两个目录也是大脑在 `import.list` 里说的。两边存法一样，照着放就行；Friday 那边只读，不改。
 //!
 //! 会自己动手的（定时任务、聊天工具）搬过来先停着：Friday 还开着的话，一件事会做两遍、两边抢同一个机器人的消息。
@@ -12,7 +12,7 @@ use friday_core::{engines, script_tools};
 use serde_json::{Map, Value, json};
 use sha2::Digest;
 
-use crate::{assistant, channels, hooks, loops, plugins, scripts, voiceprint};
+use crate::{assistant, channels, hooks, learn, loops, plugins, scripts, voiceprint};
 
 /// 找到的一样
 struct One {
@@ -35,6 +35,10 @@ enum What {
     Journal,
     Channel(Value, String),
     Voiceprint(Value),
+    /// 内置钩子（`hooks.setBuiltin` 的参数）
+    Builtin(Value),
+    /// 去哪下模型
+    Source(Value),
 }
 
 impl One {
@@ -53,7 +57,7 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
 }
 
 /// 设置里改过的，给人看的叫法；没写的合成「别的几样」
-const SETTINGS: [(&str, &str); 14] = [
+const SETTINGS: [(&str, &str); 18] = [
     ("name", "名字"),
     ("brainEngineID", "用的模型"),
     ("textEngineID", "用的模型"),
@@ -65,14 +69,27 @@ const SETTINGS: [(&str, &str); 14] = [
     ("callPolicy", "什么时候打电话"),
     ("voice", "音色"),
     ("speechSpeed", "语速"),
+    ("voicePatience", "停多久算说完"),
+    ("voiceOnlyEnrolled", "只回应你的声音"),
+    ("voiceprintStrictness", "声纹认得多严"),
+    ("speakNotices", "主动说的念不念"),
     ("approveFromChannels", "在聊天工具里批准"),
     ("brainApproves", "它自己批准"),
     ("fullFromChannels", "从聊天工具开全权会话"),
 ];
 
+/// 和它说话的几样：Friday 记在自己的设置里，这边在助手的设置里
+const VOICE: [(&str, &str); 4] = [
+    ("voiceMode.patience", "voicePatience"),
+    ("voiceMode.onlyEnrolled", "voiceOnlyEnrolled"),
+    ("voiceMode.voiceprintStrictness", "voiceprintStrictness"),
+    ("voiceMode.speakNotices", "speakNotices"),
+];
+
 struct Friday {
     data: PathBuf,
     assistant: PathBuf,
+    prefs: Value,
 }
 
 impl Friday {
@@ -92,10 +109,17 @@ impl Friday {
 
     /// 助手的设置里和这边不一样的。开关不带：两边都开着会抢同一个机器人
     fn settings(&self) -> Map<String, Value> {
-        let theirs = crate::read_json_file(&self.assistant.join("settings.json"));
+        let mut theirs = crate::read_json_file(&self.assistant.join("settings.json")).as_object().cloned().unwrap_or_default();
         let (ours, usual, engines) = (assistant::config(), assistant::defaults(), self.engines());
+        for (key, here) in VOICE {
+            let value = &self.prefs[key];
+            let fits = value.is_boolean() || value.as_i64().is_some_and(|value| (0..3).contains(&value));
+            if fits && value.is_boolean() == usual[here].is_boolean() && *value != usual[here] {
+                theirs.insert(here.into(), value.clone());
+            }
+        }
         let mut new = Map::new();
-        for (key, value) in theirs.as_object().into_iter().flatten().filter(|(key, _)| *key != "enabled") {
+        for (key, value) in theirs.iter().filter(|(key, _)| *key != "enabled") {
             let value = match value.as_str() {
                 Some(id) if key.ends_with("EngineID") => json!(engines.get(id).filter(|id| !id.is_empty())),
                 // 那边克隆的、自己导的音色这边没有
@@ -110,6 +134,30 @@ impl Friday {
             }
         }
         new
+    }
+
+    /// 内置钩子、去哪下模型：它改过、和这边不一样的
+    fn switches(&self) -> Vec<One> {
+        let (ours, engines) = (crate::read_json_file(&crate::serve_dir().join("settings.json")), self.engines());
+        let mut all = Vec::new();
+        for (key, name) in [("catalog", "会话第一条消息附记忆和技能的目录"), ("organize", "做完一轮整理记忆和经验")]
+        {
+            let off = self.prefs[format!("builtinHook.{key}")] == false && learn::hook_enabled(key);
+            let now = text(&ours["builtinHooks"], "organizeModel");
+            let model = self.prefs[format!("builtinHook.{key}.model")].as_str().and_then(|id| engines.get(id));
+            let model = model.filter(|id| key == "organize" && !id.is_empty() && *id != now);
+            let about: Vec<&str> = [off.then_some("关掉"), model.map(|_| "用选好的模型")].into_iter().flatten().collect();
+            if !about.is_empty() {
+                let what = What::Builtin(json!({ "key": key, "enabled": off.then_some(false), "model": model }));
+                all.push(One { careful: model.is_some() && !now.is_empty(), ..One::new("setting", key, name, about.join("、"), what) });
+            }
+        }
+        // 不是它就是默认的魔搭
+        let from = json!("huggingFace");
+        if self.prefs["downloadSource"] == from && ours["downloadSource"] != from {
+            all.push(One::new("setting", "downloadSource", "去哪下模型", "Hugging Face".into(), What::Source(from)));
+        }
+        all
     }
 
     fn all(&self) -> Vec<One> {
@@ -150,6 +198,7 @@ impl Friday {
                 ));
             }
         }
+        all.extend(self.switches());
         let settings = self.settings();
         if !settings.is_empty() {
             let mut names: Vec<&str> = SETTINGS.iter().filter(|(key, _)| settings.contains_key(*key)).map(|(_, name)| *name).collect();
@@ -217,13 +266,18 @@ impl Friday {
                 Ok(())
             }
             What::Voiceprint(print) => voiceprint::adopt(print),
+            What::Builtin(params) => learn::set_builtin(params).map_err(|(_, error)| error),
+            What::Source(from) => {
+                crate::update_serve_settings(|settings| drop(settings.insert("downloadSource".into(), from.clone())));
+                Ok(())
+            }
         }
     }
 }
 
 pub fn request(method: &str, params: &Value) -> crate::Reply {
     let dir = |key: &str| Path::new(text(params, key)).to_path_buf();
-    let friday = Friday { data: dir("data"), assistant: dir("assistant") };
+    let friday = Friday { data: dir("data"), assistant: dir("assistant"), prefs: params["prefs"].clone() };
     if !friday.data.is_absolute() || !friday.assistant.is_absolute() {
         return Err((-32602, "缺少参数 data、assistant（Friday 的数据在哪）".into()));
     }

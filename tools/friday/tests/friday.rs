@@ -5938,7 +5938,9 @@ fn the_rest_of_friday_moves_in() {
         "owners": [{ "senderID": "7", "chatKey": "7", "name": "小王" }] });
     put(helper.join("channels.json"), json!({ "channels": [channel] }).to_string());
 
-    let params = json!({ "data": data, "assistant": helper });
+    let prefs = json!({ "voiceMode.patience": 2, "voiceMode.onlyEnrolled": true, "voiceMode.speakNotices": "不对", "voiceMode.echoCancel": false,
+        "builtinHook.organize": false, "builtinHook.organize.model": "E1", "builtinHook.catalog": true, "downloadSource": "huggingFace", "colorTheme": "sage" });
+    let params = json!({ "data": data, "assistant": helper, "prefs": prefs });
     let list = |rig: &mut Rig| rig.client.request("bring.list", params.clone())["items"].as_array().unwrap().clone();
     let found = list(&mut rig);
     let brief: Vec<(&str, &str, &str)> =
@@ -5951,7 +5953,9 @@ fn the_rest_of_friday_moves_in() {
             ("loop", "第 C 件", "每天 9:00"),
             ("script", "count_lines", "数一个文件几行"),
             ("hook", "b", "PreToolUse · run_shell"),
-            ("assistant", "助手的设置", "名字、用的模型、免打扰"),
+            ("setting", "做完一轮整理记忆和经验", "关掉、用选好的模型"),
+            ("setting", "去哪下模型", "Hugging Face"),
+            ("assistant", "助手的设置", "名字、用的模型、免打扰、停多久算说完"),
             ("journal", "2 条", "2026-12-01"),
             ("channel", "Telegram", "Telegram · 认得 1 个主人"),
             ("voiceprint", "你的声纹", "2026-11-01"),
@@ -5964,7 +5968,7 @@ fn the_rest_of_friday_moves_in() {
     let done = rig.client.request("bring.take", take);
     assert_eq!(
         done,
-        json!({ "loop": 2, "script": 1, "hook": 1, "assistant": 1, "journal": 1, "channel": 1, "voiceprint": 1, "failed": ["第 C 件：它那段对话没搬过来"] })
+        json!({ "loop": 2, "script": 1, "hook": 1, "setting": 2, "assistant": 1, "journal": 1, "channel": 1, "voiceprint": 1, "failed": ["第 C 件：它那段对话没搬过来"] })
     );
     let tasks = rig.client.request("loops.list", json!({}))["tasks"].clone();
     let brief: Vec<_> = tasks.as_array().unwrap().iter().map(|task| (task["id"].clone(), task["conversationID"].clone())).collect();
@@ -5981,6 +5985,12 @@ fn the_rest_of_friday_moves_in() {
     let config = &here["state"]["config"];
     assert_eq!((&config["enabled"], &config["name"], &config["brainEngineID"]), (&json!(true), &json!("小助"), &json!("ours")), "{here}");
     assert!(config["textEngineID"].is_null() && config["voice"] == "" && config["以前的"].is_null(), "{config}");
+    assert_eq!((&config["voicePatience"], &config["speakNotices"]), (&json!(2), &json!(true)));
+    let kept: Value = serde_json::from_slice(&std::fs::read(rig.home.join("friday/settings.json")).unwrap()).unwrap();
+    assert_eq!(
+        (&kept["downloadSource"], &kept["builtinHooks"]),
+        (&json!("huggingFace"), &json!({ "organize": false, "organizeModel": "ours" }))
+    );
     let entries: Vec<&Value> =
         here["entries"].as_array().unwrap().iter().filter(|one| one["at"].as_str().unwrap() < "2026-12-02").collect();
     let order: Vec<&str> = entries.iter().map(|one| one["id"].as_str().unwrap()).collect();

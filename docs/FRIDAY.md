@@ -163,6 +163,9 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   它停掉常驻那份和大脑，复制（抄的时候又被改过的再抄，静了 0.2 秒没有变的才算抄完，停不下来就不搬；链接照样建链接，建不了就不搬）、核对、改指向、写到盘上了再删旧的；搬的时候有 `storage.moving`，新起的大脑和网关等着。没搬成的原因在 `storage.get` 的 `error`。
   留在原地的：`~/.edith/bin`（程序，客户端和 ssh 按它找；`keepsPrograms: true` 表示这一版会留）、一个指向新位置的 `uploads` 链接（旧对话里记的附件路径）。
   断电留下的半份（里面有 `.edith-half`）下次能接着往那里搬；搬回默认位置时，跟着数据放的本地模型放回默认缓存。模型文件夹单独选，默认缓存里的能「搬过来」。
+- **从 Friday 搬过来**（`bring.list` / `bring.take`，`src/bring.rs`）：参数是大脑 `import.list` 回的那份 `friday`（`data`、`assistant` 两个目录，`prefs` 它的设置），
+  搬要加 `ids`。回 `{items: [{id, from, kind, name, text, careful}]}`，kind 是 `loop` / `script` / `hook` / `assistant` / `journal` / `channel` / `voiceprint` / `setting`
+  （内置钩子的开关、去哪下模型；和它说话的几样并在 `assistant` 里）。`careful`：这里也改过，界面先不勾。定时任务、聊天工具搬过来先停着。
 - **实时语音**（`voice.*`）：客户端只管麦克风和喇叭（`voice.feed` 进、`voice.audio` 出，16 位 PCM），听写、交给大脑、边写边念、插话都在常驻那份做——
   连本地语音的两条实时 WebSocket（Friday.Powers 的 voice-protocol.md）。说的话交给这台的**助手**（见下面「助手」，助手关着时不能用语音），
   记进助手的日志（来源 `voice`），助手的回复边到边念（「（不说）」不念）。按住说话（`voice.held`）松开前攒着；
