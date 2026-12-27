@@ -7296,6 +7296,7 @@ fn serve() -> Result<(), String> {
     caps::start();
     learn::start();
     assistant::start();
+    rested::start();
     {
         let token = token.clone();
         std::thread::spawn(move || {
@@ -7354,6 +7355,7 @@ fn serve() -> Result<(), String> {
             || powers::busy()
             || models::busy()
             || loops::active()
+            || rested::waiting()
             || voice::active()
             || learn::busy()
             || assistant::enabled()
@@ -13472,6 +13474,93 @@ mod loops {
             let monday = Local.with_ymd_and_hms(2026, 10, 19, 9, 0, 0).unwrap().with_timezone(&Utc);
             assert_eq!(weekly.next_after(saturday), Some(monday));
             assert_eq!(weekly.describe(), "工作日 9:00");
+        }
+    }
+}
+
+// MARK: - 等额度的，到点叫起来
+
+mod rested {
+    //! 停在那儿等额度、那个目录的大脑却没在跑的（电脑重启过、大脑被结束了）：以前要等有人打开那个目录才接着做。
+    //! 现在到点了、或者这家又能用了（别处用成功了、查到充了值），把那个目录的大脑起起来，它自己接着做（edith 的 again.rs、revive.rs）；
+    //! 还是没有额度就由它接着等。有这样的等着，常驻那份闲着也不退。大脑停下时记着哪家的、等到几点（草稿最后一行的 `paused.quota`，
+    //! edith 第 241 步；没记的是旧的大脑，不叫）
+    use super::*;
+
+    static WAITING: AtomicBool = AtomicBool::new(false);
+    /// 同一次等着的最多叫几回、隔多久：起不来、起来了没接着做的（存档对不上），不一直叫
+    const TRIES: u32 = 3;
+    const AGAIN: Duration = Duration::from_secs(600);
+
+    /// 有在等的：常驻那份闲着不退
+    pub fn waiting() -> bool {
+        WAITING.load(Ordering::Relaxed)
+    }
+
+    pub fn start() {
+        std::thread::spawn(|| {
+            let mut called = HashMap::new();
+            // 测试用：隔这么多秒看一次（真用时没有这个变量）
+            let every = std::env::var("EDITH_FRIDAY_RESTED").ok().and_then(|text| text.parse().ok()).unwrap_or(20);
+            // 刚起来：客户端多半正要打开它那个目录，让它先起
+            std::thread::sleep(Duration::from_secs(3));
+            loop {
+                check(&mut called);
+                std::thread::sleep(Duration::from_secs(every));
+            }
+        });
+    }
+
+    /// 能接着做了：到点了，或者用完之后这家又成功过（seen 是 service-usage.json 里的 services）
+    fn due(rests: &Value, seen: &Value, now: chrono::DateTime<chrono::Utc>) -> bool {
+        let time = |value: &Value| Some(chrono::DateTime::parse_from_rfc3339(value.as_str()?).ok()?.to_utc());
+        let seen = &seen[rests["key"].as_str().unwrap_or("")];
+        time(&rests["resumeAt"]).is_some_and(|at| at <= now)
+            || time(&seen["okAt"]).zip(time(&seen["quotaAt"])).is_some_and(|(ok, quota)| ok > quota)
+    }
+
+    /// called：叫过的（哪段、等到几点）→ 几回、上回什么时候
+    fn check(called: &mut HashMap<String, (u32, Instant)>) {
+        let held = assistant::held_over();
+        let seen = read_json_file(&edith_home().join("service-usage.json"))["services"].take();
+        let mut left = false;
+        for one in &held {
+            let workspace = one["workspace"].as_str().unwrap_or("");
+            let team = one["resting"].as_array().into_iter().flatten();
+            for rests in Some(&one["rests"]).filter(|rests| rests.is_object()).into_iter().chain(team) {
+                let key = format!("{} {} {}", one["id"], rests["agent"], rests["resumeAt"]);
+                let (tries, last) = called.get(&key).copied().unwrap_or((0, Instant::now()));
+                if tries >= TRIES || !Path::new(workspace).is_dir() {
+                    continue;
+                }
+                left = true;
+                if !due(rests, &seen, chrono::Utc::now()) || (tries > 0 && last.elapsed() < AGAIN) {
+                    continue;
+                }
+                called.insert(key, (tries + 1, Instant::now()));
+                serve_log("rested", &format!("{workspace} 里有等额度的，到时候了：叫它接着做"));
+                if let Err(error) = serve_brain_for(workspace) {
+                    serve_log("rested", &format!("没叫起来：{error}"));
+                }
+            }
+        }
+        WAITING.store(left, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn due_when_the_time_comes_or_the_service_works_again() {
+            let now = chrono::DateTime::parse_from_rfc3339("2026-12-28T10:00:00Z").unwrap().to_utc();
+            let rests = |at: &str| json!({ "kind": "usage", "resumeAt": at, "key": "https://a|K" });
+            let seen = |ok: &str| json!({ "https://a|K": { "quotaAt": "2026-12-28T09:00:00Z", "okAt": ok } });
+            let (early, late) = (seen("2026-12-28T08:00:00Z"), seen("2026-12-28T09:30:00Z"));
+            assert!(due(&rests("2026-12-28T09:59:59+00:00"), &Value::Null, now));
+            assert!(!due(&rests("2026-12-28T10:30:00+00:00"), &early, now), "没到点，也没恢复");
+            assert!(due(&rests("2026-12-28T10:30:00+00:00"), &late, now), "充了值");
+            assert!(!due(&json!({ "key": "https://b|K" }), &late, now), "别家的");
         }
     }
 }
@@ -34265,6 +34354,11 @@ mod assistant {
             }
         }
 
+        /// 派出去的有几个在等额度
+        fn resting(&self) -> usize {
+            self.team.values().filter(|resting| **resting).count()
+        }
+
         /// 自己停下了，派出去的还有几个没回来
         fn out(&self) -> usize {
             self.team.len().max(self.held as usize)
@@ -34414,7 +34508,7 @@ mod assistant {
             "quota" => "等额度".into(),
             // 它自己说完了，派出去的还没回来
             _ if !track.team.is_empty() => {
-                let resting = track.team.values().filter(|resting| **resting).count();
+                let resting = track.resting();
                 match (track.team.len() - resting, resting) {
                     (busy, 0) => format!("{busy} 个子智能体在干"),
                     (0, resting) => format!("{resting} 个子智能体在等额度"),
@@ -34464,9 +34558,10 @@ mod assistant {
                     "directory": directory, "workingDirectory": track.cwd, "status": track.status, "statusText": status_text(track),
                     "line": line_of(track), "progress": "", "awaited": awaited(track), "dispatched": track.dispatched, "watched": track.watched,
                     "approvals": track.approvals,
-                    // 在用哪个工具：界面照它画图标
-                    // 主智能体停下了、派出去的还在干：几个
+                    // 主智能体停下了、派出去的还在干：几个；里面在等额度的几个（都在等的，界面不画成在跑）
                     "team": track.out(),
+                    "resting": track.resting(),
+                    // 在用哪个工具：界面照它画图标
                     "tool": track.tool.as_ref().filter(|_| track.busy()).map(|tool| tool.2.as_str()).unwrap_or(""),
                 })
             })
@@ -36228,7 +36323,11 @@ mod assistant {
         let waiting = paused.get("waiting")?.as_array()?;
         let id = going.file_stem()?.to_str().filter(|_| input.is_object())?;
         let turn = json!({ "id": input["turn"], "text": input["text"] });
-        Some(json!({ "id": id, "working": true, "waiting": waiting, "quota": waiting.is_empty(), "turn": turn }))
+        let mut held = json!({ "id": id, "working": true, "waiting": waiting, "quota": waiting.is_empty(), "turn": turn });
+        if let Some(rests) = paused.get("quota") {
+            held["rests"] = rests.clone();
+        }
+        Some(held)
     }
 
     /// 它自己那一轮（own）、它派出去的，有没有停在那儿的：见 [`on_hold`]、[`team_on_hold`]
@@ -36239,25 +36338,47 @@ mod assistant {
         }
     }
 
-    fn team_holds(id: &str) -> Option<Vec<Value>> {
+    fn team_holds(id: &str) -> Option<Value> {
         let path = session_file(id)?;
         team_on_hold(&path.ancestors().nth(2)?.join("agents").join(crate::lower(id)))
     }
 
-    /// 派出去的停在那儿的在等什么（等额度的是空的），没有停着的 None：大脑再起来也接着等（edith 第 238 步 revive.rs，
-    /// 各记各的在 agents/<会话>/going 里）
-    fn team_on_hold(agents: &Path) -> Option<Vec<Value>> {
+    /// 派出去的停在那儿的在等什么，没有停着的 None：大脑再起来也接着等（edith 第 238 步 revive.rs，各记各的在 agents/<会话>/going 里）。
+    /// 样子同 sessions.list 里的一段：几个停着、asking 等用户的、resting 等额度的（多带 key：哪家的）
+    fn team_on_hold(agents: &Path) -> Option<Value> {
         let files = std::fs::read_dir(agents.join("going")).ok()?.flatten();
         let last = |text: Vec<u8>| serde_json::from_slice::<Value>(text.trim_ascii_end().rsplit(|byte| *byte == b'\n').next()?).ok();
-        let paused = files.filter_map(|file| last(draft(&file.path()).ok()?)?["paused"]["waiting"].as_array().cloned());
-        paused.reduce(|mut all, more| {
-            all.extend(more);
-            all
-        })
+        let (mut team, mut asking, mut resting) = (0, Vec::new(), Vec::new());
+        for file in files {
+            let Some(paused) = draft(&file.path()).ok().and_then(last).map(|mut line| line["paused"].take()) else { continue };
+            let Some(waiting) = paused["waiting"].as_array() else { continue };
+            team += 1;
+            asking.extend(waiting.iter().cloned());
+            if let Some(mut rests) = Some(paused["quota"].clone()).filter(Value::is_object) {
+                rests["agent"] = json!(file.file_name().to_string_lossy());
+                resting.push(rests);
+            }
+        }
+        (team > 0).then(|| json!({ "id": agents.file_name().unwrap_or_default().to_string_lossy(), "working": false, "more": true, "team": team, "asking": asking, "resting": resting }))
     }
 
-    /// 停在那儿等用户、那个目录的大脑还没起来的
-    fn held_over() -> Vec<Value> {
+    /// 主人的一段在哪个目录；存档没变就不重读（rested 隔一会儿看一次，长的有好几兆）
+    fn workspace_of(id: &str) -> Option<String> {
+        type Known = HashMap<PathBuf, ((SystemTime, u64), Option<String>)>;
+        static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Default::default);
+        let path = session_file(id)?;
+        let meta = path.metadata().ok()?;
+        let stamp = (meta.modified().ok()?, meta.len());
+        if let Some((_, workspace)) = KNOWN.lock().unwrap().get(&path).filter(|known| known.0 == stamp) {
+            return workspace.clone();
+        }
+        let workspace = crate::stored_session(id).map(|session| crate::workspace_key(&session.cwd));
+        KNOWN.lock().unwrap().insert(path, (stamp, workspace.clone()));
+        workspace
+    }
+
+    /// 停在那儿等用户、等额度，那个目录的大脑还没起来的：样子同 sessions.list 里的一段，多带 workspace（哪个目录）
+    pub fn held_over() -> Vec<Value> {
         let alive: Vec<String> = crate::registry().iter().map(|entry| text(entry, "workspace").to_string()).collect();
         let projects = std::fs::read_dir(crate::edith_home().join("projects")).into_iter().flatten().flatten();
         let list = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path());
@@ -36266,16 +36387,11 @@ mod assistant {
                 let own = list(project.path().join("sessions")).filter(|path| path.extension().is_some_and(|kind| kind == "going"));
                 own.chain(list(project.path().join("agents")).filter(|path| path.join("going").is_dir()))
             })
-            .filter(|path| {
-                let session = path.file_stem().and_then(|id| crate::stored_session(&id.to_string_lossy()));
-                session.is_some_and(|session| !alive.contains(&crate::workspace_key(&session.cwd)))
-            })
-            .filter_map(|path| match path.is_dir() {
-                true => {
-                    let (asking, id) = (team_on_hold(&path)?, path.file_name()?.to_str()?);
-                    Some(json!({ "id": id, "working": false, "more": true, "team": 1, "asking": asking }))
-                }
-                false => on_hold(&path),
+            .filter_map(|path| {
+                let workspace = workspace_of(path.file_stem()?.to_str()?).filter(|key| !alive.contains(key))?;
+                let mut held = if path.is_dir() { team_on_hold(&path) } else { on_hold(&path) }?;
+                held["workspace"] = json!(workspace);
+                Some(held)
             })
             .collect()
     }
@@ -36311,10 +36427,7 @@ mod assistant {
             })
             .filter(|id| !holds_on(id, true))
             // 它派出去的停在那儿的：那几件还等着
-            .map(|id| match team_holds(&id) {
-                Some(asking) => json!({ "id": id, "working": false, "team": 1, "asking": asking }),
-                None => json!({ "id": id, "working": false }),
-            })
+            .map(|id| team_holds(&id).unwrap_or_else(|| json!({ "id": id, "working": false })))
             .collect()
     }
 

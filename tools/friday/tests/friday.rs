@@ -5319,6 +5319,7 @@ impl Rig {
             ("EDITH_FRIDAY_TELEGRAM_API", base.as_str()),
             ("EDITH_FRIDAY_CHANNEL_POLL", "1"),
             ("EDITH_FRIDAY_OWN_PATIENCE", "2"),
+            ("EDITH_FRIDAY_RESTED", "1"),
         ];
         let mut client = Client::start_with(&home, &work, &env);
         let hello = client.send("hello", json!({ "protocol": 1 }));
@@ -5559,6 +5560,74 @@ fn a_restarted_board_knows_who_waits_for_quota() {
     assert!(wait_until(20, || words(&mut rig) == "1 个子智能体在等额度"), "{}", words(&mut rig));
     push(&mut rig.resident, SESSION, "t1", "agent", json!({ "id": "a1", "name": "a1", "state": "running" }));
     assert!(wait_until(20, || words(&mut rig) == "1 个子智能体在干，1 个在等额度"), "{}", words(&mut rig));
+}
+
+/// 等额度时大脑没了（电脑重启了）、没人打开那个目录：没到点不叫，恢复了（别处用成功了、充了值）、到点了把大脑叫起来，它自己接着做
+#[cfg(unix)]
+#[test]
+fn a_brain_is_woken_when_the_quota_is_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut rig = Rig::new("friday-rested");
+    let (home, instance) = (rig.home.clone(), rig.home.join("instances/work-1.json"));
+    // 起大脑的程序：记一笔在哪个目录起的，登记上（还是这个假大脑）
+    std::fs::copy(&instance, home.join("ready.json")).unwrap();
+    let program = home.join("no-such-edith");
+    let script =
+        "#!/bin/sh\npwd >> \"$EDITH_HOME/woken\"\ncp \"$EDITH_HOME/ready.json\" \"$EDITH_HOME/instances/work-1.json\"\nexec sleep 40\n";
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let woken = || std::fs::read_to_string(home.join("woken")).unwrap_or_default();
+    let status = |rig: &mut Rig| {
+        // 常驻那份正在重新起来时答不了
+        let asking = rig.client.send("assistant.subscribe", json!({ "count": 1 }));
+        let board = rig.client.reply(asking)["result"]["board"].clone();
+        let entries = board["machines"][0]["entries"].as_array().cloned().unwrap_or_default();
+        let entry = entries.iter().find(|entry| entry["conversationID"] == SESSION.to_uppercase()).cloned().unwrap_or_default();
+        format!("{} {}/{}", entry["statusText"].as_str().unwrap_or(""), entry["resting"], entry["team"])
+    };
+    let after = |minutes: i64| (chrono::Utc::now() + chrono::Duration::minutes(minutes)).to_rfc3339();
+    // 停在那儿等额度：它自己的（own）、派出去的
+    let agents = sessions_dir(&home).with_file_name("agents").join(SESSION).join("going");
+    std::fs::create_dir_all(&agents).unwrap();
+    let own = sessions_dir(&home).join(format!("{SESSION}.going"));
+    let pause = |path: &Path, minutes: i64| {
+        let head = json!({ "about": { "input": { "turn": "t1", "text": "查账" } } });
+        let quota = json!({ "kind": "usage", "resumeAt": after(minutes), "key": "https://a.example/v1|K" });
+        let last = json!({ "paused": { "events": [], "n": 0, "waiting": [], "tries": 0, "quota": quota } });
+        std::fs::write(path, format!("{head}\n{last}\n")).unwrap();
+    };
+    let usage = |ok: i64| {
+        let seen = json!({ "https://a.example/v1|K": { "quotaAt": after(-10), "quotaKind": "usage", "okAt": after(ok) } });
+        std::fs::write(home.join("service-usage.json"), json!({ "services": seen }).to_string()).unwrap();
+    };
+
+    // 派出去的在等，还有一小时：不叫
+    usage(-20);
+    pause(&agents.join("a1"), 60);
+    rig.gone();
+    rig.restart();
+    assert!(wait_until(20, || status(&mut rig) == "1 个子智能体在等额度 1/1"), "{}", status(&mut rig));
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(woken(), "");
+    // 充了值
+    usage(-1);
+    assert!(wait_until(30, || !woken().is_empty()), "恢复了没叫起来");
+    assert_eq!(woken().trim(), common_path(&rig.work));
+    let mut link = rig.brain.accept(60).expect("叫起来了没连上");
+    link.handshake(json!({ "name": "EDITH", "version": "test" }));
+    rig.resident = link;
+
+    // 它自己在等，到点了
+    std::fs::remove_dir_all(&agents).unwrap();
+    usage(-20);
+    std::fs::remove_file(home.join("woken")).unwrap();
+    rig.gone();
+    pause(&own, -1);
+    assert!(wait_until(30, || !woken().is_empty()), "到点了没叫起来");
+    // 叫起来了又没了、还是同一件：不连着叫
+    rig.gone();
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(woken().lines().count(), 1, "{}", woken());
 }
 
 /// 停在那儿等你批准、等你回答时大脑没了（edith 第 235 步：再起来接着等同一件）：不报「中途退出」，卡片、按钮照旧，点了交给新的大脑；
