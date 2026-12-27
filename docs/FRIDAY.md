@@ -227,7 +227,7 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
     approved, entryID?}`）网关转给常驻那份，经那段会话的大脑 `approvals.resolve` 答，**点了之后回执跟着变**（同 Friday 2026-12-05 b0eab754，Friday 仓库
     qt/docs/ASSISTANT.md §1.1；以前网关认出手上那件待确认就答、结果丢掉，按钮一直在）：怎样了写在那条回执的 `data.approval = {state, text, approved}`——
     `resolving`（转达中，不进日志）→ `approved` / `denied`（「已批准」「已拒绝」，进日志）；会话已经不等了按它在会话里怎么结束的写（「已在会话里批准」
-    「已批准（Jack）」「会话停了，没有执行」「会话已经不在等确认了」，`closed`）；没转达到是 `failed`（「没转达到：…」，按钮还在，不进日志）。不论在哪批的
+    「已批准（Jack）」「你另外说了话，先没做」「会话停了，没有执行」「会话已经不在等确认了」，`closed`）；没转达到是 `failed`（「没转达到：…」，按钮还在，不进日志）。不论在哪批的
     （会话里、聊天工具、大脑 `resolve_approval`、助手页）都写上结局：常驻那份记着还没结局的要确认回执（`assistant::Approvals`，启动时读回最近 7 天的），
     大脑报这件不等了（`approval` 事件 `waiting: false`，`approved` 是怎么答的、没有是没人答）按它写，这段会话的确认变了、一轮做完、又开了一轮时按状态板
     核对。回执上另记 `approvalCall` / `approvalAgent`：常驻那份重启过、状态板上没了这件时点的照样交给大脑。日志里改了的条目追加在它那一天的文件里（同 Friday）。

@@ -34288,6 +34288,7 @@ mod assistant {
             None => return ("closed", "会话已经不在等确认了".into()),
             Some("approved") => ("approved", "已批准", "已在会话里批准", "已批准"),
             Some("denied") => ("denied", "已拒绝", "已在会话里拒绝", "已拒绝"),
+            Some("instead") => return ("closed", "你另外说了话，先没做".into()),
             Some(_) => return ("closed", "会话停了，没有执行".into()),
         };
         let words = match by {
@@ -34343,11 +34344,13 @@ mod assistant {
         };
     }
 
-    /// 大脑报这件不再等了（approval 事件 waiting false：approved true / false，没有是没人答、停了）：记下怎么结束的，回执写上结局
-    fn approval_ended(event: &str, approved: Option<bool>) {
-        let outcome = match approved {
+    /// 大脑报这件不再等了（approval 事件 waiting false：approved true / false，instead 是用户没点、另外说了话，都没有是没人答、停了）：
+    /// 记下怎么结束的，回执写上结局
+    fn approval_ended(event: &str, data: &Value) {
+        let outcome = match data["approved"].as_bool() {
             Some(true) => "approved",
             Some(false) => "denied",
+            None if data["instead"] == json!(true) => "instead",
             None => "stopped",
         };
         let mut approvals = approvals();
@@ -35687,7 +35690,7 @@ mod assistant {
                 let event = crate::stable_uuid(&[session, "approval", text(data, "call")]);
                 match data["waiting"] == json!(true) {
                     true => ask_own_approval(session, &event, data),
-                    false => approval_ended(&event, data["approved"].as_bool()),
+                    false => approval_ended(&event, data),
                 }
             }
             on_own_event(turn, kind, data);
@@ -35696,7 +35699,7 @@ mod assistant {
         // 2026-12-05 大脑报一件确认不再等了（waiting false；approved 是怎么答的，没有是没人答、停了）：助手页那条回执写上结局。
         // 在下面认不认这段会话之前（常驻那份重启后没在跟的会话的也算）
         if kind == "approval" && data["waiting"] != json!(true) {
-            approval_ended(&crate::stable_uuid(&[session, "approval", text(data, "call")]), data["approved"].as_bool());
+            approval_ended(&crate::stable_uuid(&[session, "approval", text(data, "call")]), data);
         }
         // 停下来问用户的问完了：在会话里答的、停了的，卡片关掉（在卡片上答的那时已经不挂着了）
         if kind == "question" && data["waiting"] != json!(true) {

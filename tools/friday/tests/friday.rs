@@ -3992,6 +3992,9 @@ fn approval_receipts_follow_the_buttons() {
     let fourth = ask(&mut resident, &mut client, "call_4", "跑命令：make dist");
     ended(&mut resident, "call_4", None);
     assert_eq!(changed(&mut client, &fourth, "closed")["text"], "会话停了，没有执行");
+    let talked = ask(&mut resident, &mut client, "call_6", "跑命令：make clean");
+    push(&mut resident, SESSION, "t1", "approval", json!({ "call": "call_6", "tool": "run_shell", "waiting": false, "instead": true }));
+    assert_eq!(changed(&mut client, &talked, "closed")["text"], "你另外说了话，先没做");
     let fifth = ask(&mut resident, &mut client, "call_5", "跑命令：make install");
     push(&mut resident, SESSION, "t1", "done", json!({ "answer": "停在安装那一步", "stopped": true, "error": null }));
     assert_eq!(changed(&mut client, &fifth, "closed")["text"], "会话已经不在等确认了");
