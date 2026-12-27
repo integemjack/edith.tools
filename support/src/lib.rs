@@ -140,10 +140,17 @@ pub struct Link {
     next: u64,
 }
 
+impl Link {
+    /// 关连接
+    pub fn cut(&self) {
+        let _ = self.writer.shutdown(std::net::Shutdown::Both);
+    }
+}
+
 impl Drop for Link {
     /// 丢掉就关连接（读的线程手里还有一份，不关的话对面看不到断开）
     fn drop(&mut self) {
-        let _ = self.writer.shutdown(std::net::Shutdown::Both);
+        self.cut();
     }
 }
 

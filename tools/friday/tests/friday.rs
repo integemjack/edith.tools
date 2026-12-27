@@ -5458,6 +5458,101 @@ fn the_assistants_own_nods_can_be_given() {
     assert_eq!(became(&mut rig, &fifth, "denied"), "已拒绝");
 }
 
+/// 停在那儿等你批准、等你回答时大脑没了（edith 第 235 步：再起来接着等同一件）：不报「中途退出」，卡片、按钮照旧，点了交给新的大脑；
+/// 常驻那份跟着没了也一样；新的大脑没接着做，才说一声
+#[test]
+fn what_waits_for_you_outlives_the_brain() {
+    let mut rig = Rig::new("friday-outlives");
+    let entry = rig.home.join("instances").join("work-1.json");
+    let going = sessions_dir(&rig.home).join(format!("{SESSION}.going"));
+    let hold = |waiting: &Value| {
+        let head = json!({ "start": 1, "first": 0, "about": { "input": { "turn": "t1", "text": "清一下旧的" } } });
+        let last = json!({ "paused": { "events": [], "n": 3, "waiting": waiting, "batch": { "calls": [], "images": [] }, "tries": 0 } });
+        std::fs::write(&going, format!("{head}\n{last}\n")).unwrap();
+    };
+    let row = |board: &Value| {
+        board["machines"][0]["entries"].as_array().unwrap().iter().find(|e| e["conversationID"] == SESSION.to_uppercase()).unwrap().clone()
+    };
+    // 状态、动静里的几条回执
+    let now = |rig: &mut Rig| -> (String, Vec<Value>) {
+        // 常驻那份正在重新起来时答不了
+        let asking = rig.client.send("assistant.subscribe", json!({ "count": 50 }));
+        let got = rig.client.reply(asking)["result"].clone();
+        if got.is_null() {
+            return Default::default();
+        }
+        let entries = got["entries"].as_array().unwrap().iter().filter(|entry| entry["kind"] == "receipt").cloned().collect();
+        (row(&got["board"])["status"].as_str().unwrap().to_string(), entries)
+    };
+    let gone = |rig: &mut Rig| {
+        std::fs::remove_file(&entry).unwrap();
+        rig.resident.cut();
+        std::thread::sleep(Duration::from_millis(1200));
+    };
+    let back = |rig: &mut Rig, row: Value| {
+        register(&rig.home, &rig.brain, &rig.work);
+        let mut link = rig.brain.accept(60).expect("常驻那份没连上新的大脑");
+        link.handshake(json!({ "name": "EDITH", "version": "test" }));
+        let list = link.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
+        reply(&mut link, &list, json!([row]));
+        rig.resident = link;
+    };
+    let ask = json!({ "call": "call_1", "tool": "run_shell", "summary": "跑命令：rm -rf old", "agent": null, "waiting": true });
+    push(&mut rig.resident, SESSION, "t1", "turn.started", json!({ "text": "清一下旧的", "origin": { "kind": "user" } }));
+    push(&mut rig.resident, SESSION, "t1", "approval", ask.clone());
+    rig.client.event("assistant.entry", |params| params["entry"]["data"]["event"] == "approval");
+    let waiting = json!([{ "type": "approval", "data": ask }]);
+    hold(&waiting);
+    let settled = |receipts: &[Value]| receipts.iter().filter(|entry| entry["data"]["approval"].is_object()).count();
+
+    gone(&mut rig);
+    let (status, receipts) = now(&mut rig);
+    assert_eq!((status.as_str(), receipts.len(), settled(&receipts)), ("approval", 1, 0), "{receipts:?}");
+    // 常驻那份也没了，再起来
+    let resident: Value = serde_json::from_slice(&std::fs::read(rig.home.join("friday").join("serve.json")).unwrap()).unwrap();
+    kill_resident(resident["pid"].as_u64().unwrap());
+    assert!(wait_until(20, || now(&mut rig).0 == "approval"));
+    let (_, receipts) = now(&mut rig);
+    assert_eq!((receipts.len(), settled(&receipts)), (1, 0), "{receipts:?}");
+    let working = json!({ "id": SESSION, "cwd": common_path(&rig.work), "working": true, "waiting": waiting, "turn": { "id": "t1", "text": "清一下旧的" } });
+    // 点了批准：交给起来的那个
+    let click =
+        json!({ "machineID": "local", "eventID": receipts[0]["data"]["approvalEventID"], "approved": true, "entryID": receipts[0]["id"] });
+    register(&rig.home, &rig.brain, &rig.work);
+    let clicking = rig.client.send("assistant.resolveApproval", click);
+    back(&mut rig, working);
+    let resolve = rig.resident.wait_for(60, |message| message["method"] == "approvals.resolve").expect("没交给新的大脑");
+    assert_eq!(resolve["params"]["call"], "call_1");
+    reply(&mut rig.resident, &resolve, json!({ "resolved": true }));
+    rig.client.reply(clicking);
+    push(
+        &mut rig.resident,
+        SESSION,
+        "t1",
+        "approval",
+        json!({ "call": "call_1", "tool": "run_shell", "waiting": false, "approved": true }),
+    );
+    assert!(wait_until(20, || now(&mut rig).0 == "running"));
+
+    // 等你回答的也一样；新的大脑没接着做：说一声，卡片收掉
+    let ask = json!({ "call": "q1", "waiting": true, "questions": [{ "question": "哪种样式", "options": [{ "label": "卡片" }, { "label": "列表" }] }] });
+    push(&mut rig.resident, SESSION, "t1", "question", ask.clone());
+    rig.client.event("assistant.entry", |params| params["entry"]["data"]["question"]["call"] == "q1");
+    hold(&json!([{ "type": "question", "data": ask }]));
+    gone(&mut rig);
+    let (status, receipts) = now(&mut rig);
+    assert_eq!((status.as_str(), receipts.len()), ("question", 2), "{receipts:?}");
+    std::fs::remove_file(&going).unwrap();
+    let idle = json!({ "id": SESSION, "cwd": common_path(&rig.work), "working": false, "waiting": [] });
+    back(&mut rig, idle);
+    assert!(wait_until(20, || now(&mut rig).0 == "error"));
+    let (_, receipts) = now(&mut rig);
+    assert!(receipts.len() == 3 && receipts[2]["text"].as_str().unwrap().contains("EDITH 中途退出了"), "{receipts:?}");
+    let all = rig.client.request("assistant.subscribe", json!({ "count": 50 }))["entries"].clone();
+    let card = all.as_array().unwrap().iter().find(|entry| entry["data"]["question"]["call"] == "q1").unwrap().clone();
+    assert_eq!(card["data"]["question"]["state"], "closed", "{card}");
+}
+
 /// 断线后同一句又交来一遍：只说一遍，命令不做第二遍。记下了、没来得及交给大脑就被重启的：再交一遍，由大脑认
 #[test]
 fn the_same_words_are_said_once() {

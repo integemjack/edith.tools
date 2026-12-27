@@ -6989,6 +6989,11 @@ fn serve_attach(entry: &Value, wait: Duration) -> Result<(), String> {
                     }
                 }
                 brain.hang_up();
+                // 只是这条连接断了（它还在）的不算；重新起的那份地址不一样
+                let gone = !registry().iter().any(|entry| entry["address"] == address);
+                if gone {
+                    assistant::adrift(&brain.workspace);
+                }
                 let mut served = SERVED.lock().unwrap();
                 if served.get(&brain.workspace).is_some_and(|current| Arc::ptr_eq(current, &brain)) {
                     served.remove(&brain.workspace);
@@ -7004,8 +7009,7 @@ fn serve_attach(entry: &Value, wait: Duration) -> Result<(), String> {
                     assistant::brain_gone();
                 }
                 serve_log("brain", &format!("{} 的大脑断开了", brain.workspace));
-                // 只是这条连接断了（它还在）的不算；重新起的那份地址不一样
-                if !registry().iter().any(|entry| entry["address"] == address) {
+                if gone {
                     UNFINISHED.lock().unwrap().retain(|(owner, _), _| *owner != brain.workspace);
                     loops::settle(&brain.workspace, None);
                     assistant::cut_off(&brain.workspace);
@@ -12875,6 +12879,10 @@ mod loops {
         for task in stuck {
             let Some(session) = stored(&task.conversation) else { continue };
             if crate::workspace_key(if session.cwd.is_empty() { continue } else { &session.cwd }) != workspace {
+                continue;
+            }
+            // 停在那儿等用户的：大脑再起来接着做
+            if crate::assistant::holds_on(&session.id) {
                 continue;
             }
             let brains = brains.get_or_insert_with(crate::registry);
@@ -33804,6 +33812,8 @@ mod assistant {
         stalled_told: bool,
         /// 上次跟用户说话之后有结果
         unreported: bool,
+        /// 大脑没了，这一轮停在那儿等用户（或者新的大脑已经起来、还没问过它）：它再起来会接着，连上了再看还在不在做
+        adrift: bool,
     }
 
     impl Track {
@@ -35632,13 +35642,20 @@ mod assistant {
             {
                 with_track(session, |track| track.held = true);
             }
+            // 上一个大脑没了时停在那儿的，这个没接着做
+            if BOARD.lock().unwrap().tracks.get_mut(session).is_some_and(|track| std::mem::take(&mut track.adrift))
+                && one["working"] != json!(true)
+            {
+                tell_cut(session, true);
+            }
             let known = BOARD.lock().unwrap().tracks.get(session).is_some_and(Track::busy);
             if one["working"] != json!(true) || known || crate::stored_session(session).is_none() {
                 continue;
             }
             let words = text(&one["turn"], "text").to_string();
+            let status = if one["quota"] == json!(true) { "quota" } else { "running" };
             with_track(session, |track| {
-                track.status = "running".into();
+                track.status = status.into();
                 track.brief = None;
                 track.by = "user".into();
                 track.started = Some(Instant::now());
@@ -35654,7 +35671,58 @@ mod assistant {
         }
     }
 
-    /// 还挂着卡片、那个目录的大脑却已经不在了的会话：没人在等了。（不收掉的话，在助手页打的下一句会被当成它的回答，白说）
+    /// 正在做的那一轮记着的。Windows 上大脑锁着的别人读不了：刚没了的那个过一会儿才放开，等一等
+    fn draft(going: &Path) -> std::io::Result<Vec<u8>> {
+        let until = Instant::now() + Duration::from_millis(500);
+        loop {
+            match std::fs::read(going) {
+                Err(error) if taken(&error) && Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+                read => return read,
+            }
+        }
+    }
+
+    /// 读不了是因为有大脑锁着（ERROR_LOCK_VIOLATION）
+    fn taken(error: &std::io::Error) -> bool {
+        cfg!(windows) && error.raw_os_error() == Some(33)
+    }
+
+    /// 没有大脑管着的一段，停在那儿等用户（批准、回答、密钥）或者等额度：大脑再起来接着等同一件（edith 第 235 步 again.rs；
+    /// 草稿最后一行记着 paused，开头记着能不能接）。样子同 sessions.list 里的一段
+    fn on_hold(going: &Path) -> Option<Value> {
+        let text = draft(going).ok()?;
+        let text = String::from_utf8_lossy(&text);
+        let line = |line: Option<&str>| line.and_then(|line| serde_json::from_str::<Value>(line).ok()).unwrap_or_default();
+        let (head, last) = (line(text.lines().next()), line(text.lines().next_back()));
+        let (input, paused) = (&head["about"]["input"], last["paused"].as_object()?);
+        let waiting = paused.get("waiting")?.as_array()?;
+        let id = going.file_stem()?.to_str().filter(|_| input.is_object())?;
+        let turn = json!({ "id": input["turn"], "text": input["text"] });
+        Some(json!({ "id": id, "working": true, "waiting": waiting, "quota": waiting.is_empty(), "turn": turn }))
+    }
+
+    /// 见 [`on_hold`]
+    pub fn holds_on(id: &str) -> bool {
+        session_file(id).is_some_and(|path| on_hold(&path.with_extension("going")).is_some())
+    }
+
+    /// 停在那儿等用户、那个目录的大脑还没起来的
+    fn held_over() -> Vec<Value> {
+        let alive: Vec<String> = crate::registry().iter().map(|entry| text(entry, "workspace").to_string()).collect();
+        let projects = std::fs::read_dir(crate::edith_home().join("projects")).into_iter().flatten().flatten();
+        projects
+            .flat_map(|project| std::fs::read_dir(project.path().join("sessions")).into_iter().flatten().flatten())
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|kind| kind == "going"))
+            .filter(|path| {
+                let session = path.file_stem().and_then(|id| crate::stored_session(&id.to_string_lossy()));
+                session.is_some_and(|session| !alive.contains(&crate::workspace_key(&session.cwd)))
+            })
+            .filter_map(|path| on_hold(&path))
+            .collect()
+    }
+
+    /// 还挂着卡片、那个目录的大脑却已经不在了的会话：没人在等了（停在那儿的不算：点了就起大脑接着做）。（不收掉的话，在助手页打的下一句会被当成它的回答，白说）
     pub fn orphans() -> Vec<Value> {
         let mut asking: HashSet<String> = pending_cards()
             .iter()
@@ -35671,6 +35739,7 @@ mod assistant {
         asking
             .into_iter()
             .filter(|id| crate::stored_session(id).is_none_or(|session| !alive.contains(&crate::workspace_key(&session.cwd))))
+            .filter(|id| !holds_on(id))
             .map(|id| json!({ "id": id, "working": false }))
             .collect()
     }
@@ -36639,8 +36708,15 @@ mod assistant {
     const CUT_TURN: &str = "EDITH 中途退出了，这一轮没做完；要接着做，对它说一声「接着做」";
     const CUT_TEAM: &str = "EDITH 中途退出了，派出去的没做完；要接着做，对它说一声「接着做」";
 
+    /// 和这个目录的大脑断开了：它那几段在干的先标上。新的大脑可能这就连上来，先来先看（catch_up）
+    pub fn adrift(workspace: &str) {
+        let mut board = BOARD.lock().unwrap();
+        let there = |track: &&mut Track| track.busy() && crate::workspace_key(&track.cwd) == workspace;
+        board.tracks.values_mut().filter(there).for_each(|track| track.adrift = true);
+    }
+
     /// 这个目录的大脑没了：它那几段做到一半的（派出去的还在干的也算）照出错收尾、出回执。
-    /// 不然一直当它们在跑，几分钟后还错报一句「卡住了」
+    /// 不然一直当它们在跑，几分钟后还错报一句「卡住了」。停在那儿等用户的不算，大脑再起来接着等
     pub fn cut_off(workspace: &str) {
         let cut: Vec<(String, bool)> = {
             let board = BOARD.lock().unwrap();
@@ -36648,11 +36724,16 @@ mod assistant {
             board
                 .tracks
                 .iter()
-                .filter(|(_, track)| (track.busy() || track.out() > 0) && there(track))
+                .filter(|(_, track)| (track.busy() && track.adrift || !track.busy() && track.out() > 0) && there(track))
                 .map(|(id, track)| (id.clone(), track.busy()))
                 .collect()
         };
+        // 新的已经起来了：连上了问它
+        let back = crate::registry().iter().any(|entry| text(entry, "workspace") == workspace);
         for (session, working) in cut {
+            if working && (back || holds_on(&session)) {
+                continue;
+            }
             tell_cut(&session, working);
         }
         // 停下来等着用户的卡片：没人在等了
@@ -36660,7 +36741,10 @@ mod assistant {
     }
 
     fn tell_cut(session: &str, working: bool) {
-        with_track(session, |track| track.team.clear());
+        with_track(session, |track| {
+            track.team.clear();
+            track.adrift = false;
+        });
         on_event(session, "", "done", &json!({ "answer": "", "error": if working { CUT_TURN } else { CUT_TEAM } }));
     }
 
@@ -36688,7 +36772,11 @@ mod assistant {
     /// 上次记着在干活的，是不是半路断了。大脑（draft.rs、ledger.rs）做着时留着 .going / .ledger：没有大脑、或者现在这个是后来才起的，
     /// 就是断了；它已经接进存档、删掉了的，看最后一句之后写没写「EDITH 中途退出」。都没有的是好好做完了、或者还在做
     pub fn was_cut(id: &str, brains: &[Value]) -> bool {
-        let Some(session) = crate::stored_session(id) else { return false };
+        let Some(session) = crate::stored_session(id).filter(|_| !holds_on(id)) else { return false };
+        // 锁着读不了的：有大脑正做着
+        if session_file(id).is_some_and(|path| draft(&path.with_extension("going")).is_err_and(|error| taken(&error))) {
+            return false;
+        }
         let millis = |at: SystemTime| at.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |at| at.as_millis() as i64);
         let left = session_file(id).and_then(|path| {
             let files = ["going", "ledger"].map(|kind| std::fs::metadata(path.with_extension(kind)));
@@ -38358,7 +38446,10 @@ mod assistant {
         crate::channels::apply();
         let mut working = crate::read_json_file(&working_file());
         let before = working.clone();
-        std::thread::spawn(move || tell_leftovers(before));
+        std::thread::spawn(move || {
+            tell_leftovers(before);
+            catch_up(&held_over(), &now_iso());
+        });
         std::thread::spawn(move || {
             let mut last_stall = Instant::now();
             loop {
