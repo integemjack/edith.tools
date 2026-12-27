@@ -90,7 +90,7 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   本地语音那项的 `slow` 是念不过来（装着的看它上次用什么算，没装的看有没有显卡，只看得出 Linux 上的）。
   本地语音的用户音色导入、删（`powers.importVoice` / `deleteVoice`，先 `file.upload`）；`powers.tryVoice {name}` 试听：用那个音色（空 = 默认）
   按助手的语速念一句，声音直接回来（`{pcm, sampleRate}`，16 位单声道），不改设置，网关里不排队。
-- **本地模型**（`models.*`）：模型库是魔搭 / Hugging Face 的缓存布局（和这台的 Friday 桌面端共用），量化档、分片、视觉投影的规则同 llama.cpp；
+- **本地模型**（`models.*`）：模型库是魔搭 / Hugging Face 的缓存布局（和这台的 Friday 桌面端共用），量化档、分片、视觉投影的规则同 llama.cpp；仓库里有 MTP 草稿（`MTP/mtp-*.gguf`）时主模型下完接着下（同 Friday：挑法照 friday-llm 的 draftNear，主模型 + 草稿超过内存 85% 的不下，下不到只记一笔，列出来的大小不含它）；
   从魔搭 / HF 下、强制删。
   `models.search {query, source?}` 按名字搜 GGUF 仓库（回 `{source, models: [{id, source, downloads, kind}]}`，下载次数多的在前、最多 30 个，
   `query` 空着是最热门的）；`models.files {id, source?}` 看一个仓库有哪几档（回 `{id, source, kind, modelType, cannotRun, files: [{quant, sizeBytes, suggested}]}`，`cannotRun` 是本地大模型多半跑不了的原因、能跑和说不准的是空的，本机模型列表里也有；认得的结构在 `src/architectures.txt`，同 Friday 的 `GGUF::supportedArchitectures`，friday-llm 换 llama.cpp 时一起换，
@@ -194,7 +194,7 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   `voice.print {do?}` 回 `{supported, enrolled, here, adapted, text}`：`here` 是在客户端麦克风上登记的，`do` 是 `reset`（恢复成登记时的）或 `clear`（删掉，电话里登记的一起）。
 - **复盘、内置钩子、自我改进**（同 Friday 的 MemoryLearner / BuiltinHooks / PromptEval / PromptImprover）：常驻那份收着全部会话的事件，每一轮记一条
   （用户说的、提示词版本、停止 / 改了重发 / 重试 / 出错这些信号、读过的技能、查到的记忆、调了哪些工具、回答），存在 `~/.edith/friday/learn.json`。
-  - 内置钩子（`hooks.state` 的 `builtin` / `builtinModels`、`hooks.setBuiltin`，默认都开）：「会话第一条消息」附上记忆库和技能的目录，用户的规矩（同 Friday v2.97：用户说的偏好、纠正，带「不许」「不要」这类词，不超过 200 字）不看相关度都带、最新的 12 条排最前、标【必须遵守】，不算这一轮放进去的（UserPromptSubmit 补的上下文，
+  - 内置钩子（`hooks.state` 的 `builtin` / `builtinModels`、`hooks.setBuiltin`，默认都开）：「会话第一条消息」附上记忆库和技能的目录，用户的规矩（同 Friday v2.97：用户说的偏好、纠正，带「不许」「不要」这类词，不超过 200 字）不看相关度都带、最新的 12 条排最前、标【必须遵守】，不算这一轮放进去的；大脑说了系统提示里带着哪几条的（钩子的 `memories`）规矩和常驻的由它带，这里只附别的（UserPromptSubmit 补的上下文，
     界面上不显示）；「一轮结束」这段会话全部做完后，用选的模型（自动：快的）整理——记下 / 改掉 / 忘掉 EDITH 的记忆（`memory.json`，`source: auto:turn`）、
     记经验（同 Friday v2.91 起不再建 / 改技能；以前在 `~/.edith/skills/<名字>/` 自动建的「试用」技能照旧转正或遗忘），没整理成的试 3 次。
   - 整理、判定、评测、改进「自动」挑模型时不挑本机的大模型（`power://`，后台活不该把它拉起来占内存），要用它在设置里选。

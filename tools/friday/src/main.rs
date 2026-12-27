@@ -6806,7 +6806,7 @@ fn serve_brain_message(brain: &Arc<Brain>, message: Value, ready: &mut Option<Se
                 let mut reply = hooks::run(params).reply(event);
                 // 内置钩子「会话第一条消息」：附上记忆库和技能的目录（用户配的钩子拦下了就不用）
                 if event == "UserPromptSubmit" && reply.get("decision").is_none() {
-                    let catalog = learn::catalog(params["session_id"].as_str().unwrap_or(""), params["prompt"].as_str().unwrap_or(""));
+                    let catalog = learn::catalog(params);
                     if !catalog.is_empty() {
                         let context =
                             reply["additionalContext"].as_str().map(|context| format!("{context}\n\n{catalog}")).unwrap_or(catalog);
@@ -10015,6 +10015,35 @@ mod models {
         best.map(|(file, ..)| file)
     }
 
+    /// MTP 草稿（unsloth 仓库 `MTP/` 下的 mtp-<模型>-<量化>.gguf）：friday-llm 自己在模型旁边找到它开投机解码，请求里不用带。
+    /// 挑法照它的 draftNear，下下来的就是它用的那个：主模型同目录、同目录下的 MTP/、上一级的 MTP/ 里 mtp 开头的（分片的不要），
+    /// 几个时按这个先后，都不是取路径最前的
+    fn best_draft(files: &[RemoteFile], model_path: &str) -> Option<RemoteFile> {
+        let folder = |path: &str| path.rsplit_once('/').map_or(String::new(), |(folder, _)| folder.to_string());
+        let join = |folder: &str| if folder.is_empty() { "MTP".to_string() } else { format!("{folder}/MTP") };
+        let here = folder(model_path);
+        let mut folders = vec![here.clone(), join(&here)];
+        if !here.is_empty() {
+            folders.push(join(&folder(&here)));
+        }
+        let mut found: Vec<&RemoteFile> = files
+            .iter()
+            .filter(|file| is_gguf(&file.path) && file_name_of(&file.path).to_lowercase().starts_with("mtp"))
+            .filter(|file| split_info(&file.path).count <= 1 && folders.contains(&folder(&file.path)))
+            .collect();
+        found.sort_by(|a, b| a.path.cmp(&b.path));
+        ["Q8_0", "Q6_K", "Q5_K", "Q5_K_M", "Q4_K", "Q4_K_M", "BF16", "F16"]
+            .iter()
+            .find_map(|quant| found.iter().find(|file| quant_from_file(&file.path) == *quant))
+            .or(found.first())
+            .map(|file| (*file).clone())
+    }
+
+    /// 带不带草稿：friday-llm 只在主模型 + 草稿不超过内存的 85% 时开投机解码，开不了的机器上不下
+    fn wants_draft(selection: &Selection, memory: u64) -> bool {
+        !selection.draft_file.is_empty() && (selection.model_bytes + selection.draft_bytes) as f64 <= 0.85 * memory as f64
+    }
+
     #[derive(Default, Clone)]
     struct Selection {
         model_file: String,
@@ -10023,6 +10052,9 @@ mod models {
         quant: String,
         mmproj_file: String,
         mmproj_bytes: u64,
+        /// 可有可无（有的模型自带 MTP 层）：另下、下不到不算失败，不算进「下完没有」和列出来的大小
+        draft_file: String,
+        draft_bytes: u64,
     }
 
     fn select_file(files: &[RemoteFile], model_path: &str) -> Option<Selection> {
@@ -10039,6 +10071,10 @@ mod models {
         if let Some(mmproj) = best_mmproj(files, &selection.model_file) {
             selection.mmproj_file = mmproj.path;
             selection.mmproj_bytes = mmproj.size;
+        }
+        if let Some(draft) = best_draft(files, &selection.model_file) {
+            selection.draft_file = draft.path;
+            selection.draft_bytes = draft.size;
         }
         Some(selection)
     }
@@ -11089,7 +11125,9 @@ mod models {
             .map(|family| family.components.iter().filter(|component| component_path(component).is_none()).cloned().collect())
             .unwrap_or_default();
         let main_bytes = selection.model_bytes + if family.is_none() { selection.mmproj_bytes } else { 0 };
-        let total = main_bytes + missing.iter().map(|component| component.size).sum::<u64>();
+        let draft = (family.is_none() && wants_draft(&selection, physical_memory())).then_some(&selection.draft_file);
+        let draft_bytes = draft.map_or(0, |_| selection.draft_bytes);
+        let total = main_bytes + draft_bytes + missing.iter().map(|component| component.size).sum::<u64>();
         let mut last = std::time::Instant::now() - Duration::from_secs(1);
         let mut report = |done: u64| {
             if last.elapsed() < Duration::from_millis(200) && done < total {
@@ -11104,7 +11142,15 @@ mod models {
             changed();
         };
         download(source, &repo, &wanted, cancel, &mut |done| report(done))?;
-        let mut base = main_bytes;
+        if let Some(draft) = draft
+            && let Err(error) = download(source, &repo, std::slice::from_ref(draft), cancel, &mut |done| report(main_bytes + done))
+        {
+            if error == powers::CANCELLED {
+                return Err(error);
+            }
+            crate::log(&format!("MTP 草稿没下下来（不影响用）：{repo}/{draft}：{error}"));
+        }
+        let mut base = main_bytes + draft_bytes;
         for component in &missing {
             let wanted = vec![component.file.clone()];
             // 这个源上没有：换另一个源试试（配套文件多半两边都有）
@@ -11592,6 +11638,35 @@ mod models {
             assert!(cannot_run("nobody", "multimodal").contains("nobody"));
             // 没读到的、不是大模型的不说
             assert_eq!((cannot_run("", "text"), cannot_run("wan", "video")), (String::new(), String::new()));
+        }
+
+        /// 和 friday-llm 自己找的那个一样（同 Friday 的自检 ggufDraftSelection）
+        #[test]
+        fn picks_the_draft_next_to_the_model() {
+            let all = files(&[
+                ("UD-IQ2_XXS/Q-UD-IQ2_XXS-00001-of-00002.gguf", 12_000),
+                ("UD-IQ2_XXS/Q-UD-IQ2_XXS-00002-of-00002.gguf", 11_400),
+                ("Q-Q4_K_M.gguf", 21_000),
+                ("mmproj-F16.gguf", 900),
+                ("MTP/mtp-Q-Q4_K.gguf", 1_580),
+                ("MTP/mtp-Q-Q8_0.gguf", 2_010),
+                ("MTP/mtp-Q-BF16.gguf", 3_760),
+                ("MTP/dflash-Q-Q8_0.gguf", 430),
+                ("MTP/README.md", 1),
+            ]);
+            let nested = select(&all, "UD-IQ2_XXS").unwrap();
+            assert_eq!((nested.model_files.len(), nested.draft_file.as_str(), nested.draft_bytes), (2, "MTP/mtp-Q-Q8_0.gguf", 2_010));
+            assert_eq!(select(&all, "").unwrap().draft_file, "MTP/mtp-Q-Q8_0.gguf");
+            // 不单算一档，列出来的大小也不含它
+            assert_eq!(told(&tiers("o/a", &all, None)), [("Q4_K_M", 21_900, true), ("IQ2_XXS", 24_300, false)]);
+            // 别的目录里的它找不到；只有认不出档的取路径最前的
+            let away = files(&[("A/m-Q4_K_M.gguf", 10), ("B/mtp-m-Q8_0.gguf", 2)]);
+            assert_eq!(select(&away, "").unwrap().draft_file, "");
+            let plain = files(&[("m-Q4_K_M.gguf", 10), ("mtp-b.gguf", 2), ("mtp-a.gguf", 2)]);
+            assert_eq!(select(&plain, "").unwrap().draft_file, "mtp-a.gguf");
+            // 放不进内存的机器开不了投机解码：不下
+            assert!(wants_draft(&nested, 30_000) && !wants_draft(&nested, 16_000));
+            assert!(!wants_draft(&select(&away, "").unwrap(), 1_000_000));
         }
 
         #[test]
@@ -30674,8 +30749,10 @@ mod learn {
         });
     }
 
-    /// 内置钩子「会话第一条消息」：这段会话的第一条用户消息时，附上记忆库和技能的目录（回附的话；没有、关着为空）
-    pub fn catalog(session: &str, request: &str) -> String {
+    /// 内置钩子「会话第一条消息」：这段会话的第一条用户消息时，附上记忆库和技能的目录（回附的话；没有、关着为空）。
+    /// params 是 UserPromptSubmit 的字段；`memories`：大脑的系统提示里已经带着的那几条（常驻的、规矩），不再给一遍（旧大脑没有这一项）
+    pub fn catalog(params: &Value) -> String {
+        let (session, request) = (text(params, "session_id"), text(params, "prompt"));
         if !hook_enabled("catalog") || request.trim().is_empty() {
             return String::new();
         }
@@ -30689,12 +30766,12 @@ mod learn {
         let project = project_of(session);
         // 用户的规矩：不看这句话提没提到都带，排最前。不算这一轮放进去的（不记进 used）：
         // 每段对话都带，这段做得好不好和它无关，算进胜负统计是冤枉它
-        let rules = book::rules(&project);
-        let mut full: Vec<Value> = book::pinned(&project);
+        let given = params["memories"].as_array();
+        let (rules, mut full) = if given.is_some() { Default::default() } else { (book::rules(&project), book::pinned(&project)) };
         let mut more = Vec::new();
         let mut full_count = 0;
         for (item, score) in book::scored(request, &project, false, 0.15) {
-            if rules.iter().any(|rule| text(rule, "id") == text(&item, "id")) {
+            if rules.iter().any(|rule| rule["id"] == item["id"]) || given.is_some_and(|given| given.contains(&item["id"])) {
                 continue;
             }
             if full_count < 3 && score >= 0.35 {

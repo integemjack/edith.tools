@@ -116,17 +116,24 @@ impl Client {
         self.next
     }
 
-    fn wait_for(&mut self, seconds: u64, what: &str, mut wanted: impl FnMut(&Value) -> bool) -> Value {
+    fn look_for(&mut self, seconds: u64, mut wanted: impl FnMut(&Value) -> bool) -> Option<Value> {
         if let Some(index) = self.backlog.iter().position(&mut wanted) {
-            return self.backlog.remove(index);
+            return Some(self.backlog.remove(index));
         }
         let deadline = Instant::now() + Duration::from_secs(seconds);
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             match self.messages.recv_timeout(left) {
-                Ok(message) if wanted(&message) => return message,
+                Ok(message) if wanted(&message) => return Some(message),
                 Ok(message) => self.backlog.push(message),
                 Err(_) => break,
             }
+        }
+        None
+    }
+
+    fn wait_for(&mut self, seconds: u64, what: &str, wanted: impl FnMut(&Value) -> bool) -> Value {
+        if let Some(found) = self.look_for(seconds, wanted) {
+            return found;
         }
         let last: Vec<String> = self.backlog.iter().rev().take(3).map(|message| message.to_string().chars().take(600).collect()).collect();
         panic!("等不到 {what}；收到过：{:#?}\n最后几条：{last:#?}", self.backlog.iter().map(|m| m["method"].clone()).collect::<Vec<_>>());
@@ -1403,6 +1410,82 @@ fn plugins_put_there_by_edith_are_joined() {
     assert!(servers()["box-s"].is_null() && !home.join("agents/box").exists());
 }
 
+/// 下大模型时把旁边的 MTP 草稿一起下（friday-llm 自己找得到的那个）；它下不到，模型照样算下好了
+#[test]
+fn models_come_with_their_draft() {
+    use std::io::{Read, Write};
+    let home = scratch("friday-draft");
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    // 假的 Hugging Face：两个仓库的文件一样，o/lost 的草稿取不到
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let site = format!("http://{}", listener.local_addr().unwrap());
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = asked.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().map_while(Result::ok) {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            let _ = reader.read_line(&mut first);
+            let mut line = String::from("x");
+            while !line.trim().is_empty() {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+            let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+            let files = [("m-Q4_K_M.gguf", 9), ("m-Q8_0.gguf", 12), ("MTP/mtp-m-Q8_0.gguf", 4), ("MTP/mtp-m-F16.gguf", 7)];
+            let (status, body) = if path.starts_with("/api/models/") {
+                let list: Vec<Value> = files.iter().map(|(path, size)| json!({ "type": "file", "path": path, "size": size })).collect();
+                ("200 OK", json!(list).to_string())
+            } else {
+                match files.iter().find(|(name, _)| path.ends_with(&format!("/resolve/main/{name}"))) {
+                    Some((name, size)) if !(path.contains("/lost/") && name.contains("mtp")) => ("200 OK", "x".repeat(*size)),
+                    _ => ("404 Not Found", "没有".to_string()),
+                }
+            };
+            seen.lock().unwrap().push(path);
+            let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = stream.write_all((head + &body).as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = stream.read(&mut [0u8; 1]);
+        }
+    });
+    let (hub, other) = (home.join("hub"), home.join("ms"));
+    let mut client = Client::start_with(
+        &home,
+        &work,
+        &[
+            ("EDITH_FRIDAY_HUB_IDLE", "60"),
+            ("HF_ENDPOINT", &site),
+            ("HF_HUB_CACHE", hub.to_str().unwrap()),
+            ("MODELSCOPE_CACHE", other.to_str().unwrap()),
+        ],
+    );
+    client.request("hello", json!({ "protocol": 1 }));
+    let mut fetch = |id: &str| {
+        client.request("models.download", json!({ "id": id, "kind": "text", "source": "huggingFace" }));
+        let at = |name: &str| hub.join(format!("models--o--{}/snapshots/main/{name}", id.split(['/', ':']).nth(1).unwrap()));
+        let state = |client: &mut Client| client.request("models.state", json!({}));
+        assert!(wait_until(60, || at("m-Q4_K_M.gguf").exists() && state(&mut client)["downloads"] == json!([])), "{}", state(&mut client));
+        let state = state(&mut client);
+        let kept: Vec<String> = ["m-Q4_K_M.gguf", "m-Q8_0.gguf", "MTP/mtp-m-Q8_0.gguf", "MTP/mtp-m-F16.gguf"]
+            .iter()
+            .filter(|name| at(name).exists())
+            .map(|name| name.to_string())
+            .collect();
+        (kept, state)
+    };
+    assert_eq!(fetch("o/good:Q4_K_M").0, ["m-Q4_K_M.gguf", "MTP/mtp-m-Q8_0.gguf"]);
+    let (kept, state) = fetch("o/lost:Q4_K_M");
+    assert_eq!(kept, ["m-Q4_K_M.gguf"]);
+    assert!(asked.lock().unwrap().iter().any(|path| path == "/o/lost/resolve/main/MTP/mtp-m-Q8_0.gguf"), "没去下草稿");
+    let local: Vec<&str> = state["local"].as_array().unwrap().iter().filter_map(|model| model["id"].as_str()).collect();
+    assert!(local.contains(&"o/good:Q4_K_M") && local.contains(&"o/lost:Q4_K_M") && local.len() == 2, "{state}");
+}
+
 /// 换数据存放的位置（storage.*）：整个搬走，程序（bin/）留在原地，旧对话里的附件路径还打得开；那里又放进别的东西就不搬、不盖；还能搬回来
 #[test]
 fn storage_moves_there_and_back() {
@@ -1904,6 +1987,17 @@ fn catalog_carries_the_users_rules() {
     // 不算放进去：uses 没动
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(home.join("memory.json")).unwrap()).unwrap();
     assert_eq!(saved["items"][0]["uses"], 0, "{saved}");
+
+    // 大脑说系统提示里带着哪几条了（`memories`）：规矩不再给一遍，说起它也不给；别的照样
+    let mut ask = |id: u64, session: &str, prompt: &str| {
+        let hook = json!({ "hook_event_name": "UserPromptSubmit", "session_id": session, "prompt": prompt, "memories": ["m0001"] });
+        resident.send(json!({ "jsonrpc": "2.0", "id": id, "method": "hook", "params": hook }));
+        let result = resident.wait_for(60, |message| message["id"] == id).expect("钩子没回")["result"].clone();
+        result["additionalContext"].as_str().unwrap_or("").to_string()
+    };
+    assert_eq!(ask(2, "6e1d2b3c-4d5e-4f60-9a0b-1c2d3e4f5a6c", "今天天气怎么样"), "");
+    let about = ask(3, "6e1d2b3c-4d5e-4f60-9a0b-1c2d3e4f5a6d", "提交不要带署名，也不要在用户的 iMac 上跑构建");
+    assert!(about.contains("提交不要带署名") && !about.contains("iMac"), "{about}");
 }
 
 #[test]
@@ -2140,12 +2234,16 @@ fn browser_tabs_live_in_the_resident_part() {
     assert!(client.reply(unknown).get("error").is_none());
     // 用户在客户端里看、操作：画面总会来一张；打字、输入法组字、全选、拿选着的字（密码框里的不给）
     let page = "data:text/html,<title>ready</title><input id=a autofocus><input id=b type=password>";
-    let go = client.send("browser.navigate", json!({ "tab": tab, "url": page }));
-    client.reply(go);
-    // 头一回开网页也慢（Windows arm64 的机器上过了 15 秒）
-    client.event_within(60, "browser", |params| {
-        params["tabs"].as_array().unwrap().iter().any(|item| item["id"] == json!(tab) && item["title"] == "ready")
+    // 头一回开网页也慢（Windows arm64 的机器上过了 15 秒，有一次浏览器 60 秒没动静）：没开出来就再开一次，像人会做的
+    let ready = (0..3).any(|_| {
+        client.request("browser.navigate", json!({ "tab": tab, "url": page }));
+        let opened = |message: &Value| {
+            let tabs = message["params"]["tabs"].as_array().filter(|_| message["method"] == "browser");
+            tabs.is_some_and(|tabs| tabs.iter().any(|item| item["id"] == json!(tab) && item["title"] == "ready"))
+        };
+        client.look_for(25, opened).is_some()
     });
+    assert!(ready, "网页没开出来：{:?}", client.backlog.last());
     client.request("browser.container", json!({ "tab": tab, "width": 640, "height": 480 }));
     client.request("browser.watch", json!({ "tab": tab, "width": 640, "height": 480 }));
     let frame = client.event("browser.frame", |params| params["tab"] == json!(tab));
