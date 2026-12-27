@@ -2039,6 +2039,79 @@ fn jpeg_size(data: &Value) -> (u32, u32) {
     (0, 0)
 }
 
+/// 网页里点下载：下到哪了、存在哪都报；在框里点的、另开一页下的，也算在那一页上；能停下
+fn downloads_from_a_page(client: &mut Client, home: &Path, tab: &str) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().map_while(Result::ok) {
+            std::thread::spawn(move || serve_download(stream));
+        }
+    });
+    client.request("browser.navigate", json!({ "tab": tab, "url": url }));
+    let of_tab = |params: &Value| params["tabs"].as_array().unwrap().iter().find(|item| item["id"] == json!(tab)).cloned();
+    client.event_within(30, "browser", |params| of_tab(params).is_some_and(|item| item["title"] == "files" && item["loading"] == false));
+    let click = |client: &mut Client, y: u32| {
+        client.drain();
+        for kind in ["press", "release"] {
+            client.request(
+                "browser.input",
+                json!({ "tab": tab, "kind": "mouse", "type": kind, "x": 60, "y": y, "button": "left", "clicks": 1 }),
+            );
+        }
+    };
+    for (y, what) in [(20, "这一页"), (70, "另开一页"), (120, "框里")] {
+        let _ = std::fs::remove_file(home.join("downloads").join("报告.csv"));
+        click(client, y);
+        let done = client.event_within(30, "browser.download", |params| params["state"] != "progress")["params"].clone();
+        assert_eq!((&done["state"], &done["tab"], &done["name"]), (&json!("done"), &json!(tab), &json!("报告.csv")), "{what}：{done}");
+        assert_eq!((&done["conversationID"], &done["fraction"]), (&json!(SESSION.to_uppercase()), &json!(1.0)), "{what}：{done}");
+        assert_eq!(std::fs::read(done["path"].as_str().unwrap()).unwrap().len(), 5000, "{what}");
+        // 另开的那一页关掉了，用着的还是这一页
+        assert!(wait_until(10, || client.request("hello", json!({ "protocol": 1 }))["state"]["browser"]["tabs"]
+            .as_array()
+            .is_some_and(|tabs| tabs.len() == 1 && tabs[0]["current"] == true)));
+    }
+    click(client, 220);
+    let half = client.event_within(30, "browser.download", |params| params["fraction"].as_f64().unwrap() > 0.0)["params"].clone();
+    assert!(half["state"] == "progress" && half["fraction"].as_f64().unwrap() < 1.0, "{half}");
+    client.request("browser.cancelDownload", json!({ "id": half["id"] }));
+    let stopped = client.event_within(30, "browser.download", |params| params["state"] != "progress")["params"].clone();
+    assert_eq!((&stopped["state"], &stopped["id"]), (&json!("failed"), &half["id"]));
+}
+
+fn serve_download(mut stream: TcpStream) {
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let _ = reader.read_line(&mut line);
+    while let Ok(1..) = reader.read_line(&mut line)
+        && !line.ends_with("\r\n\r\n")
+    {}
+    let style = "position:absolute;left:0;width:200px;height:40px;background:#ccc";
+    let page = match line.split(' ').nth(1).unwrap_or("") {
+        "/" => format!(
+            "<title>files</title><a href=/f style='{style};top:0'>a</a><a href=/f target=_blank style='{style};top:50px'>b</a>\
+             <iframe src=/in style='position:absolute;left:0;top:100px;width:300px;height:80px;border:0'></iframe>\
+             <a href=/slow style='{style};top:200px'>d</a>"
+        ),
+        "/in" => format!("<body style=margin:0><a href=/f style='{style};top:0'>c</a>"),
+        path => {
+            let (count, wait) = if path == "/slow" { (400, 50) } else { (1, 0) };
+            let head = "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=UTF-8''%E6%8A%A5%E5%91%8A.csv";
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\n{head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", count * 5000);
+            for _ in 0..count {
+                if stream.write_all(&[b'x'; 5000]).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(wait));
+            }
+            return;
+        }
+    };
+    let head = format!("Content-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close", page.len());
+    let _ = write!(stream, "HTTP/1.1 200 OK\r\n{head}\r\n\r\n{page}");
+}
+
 /// 浏览器在常驻的那份里（这台装着 Chrome 时真开一个标签）：标签按会话开、推 browser；没有的标签不理
 #[test]
 fn browser_tabs_live_in_the_resident_part() {
@@ -2114,6 +2187,7 @@ fn browser_tabs_live_in_the_resident_part() {
         std::thread::sleep(Duration::from_millis(500));
     }
     titled(&mut client, "two");
+    downloads_from_a_page(&mut client, &home, &tab);
     // 另一台也看着、网卡住了一直不收：不拖住别人
     let entry: Value = serde_json::from_slice(&std::fs::read(home.join("friday").join("serve.json")).unwrap()).unwrap();
     let mut stuck = TcpStream::connect(entry["address"].as_str().unwrap()).unwrap();
@@ -5963,6 +6037,10 @@ fn loops_can_be_typed_to_the_assistant() {
         .client
         .event("assistant.entry", |params| params["entry"]["kind"] == "assistant" && params["entry"]["text"] == "## 结果\n**CI 是绿的**");
     assert_eq!(shown["params"]["entry"]["source"], "desktop");
+    // 回答先到页上，任务那边随后才记下做完了
+    assert!(wait_until(10, || rig.client.request("loops.list", json!({}))["tasks"][2]["lastResult"]
+        .as_str()
+        .is_some_and(|last| last.contains("CI 是绿的"))));
     let said = told(&mut rig, "/loop");
     assert!(["#1", "#2", "#3", "（3 个）", "上次：结果 CI 是绿的"].iter().all(|part| said.contains(part)), "{said}");
     let said = told(&mut rig, "/loop stop 全部");

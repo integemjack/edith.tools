@@ -7522,9 +7522,13 @@ fn on_hub_message(hub: &Arc<Brain>, message: Value) {
             STATE.lock().unwrap().terminals = message["params"]["terminals"].as_array().cloned().unwrap_or_default();
             event("terminals", terminals_state());
         }
-        // 浏览器：看着的标签的画面、下载（原样转）、标签变了（全部标签）
+        // 浏览器：看着的标签的画面、下载到哪了、标签变了（全部标签）
         Some("browser.frame") => outbox::frame(&message["params"]),
-        Some("browser.download") => event("browser.download", message["params"].clone()),
+        Some("browser.download") => {
+            let mut params = message["params"].clone();
+            params["conversationID"] = json!(upper(params["conversationID"].as_str().unwrap_or("")));
+            event("browser.download", params);
+        }
         // 智能体请用户在浏览器里做件事：客户端弹出那张卡片（会话 id 换成 Friday 的大写）
         Some("browser.handOver") => {
             let mut params = message["params"].clone();
@@ -46449,7 +46453,15 @@ mod browser {
         current: HashMap<String, String>,
         loaded: bool,
         start_error: String,
-        downloads: HashMap<String, (String, String)>,
+        /// 正在下的（Chrome 给的编号）
+        downloads: HashMap<String, Download>,
+    }
+
+    #[derive(Clone)]
+    struct Download {
+        tab: String,
+        session: String,
+        name: String,
     }
 
     struct Browser {
@@ -46808,6 +46820,19 @@ mod browser {
         if title.is_empty() || title == url || title == bare { String::new() } else { title.to_string() }
     }
 
+    /// 下载到哪了：推给客户端（不知道多大的 fraction 是 0，看 received）
+    fn tell_download(id: &str, download: &Download, path: &Path, state: &str, params: &Value) {
+        let (total, received) = (params["totalBytes"].as_f64().unwrap_or(0.0), params["receivedBytes"].as_f64().unwrap_or(0.0));
+        let name = path.file_name().map_or_else(|| download.name.clone(), |name| name.to_string_lossy().into_owned());
+        crate::notify_all_clients(
+            "browser.download",
+            json!({
+                "id": id, "tab": download.tab, "conversationID": download.session, "name": name, "path": path.to_string_lossy(),
+                "state": state, "fraction": if total > 0.0 { received / total } else { 0.0 }, "received": received,
+            }),
+        );
+    }
+
     fn on_event(method: &str, params: &Value, cdp: &str) {
         let text = |value: &Value| value.as_str().unwrap_or("").to_string();
         let mut inner = BROWSER.inner.lock().unwrap();
@@ -46862,7 +46887,12 @@ mod browser {
                 if let Some(index) = inner.tabs.iter().position(|tab| tab.target == target) {
                     let tab = inner.tabs.remove(index);
                     if inner.current.get(&tab.session) == Some(&tab.id) {
-                        inner.current.remove(&tab.session);
+                        // 点下载时网页另开一页、马上又关掉：回到点的那一页
+                        if inner.tabs.iter().any(|other| other.id == tab.opener) {
+                            inner.current.insert(tab.session, tab.opener);
+                        } else {
+                            inner.current.remove(&tab.session);
+                        }
                     }
                     drop(inner);
                     changed();
@@ -46877,39 +46907,43 @@ mod browser {
                 }
                 return;
             }
-            "Browser.downloadWillBegin" | "Browser.downloadProgress" => {
+            // 同一个下载两头都报：网页那头认得出是哪个标签（在内嵌的框里点的也是），浏览器那头的认框架
+            "Page.downloadWillBegin" | "Browser.downloadWillBegin" => {
+                let (guid, frame) = (text(&params["guid"]), text(&params["frameId"]));
+                if inner.downloads.contains_key(&guid) {
+                    return;
+                }
+                let of = |tab: &&Tab| if cdp.is_empty() { tab.frame == frame || tab.target == frame } else { tab.cdp == cdp };
+                let Some(tab) = inner.tabs.iter().find(of) else { return };
+                // 只为了下载另开的那一页马上就没了：算在点的那一页上
+                let bare = tab.title.is_empty() && (["", "about:blank"].contains(&tab.url.as_str()) || params["url"] == tab.url.as_str());
+                let owner = inner.tabs.iter().find(|other| bare && other.id == tab.opener).unwrap_or(tab);
+                let download = Download { tab: owner.id.clone(), session: owner.session.clone(), name: text(&params["suggestedFilename"]) };
+                inner.downloads.insert(guid.clone(), download.clone());
+                drop(inner);
+                tell_download(&guid, &download, &downloads_dir().join(&download.name), "progress", params);
+                return;
+            }
+            "Browser.downloadProgress" => {
                 let guid = text(&params["guid"]);
-                let (tab, name) = if method == "Browser.downloadWillBegin" {
-                    let frame = text(&params["frameId"]);
-                    let Some(owner) = inner.tabs.iter().find(|tab| tab.frame == frame).map(|tab| tab.id.clone()) else { return };
-                    let name = text(&params["suggestedFilename"]);
-                    inner.downloads.insert(guid.clone(), (owner.clone(), name.clone()));
-                    (owner, name)
-                } else {
-                    let Some(known) = inner.downloads.get(&guid).cloned() else { return };
-                    known
-                };
+                let Some(download) = inner.downloads.get(&guid).cloned() else { return };
                 let state = match params["state"].as_str() {
                     Some("completed") => "done",
                     Some("canceled") => "failed",
                     _ => "progress",
                 };
+                let told = params["filePath"].as_str().filter(|path| !path.is_empty());
+                let path = told.map_or_else(|| downloads_dir().join(&download.name), PathBuf::from);
                 if state != "progress" {
                     inner.downloads.remove(&guid);
                 }
                 if state == "done"
-                    && let Some(owner) = inner.tabs.iter_mut().find(|item| item.id == tab)
+                    && let Some(owner) = inner.tabs.iter_mut().find(|item| item.id == download.tab)
                 {
-                    owner.downloads.push(downloads_dir().join(&name).to_string_lossy().into_owned());
+                    owner.downloads.push(path.to_string_lossy().into_owned());
                 }
-                let total = params["totalBytes"].as_f64().unwrap_or(0.0);
-                let fraction = if total > 0.0 { params["receivedBytes"].as_f64().unwrap_or(0.0) / total } else { 0.0 };
-                let path = downloads_dir().join(&name);
                 drop(inner);
-                crate::notify_all_clients(
-                    "browser.download",
-                    json!({ "tab": tab, "name": name, "path": path.to_string_lossy(), "state": state, "fraction": fraction }),
-                );
+                tell_download(&guid, &download, &path, state, params);
                 return;
             }
             _ => {}
@@ -47474,6 +47508,10 @@ mod browser {
 
     /// browser.* 里除了 open、state 的（tab：标签 id；watcher：发请求的连接）
     pub fn request(method: &str, params: &Value, watcher: &str) -> Result<Value, String> {
+        if method == "browser.cancelDownload" {
+            call("Browser.cancelDownload", json!({ "guid": params["id"] }), "")?;
+            return Ok(json!({}));
+        }
         let id = params["tab"].as_str().ok_or("要给 tab")?.to_string();
         let number = |key: &str| params[key].as_f64().unwrap_or(0.0);
         let size = |key: &str, default: u32, top: u32| (params[key].as_u64().unwrap_or(default as u64) as u32).clamp(64, top);
