@@ -189,7 +189,7 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
 - **语音输入**（特性 `dictation`，EDITH 桌面客户端的输入框用；同 Friday 的 Dictation）：`voice.dictate {sampleRate}` 开始，`voice.dictateFeed {pcm}` 送录音
   （base64，16 位单声道），`voice.dictateStop {cancel?}` 说完了 / 不要了；事件 `voice.dictation {active, text, error, online?}`，`text` 是到现在听到的全部。
   连本地语音的实时听写，不念、不交给助手，助手关着也能用；每个客户端一路，本地语音还在启动时录的先攒着。没有能用的本地语音、又有能听录音的在线服务时，
-  `online` 说是哪家：录音要发出去，`voice.dictate` 的 `online: [答应过的几家]` 里有它才用（按停顿断句，说完一句转一句），没有就照旧报没装本地语音。
+  `online` 说是哪家：录音要发出去，`voice.dictate` 的 `online: [答应过的几家]` 里有它才用（按停顿断句；一句还没说完时每多出一秒半以上先转一次，`text` 里就有了，说完整句再转一次换掉它），没有就照旧报没装本地语音。
 - **单独登记声纹**（特性 `voiceprint`，EDITH 桌面客户端的设置用；不要助手开着，不用先开语音模式）：`voice.dictate {sampleRate, enroll: true}` 走上面那条，
   事件多带 `count`（收了几句）、`short`（上一句太短或没算出声纹，没算）、`ready`（本地语音起来了）；够三句存下、`active` 变假，几句不像同一个人的在 `error` 里说。
   `voice.print {do?}` 回 `{supported, enrolled, here, adapted, text}`：`here` 是在客户端麦克风上登记的，`do` 是 `reset`（恢复成登记时的）或 `clear`（删掉，电话里登记的一起）。

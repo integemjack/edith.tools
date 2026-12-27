@@ -27102,6 +27102,7 @@ mod voice {
     //! 取平均存起来（voiceprint）——语音里登记的是客户端麦克风上的那份，电话里登记的另存一份（call）；几句不像同一个人重来一次。
 
     use std::collections::HashMap;
+    use std::sync::atomic::Ordering::Relaxed;
     use std::sync::{LazyLock, Mutex};
     use std::time::{Duration, Instant};
 
@@ -29329,19 +29330,43 @@ mod voice {
             self.top > (self.enough() * 0.6).max(0.003)
         }
 
+        fn worth(&self) -> bool {
+            self.speaking && self.voiced >= 6
+        }
+
+        /// 还在说的这句，比上次认的长了不少（一秒半，长句子要多一半：每次都从句子开头认起）：先认一遍
+        fn so_far(&self, last: usize) -> Option<&[i16]> {
+            let due = self.now.len() >= (last + self.rate as usize * 3 / 2).max(last * 3 / 2);
+            (due && self.worth()).then_some(&self.now)
+        }
+
         /// 正在说的这句到此为止；太短的（碰了一下麦克风）不算
         fn last(&mut self) -> Option<Vec<i16>> {
+            let worth = self.worth();
             let said = std::mem::take(&mut self.now);
-            let worth = self.speaking && self.voiced >= 6;
             (self.speaking, self.loud, self.quiet, self.voiced) = (false, 0, 0, 0);
             worth.then_some(said)
         }
     }
 
-    /// 没有能用的本地语音（没装、关着，或者没有给这种机器的）：一句一句交给在线的听录音服务，说完一句出一句
+    /// 一段录音交给听录音的服务
+    fn hear_online(samples: Vec<i16>, rate: u32, by: &str) -> Result<String, String> {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!("edith-dictation-{}-{}.wav", std::process::id(), COUNT.fetch_add(1, Relaxed)));
+        std::fs::write(&path, crate::capnet::wav(&crate::capnet::Pcm { samples, rate, channels: 1 }))
+            .map_err(|error| format!("录音存不下：{error}"))?;
+        let words = crate::caps::transcribe(&path.to_string_lossy(), by);
+        let _ = std::fs::remove_file(&path);
+        words
+    }
+
+    /// 没有能用的本地语音（没装、关着，或者没有给这种机器的）：一句一句交给在线的听录音服务。
+    /// 还在说的那句隔一会儿也认一遍，字边说边出；说完了再整句认，以这次的为准
     fn listen_online(client: &str, generation: u64, rate: u32, by: &str) -> Result<(), String> {
-        let folder = std::env::temp_dir();
         let mut sentences = Sentences::new(rate);
+        // 说着的那句认到多长了；正在认的是第几句（0 是没有在认）。先认的那遍晚到了、这句已经说完了就不要
+        let mut peeked = 0;
+        let peeking = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         // 一句都没切出来的（说得太轻）：停下时整段交上去
         let (mut heard, mut all) = (0, Vec::new());
         report_dictation(client, generation);
@@ -29362,17 +29387,39 @@ mod voice {
                 }
             }
             for samples in said {
-                heard += 1;
-                let path = folder.join(format!("edith-dictation-{}-{generation}-{heard}.wav", std::process::id()));
-                std::fs::write(&path, crate::capnet::wav(&crate::capnet::Pcm { samples, rate, channels: 1 }))
-                    .map_err(|error| format!("录音存不下：{error}"))?;
-                let words = crate::caps::transcribe(&path.to_string_lossy(), by);
-                let _ = std::fs::remove_file(&path);
-                let words = words?;
-                if with_dictation(client, generation, |dictation| dictation.said.push(words)).is_none() {
+                (heard, peeked) = (heard + 1, 0);
+                let words = hear_online(samples, rate, by)?;
+                let kept = with_dictation(client, generation, |dictation| {
+                    dictation.said.push(words);
+                    dictation.partial.clear();
+                });
+                if kept.is_none() {
                     return Ok(());
                 }
                 report_dictation(client, generation);
+            }
+            if !over
+                && peeking.load(Relaxed) == 0
+                && let Some(now) = sentences.so_far(peeked)
+            {
+                let (samples, client, by, peeking) = (now.to_vec(), client.to_string(), by.to_string(), peeking.clone());
+                peeked = samples.len();
+                peeking.store(heard + 1, Relaxed);
+                std::thread::spawn(move || {
+                    // 没认成的不说：说完了还要整句认，那次不成再说
+                    let words = hear_online(samples, rate, &by).unwrap_or_default();
+                    let fresh = with_dictation(&client, generation, |dictation| {
+                        let still = dictation.said.len() + 1 == peeking.load(Relaxed) && !words.is_empty();
+                        if still {
+                            dictation.partial = words;
+                        }
+                        still
+                    });
+                    peeking.store(0, Relaxed);
+                    if fresh == Some(true) {
+                        report_dictation(&client, generation);
+                    }
+                });
             }
             if over {
                 let nothing = heard == 0 && all.len() >= rate as usize * 2;

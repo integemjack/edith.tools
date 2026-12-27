@@ -5328,7 +5328,7 @@ fn sent(log: &ChatLog, method: &str) -> Vec<Value> {
     log.lock().unwrap().iter().filter(|(name, _)| name == method).map(|(_, body)| body.clone()).collect()
 }
 
-/// 没有本地语音的机器：语音输入可以交给在线的听录音服务（用户答应过那一家才用），说完一句出一句；
+/// 没有本地语音的机器：语音输入可以交给在线的听录音服务（用户答应过那一家才用），边说边出，停顿了那一句定下来；
 /// 聊天工具里发来的语音消息转成字交给助手
 #[test]
 fn listens_with_an_online_service() {
@@ -5387,6 +5387,18 @@ fn listens_with_an_online_service() {
     let words = rig.take_turn("t1");
     assert!(words.contains("第 3 句。") && !words.contains("发来一个"), "{words}");
     rig.finish("t1", "好");
+
+    // 还在说着：不等停顿，先把说了的认一遍；再说长了又认一遍，换掉前面那遍；停顿了整句认，以那次的为准
+    rig.client.request("voice.dictate", json!({ "sampleRate": 16000, "online": [by] }));
+    for (ms, loud, text) in [(400, 0.0, ""), (1700, 0.3, "第 4 句。"), (1700, 0.3, "第 5 句。"), (900, 0.0, "第 6 句。")] {
+        rig.client.request("voice.dictateFeed", sound(ms, loud));
+        if !text.is_empty() {
+            rig.client.event("voice.dictation", |params| params["active"] == true && params["text"] == text);
+        }
+    }
+    rig.client.request("voice.dictateStop", json!({}));
+    let last = rig.client.event("voice.dictation", |params| params["active"] == false)["params"].clone();
+    assert_eq!((last["text"].as_str(), last["error"].as_str(), asked()), (Some("第 6 句。"), Some(""), 6), "{last}");
 }
 
 /// 派出去的还没回来，停下的那一轮不算做完（大脑的 done 带 more）：回执只出一条，改了几个、跑了几条连前面的一起算；定时任务也等到最后才收结果。
