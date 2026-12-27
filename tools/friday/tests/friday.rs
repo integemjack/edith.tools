@@ -3744,8 +3744,14 @@ fn assistant_permission_switches() {
     );
     let asked = client.request("assistant.say", json!({ "text": "/sessions" }))["entry"].clone();
     assert_eq!((asked["text"].as_str(), asked["data"]["command"].as_bool()), (Some("/sessions"), Some(true)));
-    std::thread::sleep(Duration::from_millis(300));
-    let entries = client.request("assistant.subscribe", json!({ "count": 1 }))["entries"].clone();
+    let mut entries = Value::Null;
+    for _ in 0..100 {
+        std::thread::sleep(Duration::from_millis(100));
+        entries = client.request("assistant.subscribe", json!({ "count": 1 }))["entries"].clone();
+        if entries[0]["kind"] == "assistant" {
+            break;
+        }
+    }
     assert!(entries[0]["kind"] == "assistant" && entries[0]["text"].as_str().unwrap_or("").contains("#5d0c"), "{entries}");
     assert!(resident.wait_for(1, |message| message["method"] == "sense").is_none(), "命令交给了大脑");
     // 「/new 要做的事」交给大脑说成要它做什么，记的是打的
@@ -3756,9 +3762,16 @@ fn assistant_permission_switches() {
     finish(&mut resident, "n0");
     // 换替你开的会话怎么做；认不出的不改
     let mut told = |words: &str| {
-        client.request("assistant.say", json!({ "text": words }));
-        std::thread::sleep(Duration::from_millis(300));
-        client.request("assistant.subscribe", json!({ "count": 1 }))["entries"][0]["text"].as_str().unwrap_or("").to_string()
+        let asked = client.request("assistant.say", json!({ "text": words }))["entry"]["id"].clone();
+        // 慢的机器上答得晚：等到问的后面有话了
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(100));
+            let last = client.request("assistant.subscribe", json!({ "count": 1 }))["entries"][0].clone();
+            if last["kind"] == "assistant" && last["id"] != asked {
+                return last["text"].as_str().unwrap_or("").to_string();
+            }
+        }
+        panic!("没答「{words}」")
     };
     assert!(told("/mode 工作流").starts_with("好了"));
     assert!(told("/mode 乱写").starts_with("没认出"));
