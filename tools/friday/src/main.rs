@@ -34234,8 +34234,8 @@ mod assistant {
         commands: i64,
         failed: i64,
         agents: i64,
-        /// 派出去、还在干的子智能体
-        team: HashSet<String>,
+        /// 派出去、还没交回的子智能体；true 是在等额度
+        team: HashMap<String, bool>,
         /// 这一轮做完停下了，派出去的（子智能体、别的会话）还没都回来：接着还有一轮，那一轮做完才算做完（同 Friday 的 deferredBrief）
         held: bool,
         /// 正在跑的工具（标题、摘要、名字；在问用户的没有名字）
@@ -34413,7 +34413,14 @@ mod assistant {
             "error" => "出错".into(),
             "quota" => "等额度".into(),
             // 它自己说完了，派出去的还没回来
-            _ if !track.team.is_empty() => format!("{} 个子智能体在干", track.team.len()),
+            _ if !track.team.is_empty() => {
+                let resting = track.team.values().filter(|resting| **resting).count();
+                match (track.team.len() - resting, resting) {
+                    (busy, 0) => format!("{busy} 个子智能体在干"),
+                    (0, resting) => format!("{resting} 个子智能体在等额度"),
+                    (busy, resting) => format!("{busy} 个子智能体在干，{resting} 个在等额度"),
+                }
+            }
             _ if track.held => "等派出去的回来".into(),
             _ => track.brief.as_ref().map(|brief| label(text(brief, "status")).to_string()).unwrap_or_else(|| "空闲".into()),
         }
@@ -36160,6 +36167,17 @@ mod assistant {
                     track.approvals.extend(asking.iter().map(|item| approval_of(session, &item["data"])));
                 });
             }
+            // 派出去的在等额度的（没写的是旧的大脑）。别的还在干的，一动就知道
+            if let Some(resting) = one["resting"].as_array().filter(|_| crate::stored_session(session).is_some()) {
+                let now: HashSet<&str> = resting.iter().map(|item| text(item, "agent")).collect();
+                let had = |track: &Track| now == track.team.iter().filter(|(_, resting)| **resting).map(|(id, _)| id.as_str()).collect();
+                if !BOARD.lock().unwrap().tracks.get(session).map_or(now.is_empty(), had) {
+                    with_track(session, |track| {
+                        track.team.values_mut().for_each(|resting| *resting = false);
+                        track.team.extend(now.iter().map(|id| (id.to_string(), true)));
+                    });
+                }
+            }
             let known = BOARD.lock().unwrap().tracks.get(session).is_some_and(Track::busy);
             if one["working"] == json!(true) && !known && crate::stored_session(session).is_some() {
                 let words = text(&one["turn"], "text").to_string();
@@ -36447,14 +36465,13 @@ mod assistant {
             // 子智能体开始、交回（它每用一个工具也报一次，没变的不动状态板）
             "agent" => {
                 let id = text(data, "id");
-                let on = matches!(text(data, "state"), "running" | "waiting");
-                if BOARD.lock().unwrap().tracks.get(session).is_some_and(|track| track.team.contains(id) != on) {
+                let now = matches!(text(data, "state"), "running" | "waiting").then(|| data["activity"]["kind"] == "quota");
+                if BOARD.lock().unwrap().tracks.get(session).is_some_and(|track| track.team.get(id).copied() != now) {
                     with_track(session, |track| {
-                        if on {
-                            track.team.insert(id.to_string());
-                        } else {
-                            track.team.remove(id);
-                        }
+                        match now {
+                            Some(resting) => track.team.insert(id.to_string(), resting),
+                            None => track.team.remove(id),
+                        };
                     });
                 }
             }

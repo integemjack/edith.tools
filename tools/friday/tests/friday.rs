@@ -4379,6 +4379,18 @@ fn quota_waits_show_on_the_board() {
     push(&mut resident, SESSION, "t1", "agent", agent("a2", "waiting"));
     push(&mut resident, SESSION, "t1", "done", json!({ "answer": "派好了，等它们回来", "stopped": false, "error": null }));
     assert_eq!(status(&mut client, "idle"), "2 个子智能体在干");
+    // 派出去的在等额度（edith.build 第 240 步）：也写着；等到了又是在干
+    let rests = |id: &str| {
+        let mut data = agent(id, "running");
+        data["activity"] = json!({ "kind": "quota", "of": "usage", "resumeAt": "2026-11-26T09:14:00Z" });
+        data
+    };
+    push(&mut resident, SESSION, "t1", "agent", rests("a1"));
+    assert_eq!(status(&mut client, "idle"), "1 个子智能体在干，1 个在等额度");
+    push(&mut resident, SESSION, "t1", "agent", rests("a2"));
+    assert_eq!(status(&mut client, "idle"), "2 个子智能体在等额度");
+    push(&mut resident, SESSION, "t1", "agent", agent("a1", "running"));
+    assert_eq!(status(&mut client, "idle"), "1 个子智能体在干，1 个在等额度");
     push(&mut resident, SESSION, "t1", "agent", agent("a1", "done"));
     push(&mut resident, SESSION, "t1", "agent", agent("a2", "failed"));
     let team = |params: &Value| {
@@ -5515,6 +5527,38 @@ fn the_assistants_own_nods_can_be_given() {
     assert_eq!((resolve["params"]["call"].as_str(), resolve["params"]["decision"].as_str()), (Some("call_5"), Some("deny")));
     reply(&mut there, &resolve, json!({ "resolved": true }));
     assert_eq!(became(&mut rig, &fifth, "denied"), "已拒绝");
+}
+
+/// 助手的后台程序重启了、重新连上大脑：派出去的在等额度的，状态板照样写着；大脑重启了也是
+#[test]
+fn a_restarted_board_knows_who_waits_for_quota() {
+    let mut rig = Rig::new("friday-helpers-rest");
+    let words = |rig: &mut Rig| {
+        let board = rig.client.request("assistant.subscribe", json!({ "count": 1 }))["board"].clone();
+        let entries = board["machines"][0]["entries"].as_array().unwrap().clone();
+        let entry = entries.iter().find(|entry| entry["conversationID"] == SESSION.to_uppercase()).cloned().unwrap_or_default();
+        entry["statusText"].as_str().unwrap_or("").to_string()
+    };
+    let row = |who: &[&str]| {
+        let resting: Vec<Value> =
+            who.iter().map(|id| json!({ "agent": id, "kind": "usage", "resumeAt": "2026-12-28T09:14:00Z" })).collect();
+        json!({ "id": SESSION, "cwd": common_path(&rig.work), "working": false, "more": true, "team": 2, "asking": [], "resting": resting })
+    };
+    let (both, one) = (row(&["a1", "a2"]), row(&["a2"]));
+    rig.restart();
+    register(&rig.home, &rig.brain, &rig.work);
+    rig.back(both);
+    assert!(wait_until(20, || words(&mut rig) == "2 个子智能体在等额度"), "{}", words(&mut rig));
+    // 停在那儿等额度的记着：不算断在半路
+    let going = sessions_dir(&rig.home).with_file_name("agents").join(SESSION).join("going");
+    std::fs::create_dir_all(&going).unwrap();
+    let last = json!({ "paused": { "events": [], "n": 0, "waiting": [], "tries": 0 } });
+    std::fs::write(going.join("a2"), format!("{{}}\n{last}\n")).unwrap();
+    rig.gone();
+    rig.back(one);
+    assert!(wait_until(20, || words(&mut rig) == "1 个子智能体在等额度"), "{}", words(&mut rig));
+    push(&mut rig.resident, SESSION, "t1", "agent", json!({ "id": "a1", "name": "a1", "state": "running" }));
+    assert!(wait_until(20, || words(&mut rig) == "1 个子智能体在干，1 个在等额度"), "{}", words(&mut rig));
 }
 
 /// 停在那儿等你批准、等你回答时大脑没了（edith 第 235 步：再起来接着等同一件）：不报「中途退出」，卡片、按钮照旧，点了交给新的大脑；
