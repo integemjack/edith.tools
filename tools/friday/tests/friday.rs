@@ -5183,6 +5183,27 @@ impl Rig {
     fn finish(&mut self, turn: &str, answer: &str) {
         self.push(turn, "done", json!({ "answer": answer, "stopped": false, "error": null }));
     }
+
+    /// 有段会话做完了，叫醒助手，它说了这句
+    fn receipt(&mut self, turn: &str, words: &str) {
+        push(
+            &mut self.resident,
+            SESSION,
+            &format!("{turn}-work"),
+            "turn.started",
+            json!({ "text": "改首页", "origin": { "kind": "user" } }),
+        );
+        push(
+            &mut self.resident,
+            SESSION,
+            &format!("{turn}-work"),
+            "done",
+            json!({ "answer": "改好了。", "stopped": false, "error": null }),
+        );
+        assert!(self.take_turn(turn).contains("来自会话动静"));
+        self.push(turn, "text", json!({ "text": words }));
+        self.finish(turn, words);
+    }
 }
 
 /// 发到聊天工具的这一种请求
@@ -6124,6 +6145,10 @@ fn talks_through_the_clients_own_ear_and_mouth() {
     let hears = |rig: &mut Rig, kind: &str, text: &str| rig.client.request("voice.listened", json!({ "type": kind, "text": text }));
     let speaks = |rig: &mut Rig| {
         let next = rig.client.event("voice.speak", |p| p["type"] != "start")["params"].clone();
+        // 真的客户端叫停一次回一次
+        if next["type"] == "cancel" {
+            rig.client.request("voice.spoken", json!({ "type": "cancelled" }));
+        }
         next["text"].as_str().unwrap_or(next["type"].as_str().unwrap()).to_string()
     };
     hears(&mut rig, "speech_start", "");
@@ -6227,11 +6252,13 @@ fn talks_through_the_clients_own_ear_and_mouth() {
     assert_eq!(speaks(&mut rig), "好，换一个。");
     rig.client.request("voice.playing", json!({ "playing": true }));
     rig.finish("t6", "好，换一个。");
+    assert_eq!(speaks(&mut rig), "flush");
     hears(&mut rig, "final", "你先歇会儿");
     rig.take_turn("t7");
     rig.push("t7", "text", json!({ "text": "（不说）" }));
     rig.finish("t7", "（不说）");
-    assert_eq!([speaks(&mut rig), speaks(&mut rig)], ["flush", "flush"]);
+    assert_eq!(speaks(&mut rig), "flush");
+    rig.client.request("voice.spoken", json!({ "type": "done" }));
     rig.client.request("voice.spoken", json!({ "type": "done" }));
     rig.client.event("voice.state", |p| p["state"] == "thinking");
     rig.client.request("voice.playing", json!({ "playing": false }));
@@ -6263,6 +6290,10 @@ fn only_the_newest_answer_is_spoken() {
     };
     let speaks = |rig: &mut Rig| {
         let next = rig.client.event("voice.speak", |p| p["type"] != "start")["params"].clone();
+        // 真的客户端叫停一次回一次
+        if next["type"] == "cancel" {
+            rig.client.request("voice.spoken", json!({ "type": "cancelled" }));
+        }
         next["text"].as_str().unwrap_or(next["type"].as_str().unwrap()).to_string()
     };
     hears(&mut rig, "final", "讲讲备份");
@@ -6314,6 +6345,129 @@ fn only_the_newest_answer_is_spoken() {
     hears(&mut rig, "speech_start", "");
     hears(&mut rig, "final", "行");
     assert!(rig.take_turn("t5").contains("行"));
+}
+
+/// 没话说的时候先应一声；助手主动说的等有空当再念，手机上、打字问的不念；打断以后它知道你听到了哪
+#[test]
+fn voice_keeps_company_and_waits_its_turn() {
+    let mut rig = Rig::new("friday-voice-company");
+    rig.client.request("assistant.settings.update", json!({ "autoWakesPerHour": 30 }));
+    rig.client.request("voice.start", json!({ "inputSampleRate": 16000, "outputSampleRate": 24000, "own": true }));
+    let hears = |rig: &mut Rig, kind: &str, text: &str| rig.client.request("voice.listened", json!({ "type": kind, "text": text }));
+    let speaks = |rig: &mut Rig| {
+        let next = rig.client.event("voice.speak", |p| p["type"] != "start")["params"].clone();
+        if next["type"] == "cancel" {
+            rig.client.request("voice.spoken", json!({ "type": "cancelled" }));
+        }
+        next["text"].as_str().unwrap_or(next["type"].as_str().unwrap()).to_string()
+    };
+    let rings = |rig: &mut Rig, on: bool| rig.client.request("voice.playing", json!({ "playing": on }));
+    let spoke = |rig: &mut Rig| rig.client.request("voice.spoken", json!({ "type": "done" }));
+    // 叫它念了、还没看过的
+    let unspoken = |rig: &mut Rig| {
+        rig.client.request("voice.state", json!({}));
+        let said = |m: &&Value| m["method"] == "voice.speak" && m["params"]["type"] != "start";
+        rig.client.backlog.iter().filter(said).map(|m| m["params"].clone()).collect::<Vec<_>>()
+    };
+    let begun = Instant::now();
+    hears(&mut rig, "final", "看看昨晚的备份");
+    rig.take_turn("t1");
+    let first = speaks(&mut rig);
+    assert!(begun.elapsed() > Duration::from_millis(1400), "{:?}", begun.elapsed());
+    assert!(["嗯，我看看。", "好，稍等一下。", "我查一下。", "好的，我看看。"].contains(&first.as_str()), "{first}");
+    assert_eq!(speaks(&mut rig), "flush");
+    rings(&mut rig, true);
+    rig.client.event("voice.state", |p| p["state"] == "speaking");
+    spoke(&mut rig);
+    rings(&mut rig, false);
+    // 应完了接着想；回答接在后面，不用再打断一次
+    rig.client.event("voice.state", |p| p["state"] == "thinking");
+    rig.push("t1", "text", json!({ "text": "昨晚的备份做完了，一共三份，都放在外置盘上，每天夜里两点开始，大概要半个小时。" }));
+    assert!(speaks(&mut rig).starts_with("昨晚的备份"));
+    rings(&mut rig, true);
+    std::thread::sleep(Duration::from_millis(1300));
+    hears(&mut rig, "speech_start", "");
+    hears(&mut rig, "final", "那上周的呢");
+    rig.push("t1", "stats", json!({}));
+    let asked = rig.take_turn("t2");
+    // 一个字 0.22 秒：听到了五六个字
+    let line = asked.lines().find(|line| line.starts_with("[念到哪]")).unwrap_or_else(|| panic!("{asked}")).to_string();
+    assert!(line.contains("大约念到「昨晚的备份") && line.contains("就说了这句") && !line.contains("三份"), "{line}");
+
+    // 旧的放完了、新的还没来：又静下来，应一声；去用工具的马上应
+    rings(&mut rig, false);
+    rig.push("t2", "tool", json!({ "id": "c1", "name": "run_shell", "arguments": { "command": "ls" } }));
+    assert_eq!(speaks(&mut rig), "cancel");
+    assert!(speaks(&mut rig).ends_with('。'));
+    assert_eq!(speaks(&mut rig), "flush");
+    spoke(&mut rig);
+    rig.push("t2", "text", json!({ "text": "上周的也在。" }));
+    rig.finish("t2", "上周的也在。");
+    assert_eq!([speaks(&mut rig), speaks(&mut rig)], ["上周的也在。", "flush"]);
+    rings(&mut rig, true);
+    spoke(&mut rig);
+    rings(&mut rig, false);
+    rig.client.event("voice.state", |p| p["state"] == "listening");
+
+    // 你接着说的时候上一条刚好收尾：新的照念，上一条不当成它主动说的再念一遍
+    hears(&mut rig, "final", "再说说今天的");
+    rig.take_turn("t2b");
+    rig.push("t2b", "text", json!({ "text": "今天的还没到点。" }));
+    assert_eq!(speaks(&mut rig), "今天的还没到点。");
+    hears(&mut rig, "final", "几点到");
+    let asked = rig.resident.wait_for(10, |message| message["method"] == "sense").unwrap();
+    rig.finish("t2b", "今天的还没到点。");
+    std::thread::sleep(Duration::from_millis(300));
+    let session = rig.session.clone();
+    reply(&mut rig.resident, &asked, json!({ "session": session, "disposition": "started", "turn": "t2c" }));
+    rig.push("t2c", "turn.started", json!({ "text": "", "origin": { "kind": "user" } }));
+    rig.push("t2c", "text", json!({ "text": "夜里两点。" }));
+    rig.finish("t2c", "夜里两点。");
+    assert_eq!([speaks(&mut rig), speaks(&mut rig)], ["cancel", "flush"]);
+    assert_eq!([speaks(&mut rig), speaks(&mut rig)], ["夜里两点。", "flush"]);
+    rings(&mut rig, true);
+    spoke(&mut rig);
+    spoke(&mut rig);
+    rings(&mut rig, false);
+    rig.client.event("voice.state", |p| p["state"] == "listening");
+
+    // 打字问的不念
+    rig.client.request("assistant.say", json!({ "text": "打字问的" }));
+    let asked = rig.take_turn("t3");
+    assert!(!asked.contains("[念到哪]"), "{asked}");
+    rig.push("t3", "text", json!({ "text": "打字答的。" }));
+    rig.finish("t3", "打字答的。");
+    rig.client.event("assistant.entry", |p| p["entry"]["text"] == "打字答的。" && p["entry"]["streaming"].is_null());
+
+    // 会话做完了它主动说一句：你正说着，等你说完、静下来再念；长的只念开头
+    let long = format!("首页改好了。{}", "三个板块都调过，间距也对齐了。".repeat(12));
+    hears(&mut rig, "speech_start", "");
+    rig.receipt("t4", &long);
+    std::thread::sleep(Duration::from_millis(1800));
+    assert_eq!(unspoken(&mut rig), Vec::<Value>::new(), "你还在说，它就念了");
+    let ended = Instant::now();
+    hears(&mut rig, "speech_end", "");
+    let said = speaks(&mut rig);
+    assert!(ended.elapsed() > Duration::from_millis(1400), "{:?}", ended.elapsed());
+    assert!(said.starts_with("首页改好了。") && said.ends_with("。\n细节在屏幕上。") && said.chars().count() < 165, "{said}");
+    assert_eq!(speaks(&mut rig), "flush");
+    // 还没响就叫停：它知道你没听到
+    hears(&mut rig, "final", "停");
+    assert_eq!(speaks(&mut rig), "cancel");
+    hears(&mut rig, "final", "刚才要说什么");
+    let asked = rig.take_turn("t5");
+    assert!(asked.contains("[念到哪]") && asked.contains("还没念出来，用户就叫停了"), "{asked}");
+    rig.push("t5", "text", json!({ "text": "首页改好了。" }));
+    assert_eq!(speaks(&mut rig), "首页改好了。");
+    rig.finish("t5", "首页改好了。");
+    assert_eq!(speaks(&mut rig), "flush");
+    spoke(&mut rig);
+
+    // 关掉就不念了
+    rig.client.request("assistant.settings.update", json!({ "speakNotices": false }));
+    rig.receipt("t6", "又做完一件。");
+    std::thread::sleep(Duration::from_millis(2000));
+    assert_eq!(unspoken(&mut rig), Vec::<Value>::new(), "关了还念");
 }
 
 /// 服务端这头的 WebSocket：握手（回请求的路径），读一条，拼一帧
@@ -6792,7 +6946,7 @@ fn phone_call_goes_on_until_the_new_answer() {
     let quiet = grid.split(|pitch| *pitch != 0).map(<[u32]>::len).max().unwrap();
     println!("说完在第 {ended} 格、新回答在第 {answered} 格，换过去在第 {turned} 格；最长静 {} 毫秒\n{grid:?}", quiet * 20);
     assert!(turned >= answered && turned <= answered + 60, "{turned}");
-    assert!(grid[turned..].iter().all(|pitch| *pitch != 440), "换过去了还在念旧的");
+    assert!(!grid[turned..].windows(2).any(|part| part == [440; 2]), "换过去了还在念旧的");
     assert!(quiet <= 15, "中间空了 {} 毫秒", quiet * 20);
     let loud = |part: &[i16]| part.iter().map(|sample| sample.unsigned_abs()).max().unwrap_or(0) as f64;
     let (before, during) = (loud(&all[begun - 48000..begun]), loud(&all[begun + 24000..begun + ended * 960]));

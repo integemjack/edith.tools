@@ -358,6 +358,13 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
     不到 1.5 秒的放宽 0.15），通话里松一档。助手在说 / 在想时不到两个实在的字（附和、杂音）不交；只听出一个字母的不交。说完一句等多久（`voicePatience` 0–2）
     是听写的断句静音（0.3 / 0.45 / 0.8 秒）。这三项客户端用 `settings.update` 推过来（网关转给这台的助手）。登记：助手的 `voiceprint` 工具（`enroll`）——
     正在语音或电话里时，接下来说的三句（每句 1.5 秒以上）不交给助手，取平均存起来，几句不像同一个人就不存；`status` / `reset`（去掉自动更新和临时的）/ `clear`。
+  - **没话说时先应一声、主动说的等空当、被打断了知道念到哪**（同 Friday 的 VoiceMode / BargeIn；语音模式和通话都管）：
+    - 交出去以后静了 1.5 秒还没有回答（或者它还没说话就去用工具），先念一句短的（「嗯，我看看。」这类，轮着来），再静 10 秒念「还在弄，稍等。」，
+      就这两声；不进日志，回答接在后面。随身的电话里不应（不一定是跟它说的）。
+    - 只念回答你在这一路说的：页面上打字问的、聊天工具里问的不念。会话做完了这类助手主动说的（`speakNotices`，默认开）等空当——
+      它没在念、没在想，你没在说，都静了 1.5 秒——再念，最多 150 字（截到句末，加一句「细节在屏幕上」/「细节在聊天里」），等了 120 秒的不念了。
+      电话里只念按推送规则该推的。
+    - 念到一半你说了下一句、或叫了停：按放了多久估出念到哪，附在下一句后面给助手（`[念到哪] 你上一条回复……大约念到「…」`），只附一次；只剩三四个字的不提。
   - **别人的话只记下来、电话里登记声纹**（同 Friday 2026-11-24，Friday 仓库 qt/docs/ASSISTANT.md §16.3.1–16.3.2）：
     - 认出不是你的那句照旧不交、不打断，说明改成「旁边的人说（不像你的声音：相似度 0.12，要到 0.45）：…」，`data.overheard` 是那句话
       （没有实在的字的照旧是「没交给助手（…）」）；常驻那份把它攒着，**你下次说话时附在那句话后面给助手**：
@@ -501,6 +508,7 @@ cp edith ~/.friday-server/bin/                            # 或者 edith 在 PAT
 | 助手的聊天工具 | `assistant.channels.list` / `add` / `update` / `remove` / `removeOwner` / `removeGroup` / `bindCode`、`assistant.channels` 事件 |
 | 助手的通话（SChat 渠道的语音 / 视频电话、P2P 文字、远程工作通道） | 渠道列表的 `calls` / `callsReady`、`options.calls`；设置的 `answerCalls` / `callPolicy` / `quietStart` / `quietEnd` |
 | 客户端设备（特性 `clientDevices`） | hello 的 `features` / `clientDevices.kinds`、`device.*` 反向请求（id `"s:N"`）和通知、工作通道上的 `friday-serial:` / `friday-tcp:` 通道 |
+| 说话时念什么 | `assistant.settings.update` 的 `speakNotices`（没有这一项的是旧的，主动说的来了就念） |
 | 只听你的声音（声纹） | `settings.update` 的 `voiceOnlyEnrolled` / `voiceprintStrictness` / `voicePatience`、`assistant.voice.confirm`、`voice.state` 的 `filtering` |
 
 还不行的（回 `-32601` 没有，或错误 `4` 说明原因；`server.features` 不报，客户端就不显示）：

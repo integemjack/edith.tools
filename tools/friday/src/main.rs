@@ -6733,7 +6733,7 @@ const CATCH_UP: &str = "catch-up";
 /// 一段会话的事件交给助手（它自己的记下来、发到聊天工具，别人的看动静）和语音
 fn tell_session(session: &str, turn: &str, kind: &str, data: &Value) {
     assistant::on_event(session, turn, kind, data);
-    if matches!(kind, "turn.started" | "text" | "stats" | "done") {
+    if matches!(kind, "turn.started" | "text" | "tool" | "stats" | "done") {
         voice::on_event(session, turn, kind, data);
     }
 }
@@ -27182,6 +27182,63 @@ mod voice {
     /// 上一路学到的合成快慢，下一路接着用
     static PACE: LazyLock<Mutex<Pace>> = LazyLock::new(|| Mutex::new(Pace::new(24000)));
 
+    /// 正念的这条：交给它念的字、前面垫的那句占几个字、响了多久
+    #[derive(Default)]
+    struct Telling {
+        text: String,
+        lead: usize,
+        rung: Duration,
+        since: Option<Instant>,
+    }
+
+    impl Telling {
+        /// 响着就从现在接着算
+        fn ring(&mut self, on: bool) {
+            self.rung += self.since.take().map_or(Duration::ZERO, |since| since.elapsed());
+            self.since = on.then(Instant::now);
+        }
+
+        /// 用户听到了哪（按响了多久估，一个字念 unit 秒）；差不多念完了的是 None
+        fn heard(&self, unit: f64) -> Option<String> {
+            let rung = self.rung + self.since.map_or(Duration::ZERO, |since| since.elapsed());
+            let mut left = ((rung.as_secs_f64() / unit) as usize).saturating_sub(self.lead);
+            if left + 4 > meaningful(&self.text) {
+                return None;
+            }
+            let end = self.text.char_indices().find(|(_, c)| {
+                let counts = c.is_alphanumeric();
+                let over = counts && left == 0;
+                left -= (counts && !over) as usize;
+                over
+            });
+            Some(self.text[..end.map_or(self.text.len(), |(at, _)| at)].trim().to_string())
+        }
+    }
+
+    /// 交出去了，回答还没来：静了多久、应过几声
+    struct Idle {
+        since: Instant,
+        said: usize,
+    }
+
+    /// 静这么久先应一声，再静这么久说还在弄（同 Friday）
+    const FILL_AFTER: [Duration; 2] = [Duration::from_millis(1500), Duration::from_secs(10)];
+    const FILLERS: [&str; 4] = ["嗯，我看看。", "好，稍等一下。", "我查一下。", "好的，我看看。"];
+    const STILL: &str = "还在弄，稍等。";
+    /// 主动说的：静下来这么久才开口，等这么久还没空当就不念了，最多念这么多字
+    const NOTICE_QUIET: Duration = Duration::from_millis(1500);
+    const NOTICE_AGE: Duration = Duration::from_secs(120);
+    const NOTICE_CHARS: usize = 150;
+
+    /// 主动说的念出来的样子：长的念到最后一个句末，再说一句细节在哪（电话里没有屏幕，推到聊天里了）
+    fn notice_speech(words: &str, call: bool) -> String {
+        let words = words.trim();
+        let Some((end, _)) = words.char_indices().nth(NOTICE_CHARS) else { return words.into() };
+        let head = &words[..end];
+        let cut = head.char_indices().rfind(|(_, c)| "。！？!?\n".contains(*c)).map_or(head.len(), |(at, c)| at + c.len_utf8());
+        format!("{}\n细节在{}。", head[..cut].trim(), if call { "聊天里" } else { "屏幕上" })
+    }
+
     struct Voice {
         sink: Sink,
         /// 说的话记成的来源（voice / call:<渠道>）
@@ -27218,6 +27275,20 @@ mod voice {
         over: bool,
         /// 什么时候放完的
         hushed: Option<Instant>,
+        /// 最近一次听到有人说话
+        stirred: Instant,
+        /// 正念的这条
+        telling: Telling,
+        /// 交出去了，回答还没来
+        idle: Option<Idle>,
+        /// 交出去过几句；还有几次「念完」没等到
+        asked: u64,
+        flushes: usize,
+        /// 交出去了，那一轮还没开始；上一轮是哪个
+        asking: bool,
+        before: Option<String>,
+        /// 主动说的，等有空当再念
+        notices: std::collections::VecDeque<(Instant, String)>,
         /// 开头看着像「（不说）」的先攒着
         held_back: String,
         /// 发了打断、还没收到「已打断」的有几次（一次回一条）：这时到的音频是打断前念的，丢掉
@@ -27286,6 +27357,64 @@ mod voice {
         /// 念完的那条是在问你
         fn asks(&self) -> bool {
             self.turn.is_none() && self.aloud.trim_end().ends_with(['？', '?'])
+        }
+
+        /// 交给它念
+        fn speak(&mut self, words: &str) {
+            self.aloud.push_str(words);
+            let extra = self.aloud.chars().count().saturating_sub(600);
+            self.aloud = self.aloud.chars().skip(extra).collect();
+            if let Some(speaker) = &self.speaker {
+                speaker.text(&json!({ "type": "text", "text": words }).to_string());
+            }
+        }
+
+        /// 就这些了：念完说一声
+        fn flush(&mut self) {
+            if let Some(speaker) = &self.speaker {
+                self.flushes += 1;
+                speaker.text(&json!({ "type": "flush" }).to_string());
+            }
+        }
+
+        /// 正在念的、排着的都不要了
+        fn cancel(&mut self) {
+            if let Some(speaker) = &self.speaker {
+                self.discarding += 1;
+                self.flushes = 0;
+                speaker.text(&json!({ "type": "cancel" }).to_string());
+            }
+        }
+
+        /// 念到一半的：用户听到了哪
+        fn cut(&self) -> Option<String> {
+            let unit = if self.own() { 0.22 / self.speed.max(0.1) } else { PACE.lock().unwrap().unit };
+            (self.playing || self.speaking).then(|| self.telling.heard(unit)).flatten()
+        }
+
+        /// 先应一声。旧的早放完了，剩下没念的不要了
+        fn fill(&mut self) {
+            let Some(idle) = &mut self.idle else { return };
+            let words = if idle.said == 0 { FILLERS[self.asked as usize % FILLERS.len()] } else { STILL };
+            (idle.said, idle.since) = (idle.said + 1, Instant::now());
+            if idle.said == 1 {
+                self.telling = Telling::default();
+            }
+            if self.turnover != Turnover::None {
+                self.muted = self.turnover == Turnover::Step && self.streaming;
+                self.turnover = Turnover::None;
+                self.cancel();
+            }
+            self.telling.lead += meaningful(words);
+            self.speak(words);
+            self.flush();
+        }
+
+        /// 有空当：你没在说，它没在念、没在想
+        fn free(&self) -> bool {
+            let busy = self.held || self.hearing || self.playing || self.speaking || self.turn.is_some() || self.enrolling.is_some();
+            let quiet = |at: Instant| at.elapsed() >= NOTICE_QUIET;
+            !busy && self.pending.is_empty() && quiet(self.stirred) && self.hushed.is_none_or(quiet)
         }
     }
 
@@ -27477,6 +27606,14 @@ mod voice {
             aloud: String::new(),
             over: false,
             hushed: None,
+            stirred: Instant::now(),
+            telling: Telling::default(),
+            idle: None,
+            asked: 0,
+            flushes: 0,
+            asking: false,
+            before: None,
+            notices: Default::default(),
             held_back: String::new(),
             discarding: 0,
             handed: false,
@@ -27587,18 +27724,18 @@ mod voice {
 
     /// 念不过来：往后只写不念，正在念的、排着的也不念了
     fn write_only(generation: u64) {
-        let speaker = with(generation, |voice| {
+        let muted = with(generation, |voice| {
             if voice.mute || !matches!(voice.sink, Sink::Client(_)) {
-                return None;
+                return false;
             }
-            (voice.mute, voice.turnover) = (true, Turnover::None);
-            voice.discarding += 1;
+            (voice.mute, voice.turnover, voice.idle) = (true, Turnover::None, None);
+            voice.notices.clear();
+            voice.cancel();
             voice.speaking = voice.turn.is_some();
             voice.state = if voice.speaking { "thinking" } else { "listening" }.into();
-            voice.speaker.clone()
+            true
         });
-        if let Some(Some(speaker)) = speaker {
-            speaker.text(&json!({ "type": "cancel" }).to_string());
+        if muted == Some(true) {
             emit("voice.clearAudio", json!({}));
             emit_state();
         }
@@ -27616,6 +27753,7 @@ mod voice {
                 if new {
                     voice.turnover = Turnover::None;
                     voice.handed = voice.ducked;
+                    voice.telling.ring(voice.playing);
                 }
                 // 你又说了一句、还在念着旧的：是在想
                 let changed = voice.turnover == Turnover::None && std::mem::replace(&mut voice.state, "speaking".into()) != "speaking";
@@ -27646,6 +27784,7 @@ mod voice {
 
     /// 听写来的（本地语音的连接、客户端自己听的都是这几种）：开口（插话时压低念着的）、实时字幕、定稿交给大脑
     fn listened(generation: u64, event: &Value) {
+        with(generation, |voice| voice.stirred = Instant::now());
         match event["type"].as_str() {
             // 上一句的定稿可能比这一句的开口来得晚：有字幕了也看一眼要不要压低
             Some(kind @ ("speech_start" | "partial")) => {
@@ -27726,7 +27865,10 @@ mod voice {
         if matches!(event["type"].as_str(), Some("done" | "cancelled")) {
             let done = event["type"] == "done";
             let unduck = with(generation, |voice| {
-                if done && voice.turn.is_none() {
+                // 打断之前念完的不算；先应的那声念完了，回答还没有
+                let done = done && voice.discarding == 0;
+                voice.flushes = voice.flushes.saturating_sub(done as usize);
+                if done && voice.flushes == 0 && voice.turn.is_none() {
                     voice.speaking = false;
                     if !voice.playing {
                         voice.state = "listening".into();
@@ -28138,7 +28280,16 @@ mod voice {
     /// 说完一句：交给大脑（在回话的话就是插话，补充进这一轮）；data 记在用户那条上（声纹相似度、摄像头的画面）。
     /// 正在念的不停：接着念，新的回答来了再换过去，中间不空着（用户 2026-12-26）。写好了还没出声的已经过时，不念了
     fn submit(generation: u64, said: &str, data: Value) {
+        // 随身时不一定是跟它说的：不先应
+        let ambient = in_call() && crate::assistant::ambient();
         let stale = with(generation, |voice| {
+            if let Some(heard) = voice.cut() {
+                crate::assistant::cut_short(&heard, false);
+            }
+            voice.asked += 1;
+            voice.idle = (!voice.mute).then(|| Idle { since: Instant::now(), said: if ambient { FILL_AFTER.len() } else { 0 } });
+            voice.asking = true;
+            voice.before = voice.turn.clone().filter(|turn| !turn.is_empty()).or(voice.before.take());
             let stale = !voice.playing && (voice.speaking || voice.turn.is_some() || voice.ducked);
             // 正响着旧的、更新的那条还没换过去：那条也过时了，旧的接着念
             let late = voice.playing && (voice.turnover == Turnover::Sound || voice.handed);
@@ -28152,12 +28303,13 @@ mod voice {
             };
             voice.state = "thinking".into();
             voice.speaking = true;
-            let speaker = voice.speaker.clone().filter(|_| stale || late)?;
-            voice.discarding += 1;
-            speaker.text(&json!({ "type": "cancel" }).to_string());
-            Some(stale)
+            if stale || late {
+                voice.cancel();
+            }
+            (stale || late).then_some(stale)
         })
         .flatten();
+        keep_company(generation);
         match stale {
             Some(true) => emit("voice.clearAudio", json!({})),
             Some(false) => emit("voice.clearAudio", json!({ "next": true })),
@@ -28187,14 +28339,15 @@ mod voice {
                 data["spoken"] = json!(true);
                 // 记进助手的日志，交给助手（在回话就打断它带上这句重来）
                 crate::assistant::heard(&said, &source, data);
-                let turn = crate::assistant::submit_with(&said, &source, "auto", &images)?;
-                if let Some(turn) = Some(turn).filter(|turn| !turn.is_empty()) {
-                    with(generation, |voice| {
-                        if voice.turn.is_some() {
-                            voice.turn = Some(turn.to_string());
-                        }
-                    });
-                }
+                let turn = crate::assistant::submit_with(&said, &source, "auto", &images);
+                let turn = turn?;
+                with(generation, |voice| {
+                    // 并进了正在做的那一轮：没有新的开始可等
+                    voice.asking &= !turn.is_empty() && voice.turn.as_deref() != Some(turn.as_str());
+                    if voice.turn.is_some() && !turn.is_empty() {
+                        voice.turn = Some(turn);
+                    }
+                });
                 Ok(())
             });
             if let Err(error) = outcome {
@@ -28202,9 +28355,73 @@ mod voice {
                     voice.error = error;
                     voice.state = "listening".into();
                     voice.speaking = false;
-                    voice.turn = None;
+                    (voice.turn, voice.idle, voice.asking) = (None, None, false);
                 });
                 emit_state();
+            }
+        });
+    }
+
+    /// 交出去以后没话说：静一会儿先应一声，再久了说还在弄。还念着旧的、你在说，都不算静
+    fn keep_company(generation: u64) {
+        let Some(asked) = with(generation, |voice| voice.idle.as_ref().map(|_| voice.asked)).flatten() else { return };
+        std::thread::spawn(move || {
+            let step = |voice: &mut Voice| {
+                let busy = voice.playing || voice.hearing || voice.held || voice.flushes > 0;
+                let idle = voice.idle.as_mut().filter(|idle| voice.asked == asked && idle.said < FILL_AFTER.len())?;
+                if busy {
+                    idle.since = Instant::now();
+                } else if idle.since.elapsed() >= FILL_AFTER[idle.said] {
+                    voice.fill();
+                }
+                Some(())
+            };
+            while with(generation, step).flatten().is_some() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+    }
+
+    /// 助手说完了一条（assistant 那边）：不是在回这一路的，等有空当再念——会话做完了这类、在这里建的定时任务。
+    /// 打字问的、手机上问的不念。loud：按推送规则该推的（电话里只念这种）
+    pub fn notice(turn: &str, source: &str, words: &str, loud: bool) {
+        if words.trim().is_empty() || crate::assistant::config()["speakNotices"] == json!(false) {
+            return;
+        }
+        let generation = {
+            let mut voice = VOICE.lock().unwrap();
+            let Some(voice) =
+                voice.as_mut().filter(|voice| !voice.mute && ![&voice.turn, &voice.before].map(|t| t.as_deref()).contains(&Some(turn)))
+            else {
+                return;
+            };
+            let call = matches!(voice.sink, Sink::Call(_));
+            if source != voice.source && (source != "receipt" || call && !loud) {
+                return;
+            }
+            voice.notices.push_back((Instant::now(), notice_speech(words, call)));
+            if voice.notices.len() > 1 {
+                return;
+            }
+            voice.generation
+        };
+        std::thread::spawn(move || {
+            let step = |voice: &mut Voice| {
+                voice.notices.retain(|(at, _)| at.elapsed() < NOTICE_AGE);
+                let said = voice.free().then(|| voice.notices.pop_front()).flatten().is_some_and(|(_, words): (Instant, String)| {
+                    aloud(voice, &words);
+                    true
+                });
+                (said, voice.notices.is_empty())
+            };
+            while let Some((said, last)) = with(generation, step) {
+                if said {
+                    emit_state();
+                }
+                if last {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
             }
         });
     }
@@ -28212,13 +28429,19 @@ mod voice {
     /// 大脑那边的事件（常驻那份收着全部会话的）：语音会话的回复边写边念，这一轮做完念完剩下的。
     /// 这一轮直接答完了的插话 EDITH 另起一轮：语音会话里开的轮都算（这段会话就是给语音的）
     pub fn on_event(session: &str, turn: &str, kind: &str, data: &Value) {
-        let (speaker, started) = {
+        let source = if kind == "turn.started" { crate::assistant::source_of(turn) } else { String::new() };
+        let started = {
             let mut voice = VOICE.lock().unwrap();
             let Some(voice) = voice.as_mut().filter(|voice| voice.session == session) else { return };
             if voice.stopped.as_deref() == Some(turn) {
                 return;
             }
             if kind == "turn.started" {
+                // 别处问的、主动说的不在这里念（主动说的见 notice）。刚交出去、从哪来还没记上的算桌面端
+                if voice.turn.is_none() || source != voice.source && !(voice.asking && source == "desktop") {
+                    return;
+                }
+                voice.asking = false;
                 voice.turn = Some(turn.to_string());
                 voice.speaking = true;
                 voice.state = "thinking".into();
@@ -28228,10 +28451,9 @@ mod voice {
                 voice.turn_chars = 0;
                 voice.tuning = crate::assistant::config();
                 retune(voice, 0);
-                (voice.speaker.clone(), true)
-            } else if voice.turn.as_deref().is_some_and(|mine| mine.is_empty() || mine == turn) {
-                // 交出去还没回话（turn 是空串）时也认：回话可能排在第一段字后面
-                (voice.speaker.clone(), false)
+                true
+            } else if voice.turn.as_deref() == Some(turn) {
+                false
             } else {
                 return;
             }
@@ -28240,8 +28462,16 @@ mod voice {
             emit_state();
             return;
         }
-        let Some(speaker) = speaker else { return };
         match kind {
+            // 还没说话就去用工具：要等一会儿了，先应一声
+            "tool" => {
+                if let Some(voice) = VOICE.lock().unwrap().as_mut()
+                    && voice.idle.as_ref().is_some_and(|idle| idle.said == 0)
+                    && !(voice.playing || voice.hearing || voice.held || voice.flushes > 0)
+                {
+                    voice.fill();
+                }
+            }
             "text" => {
                 // 开头看着像「（不说）」的先不念，确定不是了再一起念
                 let piece = data["text"].as_str().unwrap_or("").to_string();
@@ -28269,12 +28499,16 @@ mod voice {
                     Some(std::mem::take(&mut voice.held_back)).filter(|text| !text.is_empty())
                 });
                 if let (Some(text), Some(voice)) = (send, guard.as_mut()) {
+                    // 新回答的头一段：前面应过一声的接着算
+                    if voice.turnover != Turnover::Step && voice.idle.take().is_some() && !voice.telling.text.is_empty() {
+                        voice.telling = Telling::default();
+                    }
                     if voice.turnover == Turnover::Text {
                         voice.turnover = Turnover::Sound;
-                        voice.discarding += 1;
-                        speaker.text(&json!({ "type": "cancel" }).to_string());
+                        voice.cancel();
                         // 客户端自己念的，声音不经过这里：先告诉它
-                        if let Speaker::Own(client) = &speaker {
+                        if let Some(Speaker::Own(client)) = &voice.speaker {
+                            voice.telling.ring(voice.playing);
                             voice.turnover = Turnover::None;
                             voice.handed = voice.ducked;
                             if voice.playing {
@@ -28283,10 +28517,8 @@ mod voice {
                             crate::notify_clients(std::slice::from_ref(client), "voice.clearAudio", json!({ "next": true }));
                         }
                     }
-                    voice.aloud.push_str(&text);
-                    let extra = voice.aloud.chars().count().saturating_sub(600);
-                    voice.aloud = voice.aloud.chars().skip(extra).collect();
-                    speaker.text(&json!({ "type": "text", "text": text }).to_string());
+                    voice.telling.text.push_str(&text);
+                    voice.speak(&text);
                 }
                 let begun = guard.as_ref().is_some_and(|voice| voice.own() && voice.state == "speaking");
                 drop(guard);
@@ -28303,9 +28535,13 @@ mod voice {
             "done" => {
                 let mut mute = false;
                 if let Some(voice) = VOICE.lock().unwrap().as_mut() {
-                    mute = voice.mute;
                     voice.held_back.clear();
-                    voice.turn = None;
+                    // 你又说了一句、那一轮还没开始：这是上一轮的收尾，接着等
+                    voice.turn = voice.asking.then(String::new);
+                    if !voice.asking {
+                        voice.idle = None;
+                    }
+                    mute = voice.mute && !voice.asking;
                     step_over(voice);
                     if let Some(error) = data["error"].as_str().filter(|error| !error.is_empty()) {
                         voice.error = error.to_string();
@@ -28313,9 +28549,13 @@ mod voice {
                     if mute {
                         voice.speaking = false;
                         voice.state = "listening".into();
+                    } else if !voice.mute {
+                        voice.flush();
                     }
                 }
-                if mute { emit_state() } else { speaker.text(&json!({ "type": "flush" }).to_string()) }
+                if mute {
+                    emit_state();
+                }
             }
             _ => {}
         }
@@ -28332,19 +28572,21 @@ mod voice {
 
     /// 停下：不念了，大脑还在想的也停
     fn interrupt(generation: u64) {
-        let (speaker, turn) = with(generation, |voice| {
+        let turn = with(generation, |voice| {
+            if let Some(heard) = voice.cut() {
+                crate::assistant::cut_short(&heard, true);
+            }
             voice.speaking = false;
             voice.state = "listening".into();
-            voice.discarding += voice.speaker.is_some() as usize;
-            voice.turnover = Turnover::None;
+            voice.cancel();
+            voice.notices.clear();
+            (voice.turnover, voice.idle, voice.telling) = (Turnover::None, None, Telling::default());
             let turn = voice.turn.take();
             voice.stopped = turn.clone().filter(|turn| !turn.is_empty());
-            (voice.speaker.clone(), turn)
+            voice.asking = false;
+            turn
         })
-        .unwrap_or((None, None));
-        if let Some(speaker) = speaker {
-            speaker.text(&json!({ "type": "cancel" }).to_string());
-        }
+        .flatten();
         emit("voice.clearAudio", json!({}));
         emit_state();
         if turn.is_some() {
@@ -28364,15 +28606,30 @@ mod voice {
     fn set_playing(generation: u64, playing: bool) {
         let changed = with(generation, |voice| {
             voice.hushed = (voice.playing && !playing).then(Instant::now).or(voice.hushed);
+            if voice.playing != playing {
+                voice.telling.ring(playing);
+            }
             voice.playing = playing;
-            // 客户端自己念的：声音不经过这里，它说响了才知道
-            let begun = playing && voice.own() && voice.state != "speaking";
+            // 客户端自己念的：声音不经过这里，它说响了才知道。本地语音也有一口气合成完、说完了才响起来的
+            let begun = playing && (voice.state == "listening" || voice.own() && voice.state != "speaking");
             // 念着旧的时候你又说了一句，状态是「在想」：放完了也算完
             let finished = !playing && !voice.speaking && voice.turn.is_none() && voice.state != "listening";
-            if begun || finished {
-                voice.state = if begun { "speaking" } else { "listening" }.into();
+            // 先应的那声放完了：接着想
+            let back = !playing && voice.idle.is_some() && voice.state == "speaking";
+            if back {
+                voice.telling = Telling::default();
             }
-            begun || finished
+            if begun || finished || back {
+                voice.state = if begun {
+                    "speaking"
+                } else if back {
+                    "thinking"
+                } else {
+                    "listening"
+                }
+                .into();
+            }
+            begun || finished || back
         });
         if changed == Some(true) {
             emit_state();
@@ -28427,20 +28684,21 @@ mod voice {
 
     /// 直接念一句（接通时先开口；不交给大脑、不记日志）
     pub fn say(words: &str) {
-        let speaker = {
-            let mut voice = VOICE.lock().unwrap();
-            let Some(voice) = voice.as_mut() else { return };
-            voice.speaking = true;
-            voice.state = "speaking".into();
-            voice.tuning = crate::assistant::config();
-            retune(voice, words.chars().count());
-            voice.speaker.clone()
-        };
-        if let Some(speaker) = speaker {
-            speaker.text(&json!({ "type": "text", "text": words }).to_string());
-            speaker.text(&json!({ "type": "flush" }).to_string());
+        if let Some(voice) = VOICE.lock().unwrap().as_mut() {
+            aloud(voice, words);
         }
         emit_state();
+    }
+
+    /// 念一句整的
+    fn aloud(voice: &mut Voice, words: &str) {
+        voice.speaking = true;
+        voice.state = "speaking".into();
+        voice.tuning = crate::assistant::config();
+        retune(voice, words.chars().count());
+        voice.telling = Telling { text: words.into(), ..Telling::default() };
+        voice.speak(words);
+        voice.flush();
     }
 
     /// voice.*（网关转来的，client 是哪个网关）
@@ -32602,7 +32860,7 @@ mod assistant {
             "fullFromChannels": false,
             "voiceReplies": true, "voice": "", "voiceTone": true, "speechSpeed": 1.0, "autoSpeed": false, "autoSpeedMin": 0.9, "autoSpeedMax": 1.3,
             "answerCalls": true, "ambientCalls": false, "callPolicy": "important", "quietStart": 0, "quietEnd": 0, "idleMinutes": 30, "name": "Friday 个人助理",
-            "voiceOnlyEnrolled": true, "voiceprintStrictness": 1, "voicePatience": 1,
+            "voiceOnlyEnrolled": true, "voiceprintStrictness": 1, "voicePatience": 1, "speakNotices": true,
         })
     }
 
@@ -35514,7 +35772,11 @@ mod assistant {
         if kind == "user" {
             mentions(&said.text);
         }
-        let attached = format!("{}{}", heard_before.unwrap_or_default(), context_block(source, ambient_words));
+        let cut = if kind == "user" { cut_line() } else { None };
+        let mut attached = format!("{}{}", heard_before.unwrap_or_default(), context_block(source, ambient_words));
+        if let Some(cut) = cut {
+            attached += &format!("\n{cut}");
+        }
         let rule = if ambient_words { format!("\n\n{}", ambient_rule()) } else { String::new() };
         let mut request = json!({ "session": session, "text": format!("{words}\n\n{attached}{rule}"), "urgency": urgency, "kind": kind });
         crate::with_prefs(&mut request, &session, &[]);
@@ -35632,6 +35894,28 @@ mod assistant {
     }
 
     static REPLY: LazyLock<Mutex<Reply>> = LazyLock::new(|| Mutex::new(Reply::default()));
+
+    /// 正在回的这一轮是从哪来的
+    pub fn source_of(turn: &str) -> String {
+        let reply = REPLY.lock().unwrap();
+        if reply.turn == turn { reply.source.clone() } else { String::new() }
+    }
+
+    /// 上一条回复念到一半：用户听到了哪、怎么断的。下一句带给大脑（同 Friday 的 data.heard）
+    static CUT_SHORT: Mutex<Option<(String, bool)>> = Mutex::new(None);
+
+    pub fn cut_short(heard: &str, stopped: bool) {
+        *CUT_SHORT.lock().unwrap() = Some((heard.into(), stopped));
+    }
+
+    fn cut_line() -> Option<String> {
+        let (heard, stopped) = CUT_SHORT.lock().unwrap().take()?;
+        let how = if stopped { "用户就叫停了" } else { "用户就说了这句" };
+        let tail: String = heard.chars().skip(heard.chars().count().saturating_sub(40)).collect();
+        let more = if tail.len() < heard.len() { "…" } else { "" };
+        let at = if tail.is_empty() { "还没念出来".to_string() } else { format!("大约念到「{more}{tail}」") };
+        Some(format!("[念到哪] 你上一条回复是念给用户听的，{at}，{how}。后面的他没听到：别当他知道了，要紧的再说一遍，不要紧的不用提"))
+    }
     /// 交给助手会话的每一轮从哪来（desktop / voice / receipt / 渠道 id）、在那个渠道的哪个聊天里说的
     static SOURCES: LazyLock<Mutex<HashMap<String, (String, String)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
     /// 聊天工具里的语音消息引起的轮：回完再发一条语音（设置 voiceReplies，同 Friday 的 speakReply）
@@ -36023,6 +36307,9 @@ mod assistant {
                 }
                 if !extra.is_empty() {
                     item["data"] = Value::Object(extra);
+                }
+                if !silent && item["interrupted"].is_null() && text(&item["data"], "error").is_empty() {
+                    crate::voice::notice(turn, &source, text(&item, "text"), loud);
                 }
                 if !silent || data["error"].as_str().is_some_and(|error| !error.is_empty()) {
                     record(&item);
