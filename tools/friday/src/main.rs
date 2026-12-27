@@ -3554,11 +3554,22 @@ fn terminal_request(method: &str, params: &Value) -> Reply {
 
 // MARK: - 浏览器（browser.*：常驻那份起的无头 Chrome，标签断了照常在）
 
+/// 最近的下载，每个只留最后说的：客户端断开过，连上来就知道断着的时候下到哪了
+fn keep_download(list: &mut Vec<Value>, told: &Value) {
+    list.retain(|one| one["id"] != told["id"]);
+    list.push(told.clone());
+    if list.len() > 30 {
+        list.remove(0);
+    }
+}
+
 /// BrowserState：常驻那份的标签（会话 id 换成 Friday 的大写）；还没连上它时先说能用（开的时候才知道）
 fn browser_state_of(state: &State) -> Value {
     let mut value = state.browser.clone().unwrap_or_else(|| json!({ "available": serve_mode() != "off", "tabs": [] }));
-    for tab in value["tabs"].as_array_mut().into_iter().flatten() {
-        tab["conversationID"] = json!(upper(tab["conversationID"].as_str().unwrap_or("")));
+    for key in ["tabs", "downloads"] {
+        for one in value.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten() {
+            one["conversationID"] = json!(upper(one["conversationID"].as_str().unwrap_or("")));
+        }
     }
     value
 }
@@ -6718,12 +6729,13 @@ impl Unfinished {
     }
 }
 
-/// 说过后面还有，可不会再有一轮了（派出去的都被用户停了）：上一轮就是最后一轮
+/// 说过后面还有，可不会再有一轮了：派出去的都被停了。照停下的收，不当成做完了去核对、接着派
 fn rest(workspace: &str, session: &str) {
-    let Some(held) = UNFINISHED.lock().unwrap().remove(&(workspace.to_string(), session.to_string())) else { return };
-    let mut data = held.data.clone();
-    data["more"] = json!(false);
-    assistant::on_event(session, held.turns.last().map_or("", String::as_str), "done", &data);
+    let Some(mut held) = UNFINISHED.lock().unwrap().remove(&(workspace.to_string(), session.to_string())) else { return };
+    (held.data["more"], held.data["stopped"]) = (json!(false), json!(true));
+    if assistant::holds(session) {
+        assistant::on_event(session, held.turns.last().map_or("", String::as_str), "done", &held.data);
+    }
     held.over(session);
 }
 
@@ -6796,8 +6808,9 @@ fn serve_brain_message(brain: &Arc<Brain>, message: Value, ready: &mut Option<Se
             std::thread::spawn(move || {
                 let params = &message["params"];
                 let event = params["hook_event_name"].as_str().unwrap_or("");
-                // 正和助手说着话：你还没说完，它先不动手
-                if event == "PreToolUse" && !voice::may_act(params["session_id"].as_str().unwrap_or("")) {
+                // 正和助手说着话：你还没说完，它先不动手（它派出去的照做）
+                let own = params["agent_id"].is_null();
+                if event == "PreToolUse" && own && !voice::may_act(params["session_id"].as_str().unwrap_or("")) {
                     let reason = "用户又说了新的，这一步没做";
                     let reply = json!({ "permissionDecision": "deny", "permissionDecisionReason": reason });
                     brain.write(&json!({ "jsonrpc": "2.0", "id": id, "result": reply }));
@@ -6815,7 +6828,8 @@ fn serve_brain_message(brain: &Arc<Brain>, message: Value, ready: &mut Option<Se
                 }
                 // 助手自己那段：说的对不上，让它真的去做
                 if event == "Stop"
-                    && let Some(reason) = assistant::made_up(params["session_id"].as_str().unwrap_or(""))
+                    && let Some(reason) =
+                        assistant::made_up(params["session_id"].as_str().unwrap_or(""), params["turn"].as_str().unwrap_or(""))
                 {
                     let others = reply["reason"].as_str().map(|others| format!("{others}\n\n")).unwrap_or_default();
                     reply["decision"] = json!("block");
@@ -6968,7 +6982,11 @@ fn serve_attach(entry: &Value, wait: Duration) -> Result<(), String> {
                     served.remove(&brain.workspace);
                 }
                 drop(served);
-                let mine = assistant::session_id().is_some_and(|id| TURNS.lock().unwrap().contains(&(brain.workspace.clone(), id)));
+                // 正在回的；你刚对它说了一句、还没开始回的
+                let mine = assistant::session_id().is_some_and(|id| {
+                    TURNS.lock().unwrap().contains(&(brain.workspace.clone(), id.clone()))
+                        || voice::awaiting(&id) && assistant::lives_in(&brain.workspace)
+                });
                 TURNS.lock().unwrap().retain(|(owner, _)| *owner != brain.workspace);
                 if mine {
                     assistant::brain_gone();
@@ -7533,6 +7551,9 @@ fn on_hub_message(hub: &Arc<Brain>, message: Value) {
         Some("browser.frame") => outbox::frame(&message["params"]),
         Some("browser.download") => {
             let mut params = message["params"].clone();
+            if let Some(Value::Array(list)) = STATE.lock().unwrap().browser.as_mut().and_then(|browser| browser.get_mut("downloads")) {
+                keep_download(list, &params);
+            }
             params["conversationID"] = json!(upper(params["conversationID"].as_str().unwrap_or("")));
             event("browser.download", params);
         }
@@ -7691,14 +7712,20 @@ fn hub() -> Result<Arc<Brain>, String> {
     Ok(hub)
 }
 
-/// 常驻那份没了：它开着的终端、网页也跟着没了，客户端别再当还开着
+/// 常驻那份没了：它开着的终端、网页、在下的文件也跟着没了，客户端别再当还开着
 fn hub_gone() {
-    {
+    let downloads = {
         let mut state = STATE.lock().unwrap();
         state.terminals.clear();
-        if let Some(browser) = state.browser.as_mut() {
+        state.browser.as_mut().map_or(Value::Null, |browser| {
             browser["tabs"] = json!([]);
-        }
+            browser["downloads"].take()
+        })
+    };
+    for mut one in downloads.as_array().into_iter().flatten().filter(|one| one["state"] == "progress").cloned() {
+        one["state"] = json!("failed");
+        one["conversationID"] = json!(upper(one["conversationID"].as_str().unwrap_or("")));
+        event("browser.download", one);
     }
     event("terminals", terminals_state());
     event("browser", browser_state());
@@ -27376,6 +27403,8 @@ mod voice {
         /// 交出去了，那一轮还没开始；上一轮是哪个
         asking: bool,
         before: Option<String>,
+        /// 这段会话最近开始的是哪一轮
+        latest: String,
         /// 主动说的，等有空当再念
         notices: std::collections::VecDeque<(Instant, String)>,
         /// 开头看着像「（不说）」的先攒着
@@ -27700,6 +27729,7 @@ mod voice {
             flushes: 0,
             asking: false,
             before: None,
+            latest: String::new(),
             notices: Default::default(),
             held_back: String::new(),
             discarding: 0,
@@ -28417,7 +28447,11 @@ mod voice {
         }
         let mut waited = false;
         while begun.elapsed() < LONGEST {
-            let now = with(generation, |voice| (voice.asked == asked && voice.turn.is_some(), voice.hearing || voice.kept.is_some()));
+            let now = with(generation, |voice| {
+                // 按住说的：停顿一下、没松手也算还在说
+                let talking = voice.hearing || voice.held || !voice.pending.is_empty() || voice.kept.is_some();
+                (voice.asked == asked && voice.turn.is_some(), talking)
+            });
             match now {
                 None => return true,
                 Some((false, _)) => return false,
@@ -28656,8 +28690,10 @@ mod voice {
                 return;
             }
             if kind == "turn.started" {
-                // 别处问的、主动说的不在这里念（主动说的见 notice）。刚交出去、从哪来还没记上的算桌面端
-                if voice.turn.is_none() || source != voice.source && !(voice.asking && source == "desktop") {
+                voice.latest = turn.to_string();
+                // 别处问的、主动说的不在这里念（主动说的见 notice）。刚交出去、从哪来还没记上的算桌面端；和别处说的并成一轮的也念
+                let awaited = voice.asking && (source == "desktop" || voice.turn.as_deref() == Some(turn));
+                if voice.turn.is_none() || source != voice.source && !awaited {
                     return;
                 }
                 voice.asking = false;
@@ -28778,6 +28814,35 @@ mod voice {
             }
             _ => {}
         }
+    }
+
+    /// 你说的那句还排着，别处又来了一句，两句并成一轮了：改等那一轮（已经开始了的不用等）
+    pub fn merged(source: &str, queued: &[String], turn: &str) {
+        if let Some(voice) = VOICE.lock().unwrap().as_mut()
+            && voice.asking
+            && voice.source != source
+            && voice.turn.as_ref().is_some_and(|waited| queued.contains(waited))
+        {
+            voice.asking = voice.latest != turn;
+            voice.turn = Some(turn.to_string());
+        }
+    }
+
+    /// 交出去的那句不会有下文了（在别处点了停、大脑断开了）：不等了，它的工具也别再拦着
+    pub fn dropped(session: &str, error: &str) {
+        let turn = VOICE.lock().unwrap().as_mut().filter(|voice| voice.session == session).and_then(|voice| {
+            voice.asking = false;
+            voice.turn.clone()
+        });
+        if let Some(turn) = turn {
+            on_event(session, &turn, "done", &json!({ "error": error }));
+            emit_state();
+        }
+    }
+
+    /// 在等你刚说的那句开始
+    pub fn awaiting(session: &str) -> bool {
+        VOICE.lock().unwrap().as_ref().is_some_and(|voice| voice.session == session && voice.asking)
     }
 
     /// 大脑这一步吐完了：下一步看得到插的话
@@ -35295,6 +35360,11 @@ mod assistant {
             .collect()
     }
 
+    /// 这段会话只是派完了，那一轮还没报（在问你的、出错的、它自己那段的都已经报过）
+    pub fn holds(session: &str) -> bool {
+        BOARD.lock().unwrap().tracks.get(session).is_some_and(|track| track.held)
+    }
+
     /// 大脑那边的事件（常驻那份收着全部会话的）
     pub fn on_event(session: &str, turn: &str, kind: &str, data: &Value) {
         if session.is_empty() {
@@ -35984,15 +36054,14 @@ mod assistant {
         let urgency = if urgency == "auto" { if reacting { "interrupt" } else { "queue" } } else { urgency };
         // 打断正在回的：那一轮（和排在它后面还没开始的）要回的几句记成还没回完的，跟这句一起交；排着的从大脑的队列里拿掉。
         // 叫停的（「停」「别说了」）不算：那几句就不回了。打断到时那一轮正好回完了也会算进来——说明里写了「上面已经做了的别重做」
-        let unfinished = if kind == "user" && urgency == "interrupt" && !crate::voice::is_stop(words) {
-            let (items, queued) = take_unfinished(&mut ASKED.lock().unwrap());
-            for turn in queued {
-                let _ = brain.request("sessions.dequeue", json!({ "id": session, "turn": turn }), Duration::from_secs(10));
-            }
-            items
+        let (unfinished, queued) = if kind == "user" && urgency == "interrupt" && !crate::voice::is_stop(words) {
+            take_unfinished(&mut ASKED.lock().unwrap())
         } else {
-            Vec::new()
+            Default::default()
         };
+        for turn in &queued {
+            let _ = brain.request("sessions.dequeue", json!({ "id": session, "turn": turn }), Duration::from_secs(10));
+        }
         let block = unfinished_block(&unfinished);
         // say() 把附件列在原话后面：记的只是原话（附件在历史里）
         let said = Said {
@@ -36035,8 +36104,13 @@ mod assistant {
         if !images.is_empty() {
             request["images"] = json!(images);
         }
-        let reply = brain.request("sense", request, Duration::from_secs(30))?;
+        let reply = brain.request("sense", request, Duration::from_secs(30)).inspect_err(|error| {
+            if !queued.is_empty() {
+                crate::voice::dropped(&session, error);
+            }
+        })?;
         let turn = text(&reply, "turn").to_string();
+        crate::voice::merged(source, &queued, &turn);
         let disposition = text(&reply, "disposition");
         // 定时任务的回复回到建它的地方
         let source = source.strip_prefix("loop:").unwrap_or(source);
@@ -36208,13 +36282,24 @@ mod assistant {
         !REPLY.lock().unwrap().source.is_empty()
     }
 
+    /// 它那段会话在不在这个大脑那里
+    pub fn lives_in(workspace: &str) -> bool {
+        let stored = session_id().and_then(|id| session_file(&id)).and_then(|path| crate::read_session(&path));
+        stored.is_some_and(|stored| crate::workspace_key(&stored.cwd) == workspace)
+    }
+
+    const GONE: &str = "大脑断开了，这句没回完";
+
     /// 助手会话所在的大脑断开了：正在回的那句不会再有下文，照出错收尾
     pub fn brain_gone() {
         let turn = REPLY.lock().unwrap().turn.clone();
         if replying() {
-            for (kind, data) in sift_own(&turn, "done", &json!({ "error": "大脑断开了，这句没回完" })) {
+            for (kind, data) in sift_own(&turn, "done", &json!({ "error": GONE })) {
                 on_own_event(&turn, kind, &data);
             }
+        }
+        if let Some(session) = session_id() {
+            crate::voice::dropped(&session, GONE);
         }
     }
 
@@ -36322,7 +36407,9 @@ mod assistant {
                 here && !reply.files.iter().chain(&reply.voices).chain(&reply.details).any(|(_, chats)| !chats.is_empty())
             },
             before: &|| {
-                let said: Vec<String> = recent(200).iter().map(crate::claims::texts).collect();
+                // 上回编的（连着那句「其实没做成」）不算说过
+                let made_up = |item: &&Value| !item["data"]["unverified"].is_array();
+                let said: Vec<String> = recent(200).iter().filter(made_up).map(crate::claims::texts).collect();
                 format!("{}\n{}", said.join("\n"), board_text())
             },
         };
@@ -36339,6 +36426,10 @@ mod assistant {
     }
 
     fn sift_own<'a>(turn: &str, kind: &'a str, data: &Value) -> Vec<(&'a str, Value)> {
+        // 派出去的在做什么，也报在派它的那一轮名下：跟它正说着的话没关系
+        if !matches!(kind, "turn.started" | "text" | "stats" | "tool" | "result" | "done") {
+            return vec![(kind, data.clone())];
+        }
         sieving(|sieve, facts| {
             if kind == "turn.started" || sieve.turn != turn {
                 *sieve = Sieve::new(turn);
@@ -36372,12 +36463,16 @@ mod assistant {
         })
     }
 
-    /// 助手这一轮快做完了（Stop 钩子）：说的有对不上的，返回让它重来的那句（一轮一次）
-    pub fn made_up(session: &str) -> Option<String> {
+    /// 助手这一轮快做完了（Stop 钩子）：说的有对不上的，返回让它重来的那句（一轮一次）。
+    /// asked：钩子说的是哪一轮（用户配的钩子跑得久，那一轮可能早停了、已经在回下一句；旧的大脑不说）
+    pub fn made_up(session: &str, asked: &str) -> Option<String> {
         if Some(session.to_string()) != session_id() {
             return None;
         }
         let (words, turn, again) = sieving(|sieve, facts| {
+            if !asked.is_empty() && asked != sieve.turn {
+                return (Given::default(), String::new(), None);
+            }
             let (words, again) = sieve.check(facts);
             (words, sieve.turn.clone(), again)
         });
@@ -37761,6 +37856,11 @@ mod assistant {
                     && let Ok((brain, _)) = session()
                 {
                     let _ = brain.request("sessions.stop", json!({ "id": id }), Duration::from_secs(10));
+                    // 排着没轮到的大脑也不要了
+                    ASKED.lock().unwrap().retain(|(_, asked)| asked.started);
+                    if crate::voice::awaiting(&id) {
+                        crate::voice::dropped(&id, "");
+                    }
                 }
                 Ok(json!({}))
             }
@@ -46986,6 +47086,8 @@ mod browser {
         start_error: String,
         /// 正在下的（Chrome 给的编号）
         downloads: HashMap<String, Download>,
+        /// 最近的下载，每个最后说的
+        told: Vec<Value>,
     }
 
     #[derive(Clone)]
@@ -47272,6 +47374,10 @@ mod browser {
         for reply in pending {
             let _ = reply.send(Err("浏览器退出了".into()));
         }
+        let left: Vec<(String, Download)> = BROWSER.inner.lock().unwrap().downloads.drain().collect();
+        for (id, download) in left {
+            tell_download(&id, &download, &downloads_dir().join(&download.name), "failed", &Value::Null);
+        }
         changed();
     }
 
@@ -47355,13 +47461,12 @@ mod browser {
     fn tell_download(id: &str, download: &Download, path: &Path, state: &str, params: &Value) {
         let (total, received) = (params["totalBytes"].as_f64().unwrap_or(0.0), params["receivedBytes"].as_f64().unwrap_or(0.0));
         let name = path.file_name().map_or_else(|| download.name.clone(), |name| name.to_string_lossy().into_owned());
-        crate::notify_all_clients(
-            "browser.download",
-            json!({
-                "id": id, "tab": download.tab, "conversationID": download.session, "name": name, "path": path.to_string_lossy(),
-                "state": state, "fraction": if total > 0.0 { received / total } else { 0.0 }, "received": received,
-            }),
-        );
+        let told = json!({
+            "id": id, "tab": download.tab, "conversationID": download.session, "name": name, "path": path.to_string_lossy(),
+            "state": state, "fraction": if total > 0.0 { received / total } else { 0.0 }, "received": received,
+        });
+        crate::keep_download(&mut BROWSER.inner.lock().unwrap().told, &told);
+        crate::notify_all_clients("browser.download", told);
     }
 
     fn on_event(method: &str, params: &Value, cdp: &str) {
@@ -47917,7 +48022,7 @@ mod browser {
                 item
             })
             .collect();
-        let mut value = json!({ "available": true, "tabs": tabs });
+        let mut value = json!({ "available": true, "tabs": tabs, "downloads": inner.told });
         if !inner.start_error.is_empty() {
             value["reason"] = json!(inner.start_error);
         }

@@ -2172,6 +2172,11 @@ fn downloads_from_a_page(client: &mut Client, home: &Path, tab: &str) {
     client.request("browser.cancelDownload", json!({ "id": half["id"] }));
     let stopped = client.event_within(30, "browser.download", |params| params["state"] != "progress")["params"].clone();
     assert_eq!((&stopped["state"], &stopped["id"]), (&json!("failed"), &half["id"]));
+    // 断开过的客户端连上来：断着的时候下完的、没下成的都看得到
+    let told = client.request("hello", json!({ "protocol": 1 }))["state"]["browser"]["downloads"].clone();
+    let states: Vec<&str> = told.as_array().unwrap().iter().map(|one| one["state"].as_str().unwrap()).collect();
+    assert_eq!(states, ["done", "done", "done", "failed"], "{told}");
+    assert_eq!((&told[3], &told[0]["conversationID"]), (&stopped, &json!(SESSION.to_uppercase())));
 }
 
 fn serve_download(mut stream: TcpStream) {
@@ -5511,15 +5516,15 @@ fn work_is_over_when_everyone_is_back() {
 
     assert!(wait_until(20, || improving(&mut client) == "branch"), "{}", improving(&mut client));
 
-    // 用户把派出去的停了：不会再有一轮，上一轮就是最后一轮
+    // 用户把派出去的停了：不会再有一轮，照停下的报（不去核对、不自己接着派）
     start(&mut resident, SESSION, "t3", "user");
     end(&mut resident, SESSION, "t3", "先派出去了。", true);
     status(&mut client, "等派出去的回来");
     assert_eq!(receipts(&mut client).len(), 2);
     push(&mut resident, SESSION, "", "rest", json!({}));
     let last = told(&mut client, 3);
-    assert!(last.starts_with("完成｜") && last.contains("先派出去了") && !last.contains("改了"), "{last}");
-    assert_eq!(status(&mut client, "完成"), 0);
+    assert!(last.starts_with("已停止｜") && last.contains("先派出去了") && !last.contains("改了"), "{last}");
+    assert_eq!(status(&mut client, "已停止"), 0);
 }
 
 /// 大脑忙得没空握手：常驻那份不等了、重连时，原来那条要关掉。不关的话大脑缓过来又握上，同一个大脑连着两条，事件来两份
@@ -5585,7 +5590,13 @@ fn made_up_words_are_not_told() {
     assert!(context.contains("上次跟用户说话之后：#5d0c") && context.contains("用户隔了 45 分钟回来了"), "{context}");
     for piece in ["好，我", "看看。已派本机", " #d5e0 去找", "，做完告诉你。\n"] {
         rig.push("c1", "text", json!({ "text": piece }));
+        // 上一轮派出去的还在干：不搅了正说着的
+        rig.push("c0", "agent.event", json!({ "agent": "a1", "type": "text", "data": { "text": "查到了" } }));
     }
+    // 上一轮的钩子才跑完：不拿这一轮的去核对
+    let late = json!({ "hook_event_name": "Stop", "session_id": rig.session, "turn": "c0", "cwd": rig.work, "last_assistant_message": "" });
+    let late = rig.resident.start("hook", late);
+    assert_eq!(rig.resident.reply_to(late, 20)["result"]["decision"], Value::Null);
     let again = stop(&mut rig);
     let reason = again["reason"].as_str().unwrap_or("");
     assert!(again["decision"] == "block" && reason.contains("#d5e0 不在状态板上"), "{again}");
@@ -5625,6 +5636,20 @@ fn made_up_words_are_not_told() {
     let data = told(&mut rig, "清单已经发到你手机上了。");
     assert_eq!(data, json!({ "details": "清单：甲、乙\n\n清单：丙、丁" }));
     assert!(wait_until(10, || chat().contains("清单：丙、丁")) && !chat().contains("清单：甲、乙"), "{}", chat());
+
+    // 它自己派了一个、说完了，派的被停了：说过的不再出一条
+    let saying = rig.client.send("assistant.say", json!({ "text": "查一下天气" }));
+    rig.take_turn("c4");
+    rig.client.reply(saying);
+    rig.push("c4", "text", json!({ "text": "叫人去查了。" }));
+    rig.push("c4", "done", json!({ "answer": "叫人去查了。", "stopped": false, "error": null, "more": true }));
+    told(&mut rig, "叫人去查了。");
+    rig.push("", "rest", json!({}));
+    rig.client.request("assistant.settings.update", json!({ "autoWakesPerHour": 30 }));
+    rig.receipt("c5", "首页改好了。");
+    let shown = rig.client.request("assistant.subscribe", json!({ "count": 50 }));
+    let same = shown["entries"].as_array().unwrap().iter().filter(|entry| entry["text"] == "叫人去查了。").count();
+    assert_eq!(same, 1, "{shown}");
 }
 
 /// 用的工具记着跟哪条回复、写到哪去用的（重开后照样）；说到哪段会话，就把那段的细节带给助手
@@ -6588,7 +6613,7 @@ fn half_a_sentence_waits_and_hands_stay_off() {
     hears(&mut rig, "speech_start", "");
     hears(&mut rig, "final", "帮我把。");
     rig.client.event("voice.state", |p| p["pending"] == "帮我把。");
-    std::thread::sleep(Duration::from_millis(900));
+    std::thread::sleep(Duration::from_millis(300));
     hears(&mut rig, "speech_start", "");
     // 说得比等的还久
     std::thread::sleep(Duration::from_millis(1500));
@@ -6641,6 +6666,67 @@ fn half_a_sentence_waits_and_hands_stay_off() {
     hears(&mut rig, "speech_start", "");
     let call = acts(&mut rig);
     assert!(!refused(&mut rig, call) && begun.elapsed() < Duration::from_secs(2));
+    hears(&mut rig, "speech_end", "");
+    rig.finish("t5", "好。");
+
+    // 按住说的，停顿了一下、没松手：也算还在说。它派出去的照做
+    hears(&mut rig, "final", "把缓存删了");
+    rig.take_turn("t6");
+    rig.client.request("voice.held", json!({ "held": true }));
+    hears(&mut rig, "speech_start", "");
+    hears(&mut rig, "final", "等等");
+    let call = acts(&mut rig);
+    let helper = json!({ "hook_event_name": "PreToolUse", "session_id": rig.session, "agent_id": "a1", "cwd": rig.work,
+        "tool_name": "run_shell", "tool_input": { "command": "ls" } });
+    let begun = Instant::now();
+    let helper = rig.resident.start("hook", helper);
+    assert!(!refused(&mut rig, helper) && begun.elapsed() < Duration::from_millis(800));
+    std::thread::sleep(Duration::from_millis(400));
+    rig.client.request("voice.held", json!({ "held": false }));
+    assert!(rig.take_turn("t7").contains("等等"));
+    assert!(refused(&mut rig, call), "停顿了一下它就做了");
+
+    // 交出去的那句还排着，聊天工具里又来一句，两句并成一轮：念那一轮的，也不再拦着
+    let queued = |rig: &mut Rig, turn: &str| {
+        let sense = rig.resident.wait_for(20, |message| message["method"] == "sense").expect("没交出去");
+        let session = rig.session.clone();
+        reply(&mut rig.resident, &sense, json!({ "session": session, "disposition": "queued", "turn": turn }));
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    rig.add("telegram", "7");
+    hears(&mut rig, "final", "看看磁盘");
+    queued(&mut rig, "t8");
+    let call = acts(&mut rig);
+    assert!(refused(&mut rig, call), "你说了新的，上一轮还在动手");
+    rig.updates.lock().unwrap().push(json!({ "update_id": 1, "message": { "message_id": 5, "chat": { "id": 7, "type": "private" },
+        "from": { "id": 7, "first_name": "小王" }, "text": "还有内存" } }));
+    let gone = rig.resident.wait_for(20, |message| message["method"] == "sessions.dequeue").expect("排着的没拿掉");
+    assert_eq!(gone["params"]["turn"], "t8");
+    reply(&mut rig.resident, &gone, json!({}));
+    let asked = rig.take_turn("t9");
+    assert!(asked.contains("看看磁盘") && asked.contains("还有内存"), "{asked}");
+    let call = acts(&mut rig);
+    assert!(!refused(&mut rig, call), "并成一轮了还在拦");
+    rig.push("t9", "text", json!({ "text": "磁盘和内存都够用。" }));
+    rig.client.event("voice.speak", |p| p["text"] == "磁盘和内存都够用。");
+
+    // 还排着就在页上点了停：不等它了
+    hears(&mut rig, "final", "再看看网络");
+    queued(&mut rig, "t10");
+    let stopping = rig.client.send("assistant.stop", json!({}));
+    let stop = rig.resident.wait_for(20, |message| message["method"] == "sessions.stop").expect("没停");
+    reply(&mut rig.resident, &stop, json!({ "stopping": true }));
+    rig.client.reply(stopping);
+    rig.push("t9", "done", json!({ "answer": "磁盘和内存都够用。", "stopped": true, "error": null }));
+    let call = acts(&mut rig);
+    assert!(!refused(&mut rig, call), "停了还在拦");
+
+    // 还没开始大脑就没了：说一声，回到听
+    hears(&mut rig, "final", "算算账");
+    queued(&mut rig, "t11");
+    rig.client.drain();
+    rig.resident.hang_up();
+    rig.client.event("voice.state", |p| p["error"].as_str().is_some_and(|error| error.contains("大脑断开了")));
 }
 
 /// 服务端这头的 WebSocket：握手（回请求的路径），读一条，拼一帧

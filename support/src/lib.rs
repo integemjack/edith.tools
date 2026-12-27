@@ -181,6 +181,11 @@ impl Link {
         None
     }
 
+    /// 大脑没了：断开
+    pub fn hang_up(self) {
+        let _ = self.writer.shutdown(std::net::Shutdown::Both);
+    }
+
     /// 连接断了（对面关了）
     pub fn closed(&mut self, seconds: u64) -> bool {
         let deadline = Instant::now() + Duration::from_secs(seconds);

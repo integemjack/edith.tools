@@ -56,6 +56,10 @@ pub struct Sieve {
     retried: Option<usize>,
     /// 重来之后用成过工具
     acted: bool,
+    /// 让它重来时说了多少
+    spoken: usize,
+    /// 扣着的头一句核对过了，对不上：等用完工具再看，别来几个字就查一遍
+    stuck: bool,
     pub removed: Vec<String>,
     claims: Vec<String>,
 }
@@ -71,9 +75,13 @@ pattern!(REFERENCE, r"#(?:[0-9A-Za-z][0-9A-Za-z_-]{2,11}|[\x{4e00}-\x{9fff}][\x{
 pattern!(NUMBERED, r"(?i)(PR|MR|issue|提交|合并请求|工单)\s*$");
 pattern!(ASKING, r"[？?]$|要不要|是否|需不需要|要我|吗。?$");
 pattern!(CREATED, r"已[^，。！？!?\n]{0,40}?(创建|新建|开)[^，。！？!?\n]{0,8}会话|(创建|新建|开)(了|好)[^，。！？!?\n]{0,8}会话");
-pattern!(PAST, "之前|刚才|前面|上次|早先|早就|一直");
-pattern!(QUIET, "免打扰|不(会)?(主动)?(给你|给您)?(打|拨)|别(给你|给您)?打");
-pattern!(HOURS, r"(\d{1,2})\s*(?:点|:00|：00)?\s*(?:到|-|–|—|~|～|至)\s*(\d{1,2})");
+// 打开着、在说开了几个的，不是说自己刚开
+pattern!(OPENED, r"打开|开着|开过|开的|公开|\d\s*个|几个");
+pattern!(PAST, "之前|刚才|前面|上次|早先|早就|一直|昨天|昨晚|前天|上周|当时");
+pattern!(QUIET, "免打扰|不(会)?(主动)?(给你|给您)?(打(电话|扰|给)|拨)|别(给你|给您)?打(电话|扰|给)");
+// 头尾至少一个写明了是几点：「2-3 月」「12-27」不是
+pattern!(HOURS, r"(?:^|[^\d:：-])(\d{1,2})\s*(点|:00|：00)?\s*(?:到|-|–|—|~|～|至)\s*(\d{1,2})\s*(点|:00|：00)?");
+pattern!(REQUEST, r"(?i)(?-u:\b)(PR|MR|issue)(?-u:\b)|合并请求|工单");
 pattern!(
     SENT,
     "(已经?|都)[^，。！？!?\\n]{0,12}?(发|传)(到|进|给)[^，。！？!?\\n]{0,6}(SChat|schat|Telegram|微信|手机|聊天)\
@@ -138,12 +146,14 @@ fn unverified(sentence: &str, called: &HashSet<String>, context: &str, facts: &F
             let (before, name) = (&sentence[..found.start()], found.as_str());
             let after = sentence[found.end()..].chars().next();
             let ascii = name.is_ascii();
-            // 「PR #123」、网页地址里的、比短号还短的数字不是短号
+            let digits = name[1..].bytes().all(|b| b.is_ascii_digit());
+            // 「PR #123」、网页地址里的、比短号还短的数字、颜色（#fff、#1e6fd9）不是短号
             if word(before.chars().last())
                 || before.ends_with(['#', '&', '/'])
                 || (ascii && word(after))
                 || NUMBERED.is_match(before)
-                || (name.len() < 5 && name[1..].bytes().all(|b| b.is_ascii_digit()))
+                || (digits && (name.len() < 5 || REQUEST.is_match(sentence)))
+                || (matches!(name.len(), 4 | 7 | 9) && name[1..].bytes().all(|b| b.is_ascii_hexdigit()))
             {
                 continue;
             }
@@ -158,13 +168,18 @@ fn unverified(sentence: &str, called: &HashSet<String>, context: &str, facts: &F
         return claims;
     }
     let past = PAST.is_match(sentence);
-    if !session && !past && !called.contains("create_session") && CREATED.is_match(sentence) {
+    if !session
+        && !past
+        && !called.contains("create_session")
+        && CREATED.find(sentence).is_some_and(|found| !OPENED.is_match(found.as_str()))
+    {
         return vec![SESSION.into()];
     }
     if QUIET.is_match(sentence)
         && !called.contains("set_quiet_hours")
-        && let Some(hours) = HOURS.captures(sentence)
-        && let (Ok(start), Ok(end)) = (hours[1].parse::<i64>(), hours[2].parse::<i64>())
+        && let Some(hours) = HOURS.captures(sentence).filter(|hours| hours.get(2).or(hours.get(4)).is_some())
+        && let (Ok(start), Ok(end)) = (hours[1].parse::<i64>(), hours[3].parse::<i64>())
+        && start.max(end) <= 24
         && Some((start % 24, end % 24)) != Some((facts.quiet)()).filter(|(start, end)| start != end)
     {
         return vec![QUIET_HOURS.into()];
@@ -229,18 +244,39 @@ pub fn alike(a: &[char], b: &[char], length: usize) -> f64 {
     2.0 * common as f64 / (x.len() - 1 + y.len() - 1) as f64
 }
 
-/// 用完工具后的一段是不是把前面说过的又说了一遍。提到前面没说过的 #短号 的不算：派出去的结果不能丢
+/// 用完工具后的一段是不是把前面说过的又说了一遍。提到前面没说过的 #短号 的不算：派出去的结果不能丢；
+/// 数不一样、一个有「没」一个没有的也不算：查完改了口（「有 3 个在跑」→「有 2 个在跑」、「看看跑完没有」→「跑完了」）
 fn repeats(segment: &str, told: &[String]) -> bool {
     pattern!(SHORT, "#[0-9A-Fa-f]{3,12}");
+    pattern!(COUNT, r"\d+|[零一二两三四五六七八九十百千万]+");
+    pattern!(NOT, "[没不未无别]|失败|出错");
+    // 一截一截的，头尾各有一个空的
+    let pieces = |text: &str| -> String {
+        let all = text.split(|c: char| !c.is_alphanumeric() && c != ' ').map(|piece| plain(piece).into_iter().collect::<String>());
+        format!("|{}|", all.filter(|piece| !piece.is_empty()).collect::<Vec<_>>().join("|"))
+    };
     let now = plain(segment);
     let said = told.join("\n").to_lowercase();
     if now.is_empty() || SHORT.find_iter(segment).any(|id| !said.contains(&id.as_str().to_lowercase())) {
         return false;
     }
-    let text: String = now.iter().collect();
-    told.iter()
-        .map(|told| plain(told))
-        .any(|told| !told.is_empty() && (told.iter().collect::<String>().contains(&text) || alike(&now, &told, now.len().min(24)) >= 0.5))
+    let whole = pieces(segment);
+    // 只比开头这么多字
+    let length = now.len().min(24);
+    let opening = |text: &str| -> String {
+        let end = text.char_indices().filter(|(_, c)| c.is_alphanumeric()).nth(length).map_or(text.len(), |(at, _)| at);
+        text[..end].to_string()
+    };
+    told.iter().filter(|told| !plain(told).is_empty()).any(|told| {
+        // 原样说过
+        if pieces(told).contains(&whole) {
+            return true;
+        }
+        let counts: HashSet<&str> = COUNT.find_iter(told).map(|count| count.as_str()).collect();
+        COUNT.find_iter(segment).all(|count| counts.contains(count.as_str()))
+            && NOT.is_match(&opening(segment)) == NOT.is_match(&opening(told))
+            && alike(&now, &plain(told), length) >= if length < 12 { 0.7 } else { 0.5 }
+    })
 }
 
 impl Sieve {
@@ -308,10 +344,11 @@ impl Sieve {
     /// 从头一句一句放，到对不上的那句为止
     fn release(&mut self, facts: &Facts) -> Given {
         let mut text = String::new();
-        while let Some((end, complete)) = sentence(&self.held) {
+        while let Some((end, complete)) = sentence(&self.held).filter(|_| !self.stuck) {
             let whole = format!("{}{}", self.begun, &self.held[..end]);
             let wait = if complete { !self.claimed(&whole, facts).is_empty() } else { EARLY.iter().any(|early| self.held.contains(early)) };
             if wait {
+                self.stuck = complete;
                 break;
             }
             text.extend(self.held.drain(..end));
@@ -334,6 +371,7 @@ impl Sieve {
     /// 去用工具了
     pub fn tool(&mut self, arguments: &Value, facts: &Facts) -> Given {
         self.context += &format!("\n{}", texts(arguments));
+        self.stuck = false;
         self.pause(facts)
     }
 
@@ -344,12 +382,14 @@ impl Sieve {
             self.acted = true;
         }
         self.context += &format!("\n{text}");
+        self.stuck = false;
         self.release(facts)
     }
 
     /// 对不上的去掉，别的都给
     fn sort_out(&mut self, facts: &Facts) -> Given {
         self.close();
+        self.stuck = false;
         let mut given = Given::default();
         while let Some((end, _)) = sentence(&self.held) {
             let rest: String = self.held.drain(..end).collect();
@@ -377,6 +417,11 @@ impl Sieve {
         given
     }
 
+    /// 给出去多少了
+    fn said(&self) -> usize {
+        self.told.iter().map(|told| told.trim().len()).sum()
+    }
+
     /// 编的短号；别的对不上的
     fn sorted(&self) -> (String, impl Iterator<Item = &str>) {
         let sessions: Vec<&str> = self.claims.iter().map(String::as_str).filter(|claim| claim.starts_with('#')).collect();
@@ -390,7 +435,7 @@ impl Sieve {
             return (given, None);
         }
         self.retried = Some(self.removed.len());
-        self.acted = false;
+        (self.acted, self.spoken) = (false, self.said());
         let (sessions, others) = self.sorted();
         let mut reasons = Vec::new();
         if !sessions.is_empty() {
@@ -417,7 +462,7 @@ impl Sieve {
     /// whole：好好做完的（没停、没出错）
     pub fn finish(&mut self, whole: bool, facts: &Facts) -> Given {
         let mut given = self.sort_out(facts);
-        let nothing = !self.acted && self.told.iter().all(|told| told.trim().is_empty());
+        let nothing = !self.acted && self.said() <= self.spoken;
         if !whole || self.removed.is_empty() || (self.retried == Some(self.removed.len()) && !nothing) {
             return given;
         }
@@ -501,6 +546,8 @@ mod tests {
             ("已派给本机 #删文件 去删。", "#删文件"),
             ("已开好会话，等它的结果。", SESSION),
             ("已为您设置免打扰时段：每天 22-7 点不会主动给您打电话。", QUIET_HOURS),
+            ("晚上 22:00-08:00 不打扰你了。", QUIET_HOURS),
+            ("已派 #2103 去打开。", "#2103"),
             ("两张图已发到 SChat 了。", CHAT),
             ("结果放到 Z:\\friday-no-such-dir\\out\\x.pdf 里了。", "Z:\\friday-no-such-dir\\out\\x.pdf"),
             ("在 /home/friday-no-such-user/my out/x.pdf 里。", "/home/friday-no-such-user/my"),
@@ -512,6 +559,13 @@ mod tests {
             "已经让 #3f2a 合并 PR #1234 了。",
             "让它看 https://a.example/x#part-two 就行。",
             "第 #12 题开头那句。",
+            "已让 #3f2a 把主色改成 #1e6fd9，字用 #fff。",
+            "#3f2a 开了PR，关联 #1234。",
+            "目前已打开的会话有 3 个。",
+            "昨天开了 5 个会话，都做完了。",
+            "不打算改 2-3 月的数据。",
+            "2026-12-27 那次不打算发版。",
+            "免打扰是 22:30-7:00，不打电话。",
             "之前开了会话的那个。",
             "要不要开个新会话？",
             "免打扰是每天 0 点到 10 点，这段时间不打电话。",
@@ -572,6 +626,53 @@ mod tests {
         let given = DESK.with(|facts| sieve.check(facts)).0;
         assert_eq!(given, Given { back: "结果在 ".into(), text: String::new() });
         assert_eq!(sieve.told, ["好。", ""]);
+    }
+
+    /// 重来时一个字没说、也没做：前面有一句真话也要补
+    #[test]
+    fn nothing_said_after_that_is_told_too() {
+        let mut sieve = Sieve::new("");
+        assert_eq!(DESK.say(&mut sieve, "好，我看看。已派 #d5e0 去找。"), "好，我看看。");
+        assert!(DESK.check(&mut sieve).1.is_some());
+        DESK.say(&mut sieve, "（不说）");
+        assert_eq!(DESK.finish(&mut sieve, true), "抱歉，刚才说的 #d5e0 其实没派出去。");
+    }
+
+    /// 扣着的那句只核对一遍，用完工具再看
+    #[test]
+    fn a_held_sentence_is_looked_up_once() {
+        let looked = std::cell::Cell::new(0);
+        let before = || {
+            looked.set(looked.get() + 1);
+            String::new()
+        };
+        let facts = Facts { session: &|_| false, quiet: &|| (0, 0), unsent: &|| true, before: &before };
+        let mut sieve = Sieve::new("");
+        for piece in ["在 /home/friday-no-such-user/x.pdf 里。", "后面", "还有", "好多", "字。"] {
+            sieve.text(piece, &facts);
+        }
+        assert_eq!(looked.get(), 1);
+        let given = sieve.result("run_shell", true, "写到 /home/friday-no-such-user/x.pdf 了", &facts);
+        assert_eq!(given.text, "在 /home/friday-no-such-user/x.pdf 里。后面还有好多字。");
+    }
+
+    #[test]
+    fn a_new_answer_is_not_a_repeat() {
+        for (told, now) in [
+            ("我看一下跑完了没有。", "跑完了。"),
+            ("现在有 3 个会话在跑。", "现在有 2 个会话在跑。"),
+            ("现在有三个会话在跑。", "现在有两个会话在跑。"),
+            ("登录页跑完了。", "支付页跑完了。"),
+            ("测试跑过了，都通过了。", "测试跑过了，没通过。"),
+        ] {
+            assert!(!repeats(now, &[told.into()]), "{told} → {now}");
+        }
+        for (told, now) in [
+            ("好的，已经派给 #3f2a 了。稍等。", "已经派给 #3f2a 了。"),
+            ("我让 #3f2a 去改颜色了，改完告诉你。", "我让 #3f2a 去改颜色，改完了告诉你。"),
+        ] {
+            assert!(repeats(now, &[told.into()]), "{told} → {now}");
+        }
     }
 
     #[test]
