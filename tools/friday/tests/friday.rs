@@ -6470,6 +6470,71 @@ fn voice_keeps_company_and_waits_its_turn() {
     assert_eq!(unspoken(&mut rig), Vec::<Value>::new(), "关了还念");
 }
 
+/// 话没说完停了一下的，等着和下一句拼起来再交；你还在说的时候它不动手，说的是新话、叫了停就不做了
+#[test]
+fn half_a_sentence_waits_and_hands_stay_off() {
+    let mut rig = Rig::new("friday-voice-half");
+    rig.client.request("voice.start", json!({ "inputSampleRate": 16000, "outputSampleRate": 24000, "own": true }));
+    let hears = |rig: &mut Rig, kind: &str, text: &str| rig.client.request("voice.listened", json!({ "type": kind, "text": text }));
+    // 「帮我把」停了一下：页上看得到，没交；接着说的拼上
+    hears(&mut rig, "speech_start", "");
+    hears(&mut rig, "final", "帮我把。");
+    rig.client.event("voice.state", |p| p["pending"] == "帮我把。");
+    std::thread::sleep(Duration::from_millis(900));
+    hears(&mut rig, "speech_start", "");
+    // 说得比等的还久
+    std::thread::sleep(Duration::from_millis(1500));
+    hears(&mut rig, "final", "昨天的日志发给我。");
+    let asked = rig.take_turn("t1");
+    assert!(asked.starts_with("帮我把昨天的日志发给我。"), "{asked}");
+    // 真就说到这：等够了照交
+    rig.finish("t1", "发了。");
+    let begun = Instant::now();
+    hears(&mut rig, "final", "还有");
+    let asked = rig.take_turn("t2");
+    assert!(asked.starts_with("还有\n") && begun.elapsed() > Duration::from_millis(1900), "{:?} {asked}", begun.elapsed());
+    // 不要了的不交
+    rig.finish("t2", "还有什么？");
+    hears(&mut rig, "final", "那就");
+    hears(&mut rig, "final", "算了");
+    std::thread::sleep(Duration::from_millis(2300));
+    hears(&mut rig, "final", "把旧的备份删了");
+    assert!(rig.take_turn("t3").starts_with("把旧的备份删了"));
+
+    // 要动手了
+    let acts = |rig: &mut Rig| {
+        let input = json!({ "hook_event_name": "PreToolUse", "session_id": rig.session, "cwd": rig.work,
+            "tool_name": "run_shell", "tool_input": { "command": "rm -r old" } });
+        rig.resident.start("hook", input)
+    };
+    let refused = |rig: &mut Rig, call: u64| rig.resident.reply_to(call, 10)["result"]["permissionDecision"] == "deny";
+    let begun = Instant::now();
+    let call = acts(&mut rig);
+    assert!(!refused(&mut rig, call) && begun.elapsed() < Duration::from_millis(800), "没在说：马上做");
+    // 只是咳了一声：说完接着做
+    hears(&mut rig, "speech_start", "");
+    let call = acts(&mut rig);
+    std::thread::sleep(Duration::from_millis(700));
+    hears(&mut rig, "speech_end", "");
+    assert!(!refused(&mut rig, call) && begun.elapsed() > Duration::from_millis(700));
+    // 又说了要紧的：不做了
+    hears(&mut rig, "speech_start", "");
+    let call = acts(&mut rig);
+    std::thread::sleep(Duration::from_millis(400));
+    hears(&mut rig, "final", "留最近那份");
+    assert!(rig.take_turn("t4").contains("留最近那份"));
+    assert!(refused(&mut rig, call), "你又说了新的，它还是做了");
+    // 不是在回你说的，不拦
+    let begun = Instant::now();
+    rig.finish("t4", "好，留着最近的。");
+    rig.client.event("assistant.entry", |p| p["entry"]["text"] == "好，留着最近的。" && p["entry"]["streaming"].is_null());
+    rig.client.request("assistant.say", json!({ "text": "打字问的" }));
+    rig.take_turn("t5");
+    hears(&mut rig, "speech_start", "");
+    let call = acts(&mut rig);
+    assert!(!refused(&mut rig, call) && begun.elapsed() < Duration::from_secs(2));
+}
+
 /// 服务端这头的 WebSocket：握手（回请求的路径），读一条，拼一帧
 #[cfg(unix)]
 fn ws_accept(stream: &TcpStream) -> (String, BufReader<TcpStream>) {

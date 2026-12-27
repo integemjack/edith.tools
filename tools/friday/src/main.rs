@@ -6796,6 +6796,13 @@ fn serve_brain_message(brain: &Arc<Brain>, message: Value, ready: &mut Option<Se
             std::thread::spawn(move || {
                 let params = &message["params"];
                 let event = params["hook_event_name"].as_str().unwrap_or("");
+                // 正和助手说着话：你还没说完，它先不动手
+                if event == "PreToolUse" && !voice::may_act(params["session_id"].as_str().unwrap_or("")) {
+                    let reason = "用户又说了新的，这一步没做";
+                    let reply = json!({ "permissionDecision": "deny", "permissionDecisionReason": reason });
+                    brain.write(&json!({ "jsonrpc": "2.0", "id": id, "result": reply }));
+                    return;
+                }
                 let mut reply = hooks::run(params).reply(event);
                 // 内置钩子「会话第一条消息」：附上记忆库和技能的目录（用户配的钩子拦下了就不用）
                 if event == "UserPromptSubmit" && reply.get("decision").is_none() {
@@ -27239,6 +27246,13 @@ mod voice {
         format!("{}\n细节在{}。", head[..cut].trim(), if call { "聊天里" } else { "屏幕上" })
     }
 
+    /// 听到了、先不交的。until：话没说完，等到这时候；None：随身模式，等它说完、空下来（assistant::ambient）
+    struct Kept {
+        words: String,
+        data: Value,
+        until: Option<Instant>,
+    }
+
     struct Voice {
         sink: Sink,
         /// 说的话记成的来源（voice / call:<渠道>）
@@ -27311,11 +27325,8 @@ mod voice {
         enroll_retries: u32,
         /// 这一路的代次：旧连接的读线程看到不是自己的就退出
         generation: u64,
-        /// 随身模式：它在念 / 在想时用户说的、攒着等它说完再交的（assistant::ambient；hold_until_idle）
-        ambient_held: String,
-        ambient_data: Value,
-        /// 等它说完的那条线程起了
-        ambient_waiting: bool,
+        /// 听到了、先不交的（keep）
+        kept: Option<Kept>,
         /// 2026-11-25 念话那条连接现在按的音色、语速（设置 › 助手 › 声音；同 Friday 的 RealtimeSpeaker），这一轮到现在写了多少字（自动语速按它），
         /// 这一轮开头读的助手设置（边写边念时不每段都读文件）
         voice_name: String,
@@ -27414,7 +27425,7 @@ mod voice {
         fn free(&self) -> bool {
             let busy = self.held || self.hearing || self.playing || self.speaking || self.turn.is_some() || self.enrolling.is_some();
             let quiet = |at: Instant| at.elapsed() >= NOTICE_QUIET;
-            !busy && self.pending.is_empty() && quiet(self.stirred) && self.hushed.is_none_or(quiet)
+            !busy && self.kept.is_none() && self.pending.is_empty() && quiet(self.stirred) && self.hushed.is_none_or(quiet)
         }
     }
 
@@ -27479,7 +27490,8 @@ mod voice {
         let ready = available();
         match voice {
             Some(voice) if voice.sink == Sink::Client(client.to_string()) => json!({
-                "available": true, "own": voice.own(), "pauseMs": patience(), "active": true, "state": voice.state, "caption": voice.caption, "pending": voice.pending,
+                "available": true, "own": voice.own(), "pauseMs": patience(), "active": true, "state": voice.state, "caption": voice.caption,
+                "pending": voice.kept.as_ref().map_or(&voice.pending, |kept| &kept.words),
                 "error": voice.error, "held": voice.held, "filtering": voice.filtering, "mute": voice.mute,
             }),
             other => json!({
@@ -27626,9 +27638,7 @@ mod voice {
             enrolling: None,
             enroll_retries: 0,
             generation,
-            ambient_held: String::new(),
-            ambient_data: json!({}),
-            ambient_waiting: false,
+            kept: None,
             voice_name,
             speed,
             turn_chars: 0,
@@ -27984,11 +27994,19 @@ mod voice {
         if meaningful(said) <= 1 && said.is_ascii() {
             return;
         }
-        let Some((supported, busy, asks, echo, call, source)) = with(generation, |voice| {
+        let Some((supported, busy, asks, echo, call, source, half)) = with(generation, |voice| {
             let busy = voice.speaking || voice.turn.is_some() || voice.playing;
             let asks = voice.asks();
             let echo = over && is_echo(said, &voice.aloud);
-            (voice.speaker_supported, busy, asks, echo, matches!(voice.sink, Sink::Call(_)), voice.source.clone())
+            (
+                voice.speaker_supported,
+                busy,
+                asks,
+                echo,
+                matches!(voice.sink, Sink::Call(_)),
+                voice.source.clone(),
+                voice.kept.as_ref().is_some_and(|kept| kept.until.is_some()),
+            )
         }) else {
             return;
         };
@@ -27996,7 +28014,7 @@ mod voice {
             crate::serve_log("voice", &format!("听到的 {} 个字和它正念的一样：当成回声，没交", meaningful(said)));
             return;
         }
-        let stop = busy && is_stop(said);
+        let stop = (busy || half) && is_stop(said);
         // 助手在说 / 在想时：附和、杂音（不到两个实在的字）不交；刚问了你的，「好」就是回答
         let nod = repeats(said, NODS);
         if busy && !stop && if nod { !asks } else { meaningful(said) < 2 } {
@@ -28049,13 +28067,121 @@ mod voice {
             return interrupt(generation);
         }
         // 随身模式：它在念 / 在想时用户又开口，多半是在跟旁边的人说话——不打断它，攒着等它说完再交，交了由它判断要不要回；
-        // 前面还攒着没交的（等你这句说完）：这句接在后面一起交，不抢到前面
-        let holding = with(generation, |voice| voice.ambient_waiting).unwrap_or(false);
-        if (busy || holding) && call && crate::assistant::ambient() {
-            hold_until_idle(generation, said, data);
-            return;
+        // 前面还攒着没交的（等你这句说完）：这句接在后面一起交，不抢到前面。话没说完的（「帮我把」）也先等着，和下一句拼起来
+        let ambient = call && crate::assistant::ambient();
+        let ready = with(generation, |voice| {
+            let kept = voice.kept.take();
+            let idle = ambient && (busy || kept.as_ref().is_some_and(|kept| kept.until.is_none()));
+            let new = kept.is_none();
+            let words = kept.map_or(said.to_string(), |kept| join(&kept.words, said, kept.until.is_some()));
+            if !idle && !unfinished(&words) {
+                return Ok((words, data));
+            }
+            let until = (!idle).then(|| Instant::now() + UNFINISHED + Duration::from_millis(patience().into()));
+            voice.kept = Some(Kept { words, data, until });
+            Err(new)
+        });
+        match ready {
+            Some(Ok((words, data))) => submit(generation, &words, data),
+            Some(Err(new)) => {
+                emit_state();
+                if new {
+                    hand_over_later(generation);
+                }
+            }
+            None => {}
         }
-        submit(generation, said, data);
+    }
+
+    /// 话没说完的多等这么久
+    const UNFINISHED: Duration = Duration::from_millis(1500);
+
+    /// 看着还没说完：结尾是逗号这类、后面还有话的词，或者只有语气词（同 Friday 的 TurnEnd）
+    fn unfinished(words: &str) -> bool {
+        const TAILS: &[&str] = &[
+            "然后",
+            "然后呢",
+            "就是",
+            "就是说",
+            "也就是",
+            "那个",
+            "这个",
+            "那么",
+            "那就",
+            "还有",
+            "还要",
+            "但是",
+            "可是",
+            "不过",
+            "因为",
+            "所以",
+            "而且",
+            "并且",
+            "以及",
+            "或者",
+            "还是",
+            "比如",
+            "比如说",
+            "比方说",
+            "如果",
+            "要是",
+            "的话",
+            "首先",
+            "其次",
+            "另外",
+            "接着",
+            "我想",
+            "我觉得",
+            "帮我",
+            "给我",
+            "问题是",
+            "意思是",
+            "关键是",
+            "原因是",
+            "主要是",
+            "我是说",
+            "嗯",
+            "呃",
+            "额",
+            "唔",
+        ];
+        // 单字的：前面还有话才算（单独一个「给」是回答）。「是」「对」「在」不算（「不是」「你说得对」「现在」）
+        const LETTERS: &str = "和跟与把给让被从往就再也又";
+        // so、on、is 这类常常就是句尾（I think so、turn it on），不算
+        const ENGLISH: &[&str] = &[
+            "and", "but", "because", "or", "the", "a", "an", "to", "with", "of", "for", "um", "uh", "then", "if", "my", "your", "from",
+            "into", "than", "when", "which",
+        ];
+        let open = |c: char| "，,、；;：:…—-~～".contains(c);
+        let words = words.trim();
+        if words.ends_with(open) || words.ends_with("...") {
+            return true;
+        }
+        // 问句就是说完了（「是不是？」）
+        if words.ends_with(['？', '?']) {
+            return false;
+        }
+        let body = words.trim_end_matches(|c: char| c.is_whitespace() || "。.！!\"”’'）)」』》".contains(c));
+        let Some(last) = body.chars().last() else { return false };
+        if last.is_ascii_alphanumeric() {
+            let word = body.rsplit(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("").to_lowercase();
+            return ENGLISH.contains(&word.as_str());
+        }
+        open(last) || TAILS.iter().any(|tail| body.ends_with(tail)) || LETTERS.contains(last) && body.chars().count() > 1
+    }
+
+    /// 两句拼起来。half：前一句没说完，听写给它加的句号不要；两头都是英文、数字时中间空一格
+    fn join(first: &str, next: &str, half: bool) -> String {
+        let (first, next) = (first.trim(), next.trim());
+        let first = if half { first.trim_end_matches(['。', '.']) } else { first };
+        let latin = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+        let gap = match () {
+            _ if first.is_empty() => "",
+            _ if latin(next.chars().next()) && first.ends_with(|c: char| c.is_ascii()) => " ",
+            _ if half || first.ends_with(|c: char| "。！？!?，,；;…".contains(c)) => "",
+            _ => "，",
+        };
+        format!("{first}{gap}{next}")
     }
 
     /// 叫它停的话（同 Friday 的 BargeIn 叫停词，可以叠着说：「停停停」「等等等」）
@@ -28170,45 +28296,63 @@ mod voice {
         })
     }
 
-    /// 随身模式：用户这句先攒着（几句接在一起），它不在念、不在想、喇叭放完了、用户这会儿没在说（下一句还没定稿就等它，
-    /// 同 Friday hearing()）再交（每 400 毫秒看一次；这一路没了就不交了）
-    fn hold_until_idle(generation: u64, said: &str, data: Value) {
-        let start = with(generation, |voice| {
-            if voice.ambient_held.is_empty() {
-                voice.ambient_held = said.to_string();
-            } else {
-                let pause = voice.ambient_held.ends_with(|c: char| "。！？!?，,；;…".contains(c));
-                voice.ambient_held = format!("{}{}{said}", voice.ambient_held, if pause { "" } else { "，" });
-            }
-            voice.ambient_data = data;
-            !std::mem::replace(&mut voice.ambient_waiting, true)
-        });
-        if start != Some(true) {
-            return;
-        }
+    /// 攒着的到时候交：你没在说（下一句还没定稿就等它）；没说完的等够了，随身的等它不在念、不在想、放完了
+    fn hand_over_later(generation: u64) {
         std::thread::spawn(move || {
             loop {
-                std::thread::sleep(Duration::from_millis(400));
+                std::thread::sleep(Duration::from_millis(100));
                 let ready = with(generation, |voice| {
-                    if voice.speaking || voice.turn.is_some() || voice.playing || voice.hearing {
-                        return None;
-                    }
-                    voice.ambient_waiting = false;
-                    Some((std::mem::take(&mut voice.ambient_held), std::mem::replace(&mut voice.ambient_data, json!({}))))
+                    let kept = voice.kept.as_ref()?;
+                    let busy = voice.speaking || voice.turn.is_some() || voice.playing;
+                    let wait = voice.hearing || kept.until.map_or(busy, |until| Instant::now() < until);
+                    Some(if wait { None } else { voice.kept.take() })
                 });
-                match ready {
-                    // 这一路没了（挂了、被接过去了）
+                match ready.flatten() {
+                    // 这一路没了（挂了、被接过去了），或者交过了
                     None => return,
                     Some(None) => continue,
-                    Some(Some((said, data))) => {
-                        if !said.trim().is_empty() {
-                            submit(generation, &said, data);
+                    Some(Some(kept)) => {
+                        if !kept.words.trim().is_empty() {
+                            submit(generation, &kept.words, kept.data);
                         }
                         return;
                     }
                 }
             }
         });
+    }
+
+    /// 助手这一轮要动手了：你还在说，等你说完（最多这么久）——「把旧的删了……哦，留最近那份」。
+    /// 说的是新话、叫了停，这一轮就作废了：回 false，别做
+    pub fn may_act(session: &str) -> bool {
+        const LONGEST: Duration = Duration::from_secs(10);
+        let begun = Instant::now();
+        let mine = {
+            let voice = VOICE.lock().unwrap();
+            let Some(voice) = voice.as_ref().filter(|voice| voice.session == session && voice.turn.is_some()) else { return true };
+            if voice.asking {
+                return false;
+            }
+            (voice.generation, voice.asked, matches!(voice.sink, Sink::Call(_)))
+        };
+        let (generation, asked, call) = mine;
+        // 随身的电话里说的不一定是跟它说的
+        if call && crate::assistant::ambient() {
+            return true;
+        }
+        let mut waited = false;
+        while begun.elapsed() < LONGEST {
+            let now = with(generation, |voice| (voice.asked == asked && voice.turn.is_some(), voice.hearing || voice.kept.is_some()));
+            match now {
+                None => return true,
+                Some((false, _)) => return false,
+                // 刚说完的那句还要认一认、交一下
+                Some((true, false)) if !waited => return true,
+                Some((true, talking)) => waited = talking,
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        true
     }
 
     /// 开始登记声纹（助手的 voiceprint 工具）：接下来说的三句收下
@@ -28580,6 +28724,7 @@ mod voice {
             voice.state = "listening".into();
             voice.cancel();
             voice.notices.clear();
+            voice.kept.take_if(|kept| kept.until.is_some());
             (voice.turnover, voice.idle, voice.telling) = (Turnover::None, None, Telling::default());
             let turn = voice.turn.take();
             voice.stopped = turn.clone().filter(|turn| !turn.is_empty());
@@ -29396,6 +29541,28 @@ mod voice {
             }
             for said in ["没有报错吗", "备份", "昨晚的备份放在哪", "再跑一遍"] {
                 assert!(!is_echo(said, aloud), "{said}");
+            }
+        }
+
+        #[test]
+        fn half_sentences() {
+            use super::{join, unfinished};
+            for said in ["帮我把。", "先看一下日志，然后", "嗯", "就是说…", "看一下首页，", "I want to", "我觉得。", "发给小王和"]
+            {
+                assert!(unfinished(said), "{said}");
+            }
+            for said in
+                ["看一下昨天的日志。", "不是", "给", "是不是？", "turn it on", "I think so.", "你说得对", "好的", "停", "", "删掉吧"]
+            {
+                assert!(!unfinished(said), "{said}");
+            }
+            for (first, next, half, all) in [
+                ("帮我把。", "日志发我。", true, "帮我把日志发我。"),
+                ("I want to", "see the log.", true, "I want to see the log."),
+                ("在看", "晚点说", false, "在看，晚点说"),
+                ("在看。", "晚点说", false, "在看。晚点说"),
+            ] {
+                assert_eq!(join(first, next, half), all);
             }
         }
 
