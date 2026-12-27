@@ -5277,7 +5277,12 @@ impl Rig {
         let brain = FakeBrain::new();
         register(&home, &brain, &work);
         let (base, log, updates) = fake_chat();
-        let env = [("EDITH_FRIDAY_HUB_IDLE", "60"), ("EDITH_FRIDAY_TELEGRAM_API", base.as_str()), ("EDITH_FRIDAY_CHANNEL_POLL", "1")];
+        let env = [
+            ("EDITH_FRIDAY_HUB_IDLE", "60"),
+            ("EDITH_FRIDAY_TELEGRAM_API", base.as_str()),
+            ("EDITH_FRIDAY_CHANNEL_POLL", "1"),
+            ("EDITH_FRIDAY_OWN_PATIENCE", "2"),
+        ];
         let mut client = Client::start_with(&home, &work, &env);
         let hello = client.send("hello", json!({ "protocol": 1 }));
         let mut resident = None;
@@ -5368,6 +5373,86 @@ impl Rig {
         self.push(turn, "text", json!({ "text": words }));
         self.finish(turn, words);
     }
+}
+
+/// 助手自己要做的事等着批准（它也能跑命令、写文件）：它那段会话藏着，助手页出一条带「批准 / 拒绝」的回执，点了交给它那段；
+/// 又开了一轮的写上结局；回执叫醒它、它自己要做的，没人点就先放手，不占着
+#[test]
+fn the_assistants_own_nods_can_be_given() {
+    let mut rig = Rig::new("friday-own-nod");
+    // 助手要做 summary 等着批准：那条回执
+    let ask = |rig: &mut Rig, turn: &str, call: &str, summary: &str| -> Value {
+        rig.push(turn, "approval", json!({ "call": call, "tool": "run_shell", "summary": summary, "agent": null, "waiting": true }));
+        let wanted = |entry: &Value| entry["data"]["event"] == "approval" && entry["text"].as_str().unwrap_or("").contains(summary);
+        rig.client.event("assistant.entry", |params| wanted(&params["entry"]))["params"]["entry"].clone()
+    };
+    let became = |rig: &mut Rig, receipt: &Value, state: &str| -> String {
+        let same = |entry: &Value| entry["id"] == receipt["id"] && entry["data"]["approval"]["state"] == state;
+        let pushed = rig.client.event("assistant.entry", |params| same(&params["entry"]));
+        pushed["params"]["entry"]["data"]["approval"]["text"].as_str().unwrap_or("").to_string()
+    };
+    let handed = |rig: &mut Rig| rig.resident.wait_for(60, |message| message["method"] == "approvals.resolve").expect("没交给大脑");
+
+    // 用户叫它做的：多久都等，点了批准
+    let saying = rig.client.send("assistant.say", json!({ "text": "清一下旧的" }));
+    rig.take_turn("a1");
+    rig.client.reply(saying);
+    let first = ask(&mut rig, "a1", "call_1", "跑命令：rm -rf old");
+    assert!(first["text"].as_str().unwrap().contains("助手自己要做的") && first["data"].get("conversationID").is_none(), "{first}");
+    assert!(rig.resident.wait_for(4, |message| message["method"] == "approvals.resolve").is_none(), "用户叫做的替他拒绝了");
+    let click = json!({ "machineID": "local", "eventID": first["data"]["approvalEventID"], "approved": true, "entryID": first["id"] });
+    rig.client.request("assistant.resolveApproval", click);
+    became(&mut rig, &first, "resolving");
+    let resolve = handed(&mut rig);
+    let asked = &resolve["params"];
+    assert_eq!(
+        (asked["session"].as_str(), asked["call"].as_str(), asked["decision"].as_str()),
+        (Some(rig.session.as_str()), Some("call_1"), Some("allow"))
+    );
+    reply(&mut rig.resident, &resolve, json!({ "resolved": true }));
+    assert_eq!(became(&mut rig, &first, "approved"), "已批准");
+    // 它自己那段不上状态板
+    let board = rig.client.request("assistant.subscribe", json!({ "count": 1 }))["board"].to_string();
+    assert!(!board.to_lowercase().contains(&rig.session[..8]), "{board}");
+
+    // 停了、又说了一句：写上结局
+    let second = ask(&mut rig, "a1", "call_2", "跑命令：rm -rf dist");
+    rig.push("a1", "approval", json!({ "call": "call_2", "tool": "run_shell", "waiting": false }));
+    assert_eq!(became(&mut rig, &second, "closed"), "会话停了，没有执行");
+    let third = ask(&mut rig, "a1", "call_3", "跑命令：rm -rf tmp");
+    rig.push("a2", "turn.started", json!({ "text": "算了", "origin": { "kind": "user" } }));
+    became(&mut rig, &third, "closed");
+    rig.finish("a2", "好");
+
+    // 回执叫醒它、它自己要做的：没人点就先不做了
+    rig.client.request("assistant.settings.update", json!({ "autoWakesPerHour": 30 }));
+    push(&mut rig.resident, SESSION, "w1", "turn.started", json!({ "text": "改首页", "origin": { "kind": "user" } }));
+    push(&mut rig.resident, SESSION, "w1", "done", json!({ "answer": "改好了。", "stopped": false, "error": null }));
+    assert!(rig.take_turn("a4").contains("来自会话动静"));
+    let last = ask(&mut rig, "a4", "call_4", "跑命令：rm -rf cache");
+    let resolve = handed(&mut rig);
+    assert_eq!((resolve["params"]["call"].as_str(), resolve["params"]["decision"].as_str()), (Some("call_4"), Some("deny")));
+    reply(&mut rig.resident, &resolve, json!({ "resolved": true }));
+    rig.push("a4", "approval", json!({ "call": "call_4", "tool": "run_shell", "waiting": false, "approved": false }));
+    assert!(became(&mut rig, &last, "denied").contains("没人点"));
+
+    // 它那段会话不在默认的工作目录里（设置里后来改过）：交给会话所在目录的大脑
+    let other = rig.home.join("other");
+    std::fs::create_dir_all(other.join(".git")).unwrap();
+    let entry = json!({ "address": rig.brain.address, "token": rig.brain.token, "pid": std::process::id(),
+        "workspace": std::fs::canonicalize(&other).unwrap(), "started": "2026-10-24T10:00:00+08:00" });
+    std::fs::write(rig.home.join("instances").join("other-1.json"), entry.to_string()).unwrap();
+    let meta = json!({ "type": "meta", "id": rig.session, "cwd": other, "owner": "#assistant", "created": "2026-12-23T10:00:00+08:00" });
+    std::fs::write(sessions_dir(&rig.home).join(format!("{}.jsonl", rig.session)), format!("{meta}\n")).unwrap();
+    let fifth = ask(&mut rig, "a4", "call_5", "跑命令：rm -rf dist");
+    let click = json!({ "machineID": "local", "eventID": fifth["data"]["approvalEventID"], "approved": false, "entryID": fifth["id"] });
+    rig.client.request("assistant.resolveApproval", click);
+    let mut there = rig.brain.accept(60).expect("没去它那段会话所在的目录");
+    there.handshake(json!({ "name": "EDITH", "version": "test" }));
+    let resolve = there.wait_for(60, |message| message["method"] == "approvals.resolve").expect("没交给那边的大脑");
+    assert_eq!((resolve["params"]["call"].as_str(), resolve["params"]["decision"].as_str()), (Some("call_5"), Some("deny")));
+    reply(&mut there, &resolve, json!({ "resolved": true }));
+    assert_eq!(became(&mut rig, &fifth, "denied"), "已拒绝");
 }
 
 /// 断线后同一句又交来一遍：只说一遍，命令不做第二遍。记下了、没来得及交给大脑就被重启的：再交一遍，由大脑认

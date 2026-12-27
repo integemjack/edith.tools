@@ -3153,6 +3153,10 @@ fn on_brain_event(params: &Value) {
 /// 大脑要批准一件事：变成 Friday 的「待确认」
 fn on_brain_approve(brain: &Arc<Brain>, request: &Value) {
     let params = &request["params"];
+    // 藏起来的会话（助手自己的）：在助手页的回执上问（ask_own_approval），会话那边没有地方放
+    if params["owner"].as_str().is_some_and(|owner| owner.starts_with('#')) {
+        return;
+    }
     let session = params["session"].as_str().unwrap_or("").to_string();
     let call = params["call"].as_str().unwrap_or("").to_string();
     let turn = params["turn"].as_str().unwrap_or("");
@@ -13201,18 +13205,21 @@ mod loops {
         });
     }
 
-    /// 在跑的超过 6 小时没结果：这次算没做成
+    /// 在跑的超过 6 小时没结果：这次算没做成。还在动的、在等人点头（多久都等）等额度的不算——当成没做成的话，下一次又排进去，越积越多
     fn check_running() {
         let now = Utc::now();
-        let stale: Vec<String> = with(|loops| {
+        let stale: Vec<(String, String)> = with(|loops| {
             loops
                 .tasks
                 .iter()
                 .filter(|task| task.run_started_at.is_some_and(|started| (now - started).num_hours() >= RUN_TIMEOUT_HOURS))
-                .map(|task| task.id.clone())
+                .map(|task| (task.id.clone(), task.conversation.clone()))
                 .collect()
         });
-        for id in stale {
+        for (id, conversation) in stale {
+            if crate::assistant::alive(&conversation, Duration::from_secs(RUN_TIMEOUT_HOURS as u64 * 3600)) {
+                continue;
+            }
             finish(&id, &format!("超过 {RUN_TIMEOUT_HOURS} 小时没等到结果"), "failed");
         }
     }
@@ -33829,6 +33836,20 @@ mod assistant {
         fn asking(&self) -> bool {
             self.status == "question" && self.brief.is_none()
         }
+
+        /// 这一轮还没完：在等人、等额度，或者 quiet 里还有动静
+        fn alive(&self, quiet: Duration) -> bool {
+            match self.status.as_str() {
+                "approval" | "quota" => true,
+                "running" => self.last_event.is_some_and(|at| at.elapsed() < quiet),
+                _ => self.asking(),
+            }
+        }
+    }
+
+    /// 这段会话手上的一轮还没完（见 Track::alive）
+    pub fn alive(session: &str, quiet: Duration) -> bool {
+        BOARD.lock().unwrap().tracks.get(session).is_some_and(|track| track.alive(quiet))
     }
 
     struct Board {
@@ -34124,6 +34145,10 @@ mod assistant {
 
     /// 答上了：状态板上这件不用等了（大脑的事件随后也会到）
     fn drop_from_board(session: &str, event: &str) {
+        // 助手自己那段不上状态板
+        if session_id().as_deref() == Some(session) {
+            return;
+        }
         with_track(session, |track| {
             track.approvals.retain(|item| text(item, "eventID").to_uppercase() != event);
             if track.status == "approval" && track.approvals.is_empty() {
@@ -34135,6 +34160,25 @@ mod assistant {
     /// 聊天工具里点的「批准 / 拒绝」（ok: / no: + 事件 id）：找到是哪段会话的哪一件再答。by：点的人（回执上写「已批准（by）」）
     pub fn resolve_approval_event(event: &str, approved: bool, who: &str, by: &str) -> Result<String, String> {
         let wanted = event.trim().to_uppercase();
+        // 助手自己要做的（不在状态板上）
+        let own = approvals().receipts.get(&wanted).filter(|entry| entry["data"]["approvalSession"].is_string()).cloned();
+        if let Some(entry) = own {
+            let (session, cwd, call, agent) = locate_approval(&wanted, Some(&entry)).ok_or("已经处理过了")?;
+            let previous = note_resolver(&wanted, by);
+            let answered = ask_brain(&session, &cwd, &call, &agent, approved);
+            if !matches!(answered, Ok(true)) {
+                restore_resolver(&wanted, previous);
+            }
+            let (result, what) = (if approved { "批准" } else { "拒绝" }, text(&entry, "text").lines().nth(1).unwrap_or("").to_string());
+            return match answered {
+                Ok(true) => {
+                    note(&format!("{who}{result}了助手自己的工具调用：{what}"), "");
+                    Ok(format!("已{result}：{what}"))
+                }
+                Ok(false) => Err("已经处理过了".into()),
+                Err(error) => Err(format!("没转达到：{error}")),
+            };
+        }
         let session = BOARD
             .lock()
             .unwrap()
@@ -34360,12 +34404,71 @@ mod assistant {
         }
         let data = &receipt?["data"];
         let call = text(data, "approvalCall");
-        let session = crate::lower(text(data, "conversationID"));
+        let session = crate::lower(data["approvalSession"].as_str().unwrap_or(text(data, "conversationID")));
         if call.is_empty() || session.is_empty() {
             return None;
         }
-        let cwd = crate::stored_session(&session).map(|stored| stored.cwd).unwrap_or_default();
+        let cwd = match data["approvalSession"].is_string() {
+            true => own_directory(&session),
+            false => crate::stored_session(&session).map(|stored| stored.cwd).unwrap_or_default(),
+        };
         Some((session, cwd, json!(call), data["approvalAgent"].clone()))
+    }
+
+    // MARK: - 它自己要做的事等着批准（它也能跑命令、写文件）：那段会话藏着，没有别的地方能点
+
+    /// 不是用户叫它做的（回执叫醒的一轮里）最多等多久：它一次只做一轮，一直等着，别的会话的动静就没人理了。用户叫它做的不限时
+    /// （用户再说一句，手上这轮本来就让开）。EDITH_FRIDAY_OWN_PATIENCE（秒）只给测试用
+    static OWN_PATIENCE: LazyLock<Duration> = LazyLock::new(|| {
+        let seconds = std::env::var("EDITH_FRIDAY_OWN_PATIENCE").ok().and_then(|seconds| seconds.parse().ok());
+        Duration::from_secs(seconds.unwrap_or(600))
+    });
+
+    /// 出一条带「批准 / 拒绝」的回执（各客户端认得的那种），推给用户
+    fn ask_own_approval(session: &str, event: &str, data: &Value) {
+        // 出过了（常驻那份重启过、又连上来时补的）：不出第二条
+        if approvals().receipts.contains_key(event) {
+            return;
+        }
+        let words = format!("等确认｜{}｜助手自己要做的\n{}", crate::hostname(), text(data, "summary"));
+        let mut extra = json!({ "machineID": "local", "level": "immediate", "status": "approval", "event": "approval",
+            "approvalEventID": event, "approvalCall": data["call"], "approvalSession": session });
+        let helper = data["agent"].is_string();
+        if helper {
+            extra["approvalAgent"] = data["agent"].clone();
+        }
+        let item = entry("receipt", "", &words, extra);
+        record(&item);
+        track_receipt(&mut approvals(), &item);
+        let channel = told_from();
+        crate::notify_all_clients("assistant.push", json!({ "text": words, "kind": "receipt", "targets": [] }));
+        if !channel.is_empty() || config()["pushRule"] != json!("none") {
+            crate::channels::ask_approval(&words, event, &channel);
+            crate::calls::text_push(&words);
+        }
+        // 子智能体在后台等，不占着它
+        if !helper {
+            let event = event.to_string();
+            std::thread::spawn(move || {
+                std::thread::sleep(*OWN_PATIENCE);
+                // 还在等：还是那一轮
+                if turn_origin().0 || !approvals().receipts.contains_key(&event) {
+                    return;
+                }
+                let by = format!("等了 {} 分钟没人点", OWN_PATIENCE.as_secs() / 60);
+                if let Err(error) = resolve_approval_event(&event, false, &format!("{by}，"), &by) {
+                    crate::serve_log("assistant", &format!("没人点的先放手没成：{error}"));
+                }
+            });
+        }
+    }
+
+    /// 它又开了一轮：上一轮等着的都不等了（派出去的子智能体不跟着轮走，还在等）
+    fn settle_own_approvals() {
+        let mut approvals = approvals();
+        let over = |entry: &Value| entry["data"]["approvalSession"].is_string() && !entry["data"]["approvalAgent"].is_string();
+        let events: Vec<String> = approvals.receipts.iter().filter(|(_, entry)| over(entry)).map(|(event, _)| event.clone()).collect();
+        events.iter().for_each(|event| settle_receipt(&mut approvals, event));
     }
 
     /// 助手页回执上点的「批准 / 拒绝」（assistant.resolveApproval {eventID, approved, entryID?}，同 Friday 的 AssistantRuntime::resolveApproval）：
@@ -35580,6 +35683,13 @@ mod assistant {
             return;
         }
         if Some(session.to_string()) == session_id() {
+            if kind == "approval" {
+                let event = crate::stable_uuid(&[session, "approval", text(data, "call")]);
+                match data["waiting"] == json!(true) {
+                    true => ask_own_approval(session, &event, data),
+                    false => approval_ended(&event, data["approved"].as_bool()),
+                }
+            }
             on_own_event(turn, kind, data);
             return;
         }
@@ -35991,19 +36101,19 @@ mod assistant {
         BOARD.lock().unwrap().last_user = Some(Instant::now());
     }
 
+    /// 助手自己那段会话在哪个目录（它藏着，stored_session 找不到）；目录没了的在默认的
+    fn own_directory(id: &str) -> String {
+        let stored = session_file(id).and_then(|path| crate::read_session(&path)).map(|stored| stored.cwd);
+        stored.filter(|cwd| Path::new(cwd).is_dir()).unwrap_or_else(crate::default_directory)
+    }
+
     /// 助手会话（没有就在默认工作目录建一段）：(那里的大脑, 会话 id)
     pub fn session() -> Result<(std::sync::Arc<crate::Brain>, String), String> {
         // 头一回：几件事同时来的，也只开一段
         static OPENING: Mutex<()> = Mutex::new(());
         let _one = OPENING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let saved = session_id().filter(|id| session_file(id).is_some());
-        let directory = saved
-            .as_ref()
-            .and_then(|id| session_file(id))
-            .and_then(|path| crate::read_session(&path))
-            .map(|stored| stored.cwd)
-            .filter(|cwd| Path::new(cwd).is_dir())
-            .unwrap_or_else(crate::default_directory);
+        let directory = saved.as_ref().map_or_else(crate::default_directory, |id| own_directory(id));
         let brain = crate::serve_brain_for(&directory)?;
         if let Some(id) = saved {
             // 人设改了（这份升级了、名字换了）：让大脑把这段会话的专用系统提示换成新的（已经有这段会话时 sessions.create 只换提示；
@@ -36719,6 +36829,7 @@ mod assistant {
                 reply.files.clear();
                 reply.voices.clear();
                 drop(reply);
+                settle_own_approvals();
                 if let Some((_, asked)) = ASKED.lock().unwrap().iter_mut().find(|(id, _)| id == turn) {
                     asked.started = true;
                 }
@@ -38436,6 +38547,27 @@ mod assistant {
             let long = "一二三四五六七八九十".repeat(40);
             assert!(same_answer(&long, &format!("{long}后面多出来的一大段")));
             assert!(same_answer("甲", "甲") && !same_answer("甲", "乙"));
+        }
+
+        /// 定时任务的这一次算不算还在做：等人、等额度的多久都算，在跑的要看有没有动静
+        #[test]
+        fn a_turn_waiting_for_someone_is_not_given_up() {
+            let quiet = Duration::from_millis(20);
+            let track = |status: &str, brief: Option<Value>| Track {
+                status: status.into(),
+                last_event: Some(Instant::now()),
+                brief,
+                ..Default::default()
+            };
+            let all = [track("approval", None), track("question", None), track("quota", None), track("running", None)];
+            // 做完了的、回答里在问用户的那种（没有哪一轮停在那儿）
+            let over = [track("idle", None), track("question", Some(json!({ "line": "要提交吗？" }))), track("error", None)];
+            assert!(
+                all.iter().all(|track| track.alive(Duration::from_secs(60)))
+                    && !over.iter().any(|track| track.alive(Duration::from_secs(60)))
+            );
+            std::thread::sleep(quiet * 2);
+            assert_eq!(all.map(|track| track.alive(quiet)), [true, true, true, false]);
         }
 
         /// §19 回执后面给大脑的那一句：自己让它接着做的第几轮、还能不能再续
@@ -41490,15 +41622,44 @@ mod channels {
             .collect()
     }
 
+    /// 要用户点头的发给谁：在哪个聊天工具里引起的发回那儿最近说话的那个聊天，空的推到开了「通知」的渠道的全部主人和群
+    fn asked_in(channel: &str) -> Vec<(String, String)> {
+        match channel {
+            "" => notify_targets(),
+            channel => reply_chat(channel).map(|chat| vec![(channel.to_string(), chat)]).unwrap_or_default(),
+        }
+    }
+
+    /// 助手自己要做的事等着批准（回执的字、事件 id）：开了「在聊天工具里批准」、能加按钮的带「批准 / 拒绝」
+    pub fn ask_approval(words: &str, event: &str, channel: &str) {
+        let targets = asked_in(channel);
+        if targets.is_empty() {
+            return;
+        }
+        let (words, event) = (words.to_string(), event.to_string());
+        std::thread::spawn(move || {
+            for (id, chat) in targets {
+                let Some(platform) = platform(&id) else { continue };
+                let mut words = words.clone();
+                let buttons = match platform.buttons() {
+                    true => approval_buttons(Some(&event), &mut words),
+                    false => {
+                        words.push_str("\n（请到 Friday 里确认）");
+                        Vec::new()
+                    }
+                };
+                if let Ok(sent) = send_split(&id, &chat, &words, "", &buttons) {
+                    keep(&id, &chat, &sent, &buttons, json!({ "tag": null, "event": event }));
+                }
+            }
+        });
+    }
+
     /// 等用户点头的卡片（助手的「是否按下面的继续做」「还可以做的」，Friday 仓库 qt/docs/ASSISTANT.md §19）：单独发一条，
     /// 能加按钮的带一行「是 / 否」或「开始」（qa:卡片:0:选项，不编号、没有「跳过」）；不能加按钮的回复编号或选项名。
-    /// channel：这次是哪个聊天工具里引起的（发回最近说话的那个聊天）；空 = 推到开了「通知」的渠道的全部主人和群
+    /// channel：这次是哪个聊天工具里引起的（见 asked_in）
     pub fn offer(question: &Value, channel: &str) {
-        let targets = if channel.is_empty() {
-            notify_targets()
-        } else {
-            reply_chat(channel).map(|chat| vec![(channel.to_string(), chat)]).unwrap_or_default()
-        };
+        let targets = asked_in(channel);
         if targets.is_empty() {
             return;
         }
