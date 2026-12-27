@@ -311,9 +311,13 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
       questions: [{question: "是否按下面的继续做？\n…", options: [是, 否]}], proposal, proposalFrom, proposalExtra?}`（同 Friday 的卡片，客户端的助手页照样画按钮）。
       `assistant.answerQuestion {id, answer: {answers, reply?}, source?}`：选了第一个选项（是）才把那句发给会话，落款「助手 · 用户已确认」，记一条
       「已让 … 接着做（你点了「是」）」；选了别的什么也不做；`reply`（直接回了一句别的）当成用户的话交给助手。答过了、关掉了、找不到回错误 `3`。
-    - **范围之外的**：`send_to_session` 带 `extra: true` 的不管开关都不直接发，成一张「还可以做的」卡片（`proposalExtra`，只有「开始」），点了才发；
+    - **范围之外的**：`send_to_session` 带 `extra: true` 的不直接发，成一张「还可以做的」卡片（`proposalExtra`，只有「开始」），点了才发；
       这种不受上限和「没进展」限制，其余几条照拦。那段会话又开了一轮，还挂着的卡片关掉（「它已经接着做别的了」）。还挂着的卡片附在交给助手的
       每句话后面（`[等用户点头的卡片]`）。
+      EDITH 开着「自动继续」（config.json 的 `autoContinue`）、还没到上限的直接发，不弹卡片；
+    - **跟那段无关的**：`send_to_session` 带 `apart: true`：成一张「另开一段会话做」卡片（`proposalApart`，只有「开始」；带 `directory`），点了才在那个目录里
+      另开一段。`assistant.answerQuestion` 可以带 `engine`（用户在卡片上挑的模型）。从来不自己开，那段会话又开了一轮也不关；
+    - **会话自己弹过的**：EDITH 的 `done` 带 `next`（大脑的 `offer_next`，界面已经弹了「可以接着做」）时，交给助手的那段里写明，不再弹第二张；
     - 聊天工具里卡片单独一条：「#3f2a 登录页 做完了一轮：/ 是否按下面的继续做？/ … / 1. 是 / 2. 否」，能加按钮的带一行「是 / 否」或「开始」
       （回调 `qa:<卡片>:0:<选项>`，同 Friday）；点了那条消息后面写上结局、去掉按钮（同 Friday 的 syncCards；没答成、
       不认得那条时在聊天里回一句）。在哪答的都改，等确认的回执也一样（「——已批准（Jack）」）；发过的存在 `assistant/posts.json`，常驻那份重启后照样认、照样改。不点也行：引用回复那条

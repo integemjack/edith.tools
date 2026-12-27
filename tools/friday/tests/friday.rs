@@ -3345,6 +3345,44 @@ fn finished_turns_are_reviewed_and_continued() {
         text.contains("\n它最后问的是派活的你、不是用户（没有问题卡片，用户看不到）：要不要接到 CI 上，等你统一决定。\n（你能定的直接 send_to_session 回它；要用户拍板的再问用户）"),
         "{text}"
     );
+
+    // 跟那段会话无关的（apart）：成一张「另开一段会话做」的卡片，它又开了一轮也不关；点了「开始」用挑的模型另开一段
+    let apart = "把 blog 首页的图转成 webp";
+    let call = send_to(&mut resident, "a4", json!({ "session": "#5d0c", "text": apart, "apart": true }));
+    let offered = resident.reply_to(call, 10);
+    let words = offered["result"]["text"].as_str().unwrap_or("");
+    assert!(offered["result"]["ok"] == true && words.starts_with("没直接发：成了一张「另开一段会话做」的卡片"), "{offered}");
+    finish(&mut resident, "a4");
+    push(&mut resident, SESSION, "t5", "turn.started", json!({ "text": "登录页再加个「记住我」", "origin": { "kind": "user" } }));
+    // 这一轮做完，它自己给用户弹了「可以接着做」：交给助手时写明，不用再提
+    let next = json!({ "answer": "加好了。", "stopped": false, "error": null, "next": "补上「记住我」的测试" });
+    push(&mut resident, SESSION, "t5", "done", next);
+    let text = woken(&mut resident, "a5");
+    assert!(text.contains("给用户弹了张「可以接着做」的卡片：「补上「记住我」的测试」"), "{text}");
+    let start = card(&mut client, true);
+    assert_eq!((start["state"].as_str(), start["proposalApart"].as_bool()), (Some("pending"), Some(true)), "{start}");
+    assert_eq!(start["questions"][0]["question"], format!("另开一段会话做：\n{apart}"));
+    let engine = |id: &str| json!({ "id": id, "title": id, "model": id, "baseURL": "http://127.0.0.1:9/v1", "apiKeySecret": "none" });
+    let config = json!({ "engines": [engine("m1"), engine("m2")], "defaultEngineID": "m1", "autoContinue": true });
+    std::fs::write(home.join("config.json"), config.to_string()).unwrap();
+    let answer = client.send("assistant.answerQuestion", json!({ "id": start["id"], "engine": "m2", "answer": { "answers": ["开始"] } }));
+    let create = resident.wait_for(60, |message| message["method"] == "sessions.create").expect("点了「开始」没开会话");
+    assert_eq!(create["params"]["cwd"], json!(work.to_string_lossy()));
+    reply(&mut resident, &create, json!({}));
+    let sense = resident.wait_for(60, |message| message["method"] == "sense").expect("开了没交给它");
+    let sent = &sense["params"];
+    assert_eq!((&sent["session"], &sent["text"], &sent["engine"]), (&create["params"]["id"], &json!(apart), &json!("m2")), "{sent}");
+    assert_eq!(sent["from"], "助手 · 用户已确认");
+    reply(&mut resident, &sense, json!({ "session": sent["session"], "disposition": "started", "turn": "n1" }));
+    assert!(client.reply(answer).get("error").is_none());
+
+    // 开着「自动继续」：范围之外想到的也直接发，不弹卡片
+    client.request("assistant.settings.update", json!({ "autoContinue": true }));
+    let call = send_to(&mut resident, "a5", json!({ "session": "#5d0c", "text": more, "extra": true }));
+    let sense = resident.wait_for(60, |message| message["method"] == "sense").expect("开着自动继续没直接发");
+    assert_eq!((&sense["params"]["session"], &sense["params"]["text"]), (&json!(SESSION), &json!(more)));
+    reply(&mut resident, &sense, json!({ "session": SESSION, "disposition": "started", "turn": "t6" }));
+    assert_eq!(resident.reply_to(call, 10)["result"]["text"], "发给 #5d0c 了");
 }
 
 /// 推送规则也管助手被回执叫醒后说的（同 Friday 6a81f49c，Friday 仓库 qt/docs/ASSISTANT.md §5.1）：以前叫醒它的回执不管该不该推，
