@@ -27512,6 +27512,17 @@ mod voice {
         all
     }
 
+    /// 聊天里打的（verdict 认的，加上打出来就说得准的「嗯」、👍）
+    pub fn nodded(words: &str) -> Option<bool> {
+        let tone = |c: char| ('\u{1F3FB}'..='\u{1F3FF}').contains(&c) || c == '\u{FE0F}';
+        let bare: String = words.trim().trim_matches(|c| "。.！!~～ ".contains(c)).to_lowercase().chars().filter(|c| !tone(*c)).collect();
+        verdict(words).or(match bare.as_str() {
+            "嗯" | "嗯嗯" | "y" | "👍" | "👌" | "🆗" => Some(true),
+            "n" | "👎" => Some(false),
+            _ => None,
+        })
+    }
+
     /// 要点头的那件念出来的样子：「要在 work 里跑命令：rm -rf dist。要我做吗？」问的这句里不能有「可以」这类字——喇叭里的回声会替你答
     fn wish_speech(data: &Value, call: bool, open: bool) -> String {
         const LONGEST: usize = 60;
@@ -30174,6 +30185,20 @@ mod voice {
                 ["", "嗯", "哦。", "可以吗？", "可以，不过别动 dist", "好，不要", "那就", "可以了", "先看看里面有什么", "不要删 dist"]
             {
                 assert_eq!(verdict(said), None, "{said}");
+            }
+        }
+
+        #[test]
+        fn typed_yes_or_no() {
+            use super::nodded;
+            for typed in ["嗯", "嗯嗯。", "👍", "👍🏽", "👌️", "Y", "可以", "好的，可以。", "OK!"] {
+                assert_eq!(nodded(typed), Some(true), "{typed}");
+            }
+            for typed in ["👎", "n", "不要", "先别做"] {
+                assert_eq!(nodded(typed), Some(false), "{typed}");
+            }
+            for typed in ["", "嗯？", "哦", "👍 先看看", "可以吗", "可以，不过别动 dist", "你好", "yarn"] {
+                assert_eq!(nodded(typed), None, "{typed}");
             }
         }
 
@@ -34917,6 +34942,23 @@ mod assistant {
             (event.clone(), json!({ "summary": summary }))
         };
         approvals.receipts.iter().filter(|(_, entry)| own(entry)).map(wanted).collect()
+    }
+
+    /// 还在等点头的这件要做什么（「跑命令：npm ci」）；不等了的没有
+    pub fn waits_for_nod(event: &str) -> Option<String> {
+        let approvals = approvals();
+        let words = text(approvals.receipts.get(&event.to_uppercase())?, "text");
+        Some(truncate(words.split_once('\n').map_or(words, |(_, what)| what).trim(), 120))
+    }
+
+    /// 它正回着这个聊天工具里的话，自己停在那儿等批准：(事件 id, 什么时候问的)
+    pub fn own_wish_from(channel: &str) -> Option<(String, String)> {
+        if channel.is_empty() || told_from() != channel {
+            return None;
+        }
+        let approvals = approvals();
+        let own = |entry: &Value| entry["data"]["approvalSession"].is_string() && !entry["data"]["approvalAgent"].is_string();
+        approvals.receipts.iter().find(|(_, entry)| own(entry)).map(|(event, entry)| (event.clone(), text(entry, "at").to_string()))
     }
 
     /// 助手页回执上点的「批准 / 拒绝」（assistant.resolveApproval {eventID, approved, entryID?}，同 Friday 的 AssistantRuntime::resolveApproval）：
@@ -41003,11 +41045,15 @@ mod channels {
         let _ = crate::write_json_file(&posts_path(), &Value::Object(posts.clone()));
     }
 
-    /// 记着发出去的这条（link：tag、card、event）；发的这会儿它可能已经有结局了，核对一遍
+    /// 记着发出去的这条（link：tag、card、event，asks = 问的就是 event 这件）；发的这会儿它可能已经有结局了，核对一遍
     fn keep(id: &str, chat: &str, (message, words): &(String, String), buttons: &Buttons, link: Value) {
-        let mut post = json!({ "at": crate::iso(chrono::Local::now().into()), "chat": chat, "words": words, "buttons": buttons });
+        let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let mut post = json!({ "at": at, "chat": chat, "words": words, "buttons": buttons });
         for key in ["tag", "card", "event"].into_iter().filter(|key| link[*key].is_string()) {
             post[key] = link[key].clone();
+        }
+        if link["asks"] == json!(true) {
+            post["asks"] = json!(true);
         }
         with_posts(|posts| drop(posts.insert(format!("{id}/{message}"), post)));
         if let Some(subject) = link["card"].as_str().or(link["event"].as_str()) {
@@ -41212,6 +41258,13 @@ mod channels {
         trimmed.strip_prefix('（').and_then(|rest| rest.strip_suffix('）')).filter(|inner| !inner.is_empty()).unwrap_or(trimmed).to_string()
     }
 
+    /// 每个聊天里最后发出去的那条（渠道|聊天 → 消息 id）：紧跟着它回的「可以」才是冲它说的
+    static LATEST: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    fn latest(id: &str, chat: &str, message: &str) {
+        LATEST.lock().unwrap().insert(format!("{id}|{chat}"), message.to_string());
+    }
+
     /// 发一段（纯文本、超长切条）：回最后一条的消息 id；发不出去回原因（切的几条有一条没发出去就停）
     fn send_split(id: &str, chat: &str, words: &str, reply_to: &str, buttons: &Buttons) -> Result<(String, String), String> {
         send_plain(id, chat, &plain_text(words), reply_to, buttons)
@@ -41224,7 +41277,10 @@ mod channels {
         for (index, part) in parts.iter().enumerate() {
             let buttons = if index + 1 == parts.len() && platform.buttons() { buttons.clone() } else { Vec::new() };
             match platform.send(chat, part, if index == 0 { reply_to } else { "" }, &buttons) {
-                Ok(message) => last = Ok((message, part.to_string())),
+                Ok(message) => {
+                    latest(id, chat, &message);
+                    last = Ok((message, part.to_string()));
+                }
                 Err(error) => {
                     crate::serve_log("channels", &format!("{id} 发不出去：{error}"));
                     return Err(error);
@@ -41504,9 +41560,129 @@ mod channels {
         true
     }
 
+    /// 「可以」「不要」：紧跟着等确认的那条回的，或者引用它回的，同点它下面的「批准 / 拒绝」。不是冲它说的回 false（照常交给助手）
+    fn answer_approval(id: &str, message: &Inbound, words: &str) -> bool {
+        let Some(yes) = crate::voice::nodded(words) else { return false };
+        let chat = &message.chat_key;
+        let prefix = format!("{id}/");
+        // 这个聊天里等着的几件：头一次什么时候说到的、问过没有（助手的话里提到的不算问）
+        let mut waiting: std::collections::BTreeMap<String, (String, bool)> = Default::default();
+        for (key, post) in POSTS.lock().unwrap().iter() {
+            let Some(event) = post["event"].as_str().filter(|_| key.starts_with(&prefix) && post["chat"] == json!(chat)) else { continue };
+            let (at, asks) = (text(post, "at").to_string(), post["asks"] == json!(true));
+            let one = waiting.entry(event.to_uppercase()).or_insert_with(|| (at.clone(), asks));
+            *one = (at.min(one.0.clone()), asks || one.1);
+        }
+        waiting.retain(|event, _| crate::assistant::waits_for_nod(event).is_some());
+        // 助手自己停下来等的那件不用紧跟着：它停着，后面不会是在问别的
+        let own = crate::assistant::own_wish_from(id).filter(|_| reply_chat(id).as_ref() == Some(chat)).map(|(event, at)| {
+            waiting.entry(event.clone()).or_insert((at, false));
+            event
+        });
+        let quoted = !message.reply_to.is_empty();
+        let about = if quoted {
+            post(id, &message.reply_to)
+        } else {
+            LATEST.lock().unwrap().get(&format!("{id}|{chat}")).cloned().map(|last| post(id, &last)).unwrap_or_default()
+        };
+        // 最后发的是张卡片：先当是在答它
+        let card = about["card"].as_str().and_then(crate::assistant::question).is_some_and(|question| question["state"] == "pending");
+        // 回的是助手的话、里面提到了这件：那句可能还问了别的，让它自己听（它能用 resolve_approval 批）
+        let asked = about["event"].as_str().filter(|_| about["asks"] == json!(true));
+        let aimed = asked.map(str::to_uppercase).filter(|event| waiting.contains_key(event));
+        let Some(event) = aimed.or_else(|| own.filter(|_| !quoted && !card)) else { return false };
+        LAST_CHAT.lock().unwrap().insert(id.to_string(), chat.clone());
+        if !quoted && waiting.len() > 1 {
+            crate::assistant::heard(words, id, json!({}));
+            let how = match platform(id).is_some_and(|platform| platform.buttons()) {
+                true => "引用那条再回一次，或者点它下面的按钮",
+                false => "到 Friday 里点批准",
+            };
+            reply(id, chat, &format!("有 {} 件在等你点头，不知道你说的是哪件：{how}。", waiting.len()));
+            return true;
+        }
+        let (at, asks) = &waiting[&event];
+        let sure = *asks && (quoted || !just_now(at));
+        let who = owner_name(id, &message.sender_id);
+        let (channel, chat, about) = (id.to_string(), chat.clone(), event.clone());
+        nod(id, id, &event, yes, words, sure, &who, move |words, again| {
+            if !again {
+                return reply(&channel, &chat, words);
+            }
+            // 再问的这句也是在问这件：挂上按钮，紧跟着回就是答它
+            let entry = crate::assistant::command_reply(words, &channel);
+            let buttons = approve_buttons(&about);
+            let sent = send_split(&channel, &chat, words, "", &buttons);
+            if let Some(entry) = entry {
+                crate::assistant::mark_delivered(&entry, &channel, sent.as_ref().err().map(String::as_str).unwrap_or(""));
+            }
+            if let Ok(sent) = sent {
+                keep(&channel, &chat, &sent, &buttons, json!({ "event": about, "asks": true }));
+            }
+        })
+    }
+
+    /// 问出来不到两秒，还来不及看：这句多半是在说上一件
+    fn just_now(at: &str) -> bool {
+        let at = chrono::DateTime::parse_from_rfc3339(at).ok();
+        at.is_some_and(|at| (chrono::Utc::now() - at.to_utc()).num_milliseconds() < 2000)
+    }
+
+    /// 冲着这件说的：记下这句，交给它那段的大脑，怎样了用 tell 回一句。source：记在哪个来源名下；
+    /// sure：说的准是这件，不准的先问一句（tell 的第二个参数 = 这句是在问它）
+    #[allow(clippy::too_many_arguments)]
+    fn nod(
+        id: &str,
+        source: &str,
+        event: &str,
+        yes: bool,
+        words: &str,
+        sure: bool,
+        name: &str,
+        tell: impl Fn(&str, bool) + Send + 'static,
+    ) -> bool {
+        let allowed = crate::assistant::config()["approveFromChannels"] == json!(true);
+        // 没开的：「不要」当成一句话交过去，也就不做了
+        if !allowed && !yes {
+            return false;
+        }
+        crate::assistant::heard(words, source, json!({}));
+        if !allowed {
+            tell("这件要到 Friday 里批准；在设置 › 助手 里打开「允许在聊天工具里批准」后，在这里回「可以」就行。", false);
+            return true;
+        }
+        if !sure {
+            let what = crate::assistant::waits_for_nod(event).unwrap_or_default();
+            let verb = if yes { "批准" } else { "不做" };
+            tell(&format!("你说的是{verb}「{what}」吗？是就再回一次「{}」。", words.trim()), true);
+            return true;
+        }
+        if yes && crate::assistant::own_wish_from(id).is_some_and(|(own, _)| own == event) {
+            typing(id);
+        }
+        let kind = channel(id).map(|config| text(&config, "kind").to_string()).unwrap_or_default();
+        let (who, name, event) = (format!("{name}在 {} 里", kind_title(&kind)), name.to_string(), event.to_string());
+        // 要问大脑：别卡着收消息的线程
+        std::thread::spawn(move || match crate::assistant::resolve_approval_event(&event, yes, &who, &name) {
+            Ok(_) => tell(if yes { "好，批准了。" } else { "好，不做了。" }, false),
+            Err(error) => tell(&format!("{error}。"), false),
+        });
+        true
+    }
+
+    /// P2P 文字里回的「可以」「不要」：助手正回着这个渠道的话、自己停下来等的那件（问的时候通道里也发了）
+    pub fn nod_in_text(id: &str, sender: &str, words: &str, source: &str) -> bool {
+        let Some((yes, (event, asked))) = crate::voice::nodded(words).zip(crate::assistant::own_wish_from(id)) else { return false };
+        let from = source.to_string();
+        nod(id, source, &event, yes, words, !just_now(&asked), &owner_name(id, sender), move |words, _| {
+            crate::calls::text_push(words);
+            crate::assistant::command_reply(words, &from);
+        })
+    }
+
     /// 交给助手（引用回复了带 #短号 的回执、刚点了「接着做」：前面补上 #短号，由助手的直达处理）
     fn submit(id: &str, message: &Inbound, words: &str, attachments: &[String], spoken: bool) {
-        if attachments.is_empty() && answer_card(id, message, words) {
+        if attachments.is_empty() && (answer_approval(id, message, words) || answer_card(id, message, words)) {
             return;
         }
         let chat = format!("{id}|{}", message.chat_key);
@@ -41882,8 +42058,9 @@ mod channels {
             }
         };
         let media = Media { duration, wave, ..Media::of(&path) };
-        if let Err(error) = platform.send_media(chat, &media) {
-            hint(id, chat, &format!("（语音没发出去：{error}）"));
+        match platform.send_media(chat, &media) {
+            Ok(message) => latest(id, chat, &message),
+            Err(error) => hint(id, chat, &format!("（语音没发出去：{error}）")),
         }
     }
 
@@ -41893,12 +42070,17 @@ mod channels {
     }
 
     /// 等确认的回执上的按钮：开了「在聊天工具里批准」挂「批准 / 拒绝」；没开补一句去哪确认（同 Friday 的 receiptButtons）
-    fn approval_buttons(event: Option<&str>, words: &mut String) -> Buttons {
+    /// keys：这个聊天工具能加按钮；不能的写上回什么
+    fn approval_buttons(event: Option<&str>, words: &mut String, keys: bool) -> Buttons {
         if crate::assistant::config()["approveFromChannels"] != json!(true) {
-            words.push_str("\n（请到 Friday 里确认；设置 › 助手 里打开「允许在聊天工具里批准」后这里会有按钮）");
+            let then = if keys { "这里会有按钮" } else { "在这里回「可以」就行" };
+            words.push_str(&format!("\n（请到 Friday 里确认；设置 › 助手 里打开「允许在聊天工具里批准」后{then}）"));
             return Vec::new();
         }
-        event.map(approve_buttons).unwrap_or_default()
+        if !keys && event.is_some() {
+            words.push_str("\n（回「可以」就批准，回「不要」就拒绝）");
+        }
+        event.filter(|_| keys).map(approve_buttons).unwrap_or_default()
     }
 
     /// 助手的话说到的会话正等着确认（说到的里只有一段在等）：是哪件，这条上挂「批准 / 拒绝」（同 Friday 的 mentionedApproval；开了「在聊天工具里批准」才挂）
@@ -41993,7 +42175,8 @@ mod channels {
     fn write_live(platform: &dyn Platform, id: &str, chat: &str, entry: &str, inbox: &std::sync::mpsc::Receiver<Step>) {
         // 开不成的（那个聊天里已经有一条在写……）：说完了整条发
         let mut stream = platform.open_stream(chat).map_err(|error| crate::serve_log("channels", &format!("{id} 没开成流：{error}"))).ok();
-        if stream.is_some() {
+        if let Some(stream) = &stream {
+            latest(id, chat, &stream.message);
             TYPING.lock().unwrap().remove(id);
         }
         // 写不进去了就不再写，收尾时对账
@@ -42152,8 +42335,11 @@ mod channels {
                     let Some(platform) = platform(&id) else { continue };
                     if !platform.media() {
                         hint(&id, &chat, &format!("（{} 发不了文件：{}）", title(&id), file_name(path)));
-                    } else if let Err(error) = platform.send_media(&chat, &Media::of(path)) {
-                        hint(&id, &chat, &format!("（「{}」没发出去：{error}）", file_name(path)));
+                        continue;
+                    }
+                    match platform.send_media(&chat, &Media::of(path)) {
+                        Ok(message) => latest(&id, &chat, &message),
+                        Err(error) => hint(&id, &chat, &format!("（「{}」没发出去：{error}）", file_name(path))),
                     }
                 }
             }
@@ -42202,15 +42388,9 @@ mod channels {
             for (id, chat) in targets {
                 let Some(platform) = platform(&id) else { continue };
                 let mut words = words.clone();
-                let buttons = match platform.buttons() {
-                    true => approval_buttons(Some(&event), &mut words),
-                    false => {
-                        words.push_str("\n（请到 Friday 里确认）");
-                        Vec::new()
-                    }
-                };
+                let buttons = approval_buttons(Some(&event), &mut words, platform.buttons());
                 if let Ok(sent) = send_split(&id, &chat, &words, "", &buttons) {
-                    keep(&id, &chat, &sent, &buttons, json!({ "tag": null, "event": event }));
+                    keep(&id, &chat, &sent, &buttons, json!({ "event": event, "asks": true }));
                 }
             }
         });
@@ -42276,8 +42456,8 @@ mod channels {
                 };
                 let buttons: Buttons = match (&tag, kind.as_str()) {
                     // 等确认的：批准 / 拒绝（开了「在聊天工具里批准」才有；同 Friday 的 receiptButtons）
-                    (Some(_), "receipt") if words.starts_with("等确认") && platform.buttons() => {
-                        approval_buttons(event.as_deref(), &mut words)
+                    (Some(_), "receipt") if words.starts_with("等确认") => {
+                        approval_buttons(event.as_deref(), &mut words, platform.buttons())
                     }
                     (Some(tag), "receipt") => {
                         vec![vec![("接着做…".to_string(), format!("direct:{tag}")), ("看看现在".to_string(), format!("status:{tag}"))]]
@@ -42291,7 +42471,7 @@ mod channels {
                 if let Ok(sent) = sent
                     && (tag.is_some() || event.is_some())
                 {
-                    keep(&id, &chat, &sent, &buttons, json!({ "tag": tag, "event": event }));
+                    keep(&id, &chat, &sent, &buttons, json!({ "tag": tag, "event": event, "asks": tag.is_some() && event.is_some() }));
                 }
             }
         });
@@ -45476,7 +45656,8 @@ mod calls {
                     }
                     if kind == "text" {
                         let words = text(&message, "textContent").trim().to_string();
-                        if !words.is_empty() {
+                        let sender = self.text.peer.to_string();
+                        if !words.is_empty() && !crate::channels::nod_in_text(&self.text.channel, &sender, &words, &self.text.source) {
                             // 是打字：不念、不按口语回
                             let _ = crate::assistant::say_from(&words, &self.text.source, &[]);
                         }

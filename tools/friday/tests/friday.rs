@@ -5231,6 +5231,20 @@ fn channel_replies_show_on_the_assistant_page() {
     assert!(client.reply(answering).get("error").is_none());
     assert_eq!(settled(&mut client, &card, "answered"), "已选：新建一个；标题、表单");
     finish(&mut resident, "b4", json!({ "answer": "（不说）", "stopped": false, "error": null }));
+
+    // 会话要批准的：不能加按钮，写上回什么；紧跟着回「可以」就批准了
+    client.request("assistant.settings.update", json!({ "approveFromChannels": true, "autoWakesPerHour": 0 }));
+    let approval = json!({ "call": "k1", "tool": "run_shell", "summary": "跑命令：npm ci", "agent": null, "waiting": true });
+    push(&mut resident, SESSION, "t1", "approval", approval);
+    let wants = "跑命令：npm ci\n（回「可以」就批准，回「不要」就拒绝）";
+    assert!(wait_until(10, || sent().last().is_some_and(|words| words.ends_with(wants))), "{:?}", sent());
+    std::thread::sleep(Duration::from_millis(2100));
+    inbound("可以");
+    let message = resident.wait_for(60, |message| message["method"] == "approvals.resolve").expect("没交给大脑");
+    assert_eq!((&message["params"]["call"], &message["params"]["decision"]), (&json!("k1"), &json!("allow")));
+    reply(&mut resident, &message, json!({ "resolved": true }));
+    push(&mut resident, SESSION, "t1", "approval", json!({ "call": "k1", "tool": "run_shell", "waiting": false, "approved": true }));
+    assert!(wait_until(10, || sent().last().is_some_and(|words| words == "好，批准了。")), "{:?}", sent());
     let before = sent().len();
 
     // 5. 发不出去（渠道停了）：记成没发到、带原因；后来发成的不盖掉（同一条只发一次，这里看记下的）
@@ -5554,6 +5568,170 @@ fn what_waits_for_you_outlives_the_brain() {
     let all = rig.client.request("assistant.subscribe", json!({ "count": 50 }))["entries"].clone();
     let card = all.as_array().unwrap().iter().find(|entry| entry["data"]["question"]["call"] == "q1").unwrap().clone();
     assert_eq!(card["data"]["question"]["state"], "closed", "{card}");
+}
+
+/// 聊天工具里等确认的那条发出去以后，紧跟着回「可以」「不要」、或者引用它回，同点它下面的按钮；隔着别的话的照常交给助手；
+/// 几件一起等着的问是哪件；刚发出去就到的（多半是在说上一件）先问是不是说这件；没开「在聊天工具里批准」的说去哪开
+#[test]
+fn a_typed_yes_is_a_nod() {
+    let mut rig = Rig::new("friday-typed-nod");
+    rig.client.request("assistant.settings.update", json!({ "approveFromChannels": true, "pushRule": "all" }));
+    rig.add("telegram", "7");
+    let (log, updates) = (rig.log.clone(), rig.updates.clone());
+    let mut count = 0;
+    // 在 Telegram 里说；quoted：引用哪条
+    let mut says = |words: &str, quoted: &Value| {
+        count += 1;
+        let mut message = json!({ "message_id": 900 + count, "chat": { "id": 7, "type": "private" }, "from": { "id": 7, "first_name": "小王" }, "text": words });
+        if !quoted.is_null() {
+            message["reply_to_message"] = json!({ "message_id": quoted["_id"] });
+        }
+        updates.lock().unwrap().push(json!({ "update_id": count, "message": message }));
+    };
+    let seen = |method: &str, what: &str| -> Vec<Value> {
+        let has = |body: &Value| body["text"].as_str().is_some_and(|text| text.contains(what));
+        log.lock().unwrap().iter().filter(|(name, body)| name == method && has(body)).map(|(_, body)| body.clone()).collect()
+    };
+    // 发到聊天里的、说到 what 的第 n 条
+    let posted = |what: &str, n: usize| -> Value {
+        assert!(wait_until(15, || seen("sendMessage", what).len() >= n), "没发「{what}」：{:?}", log.lock().unwrap());
+        seen("sendMessage", what)[n - 1].clone()
+    };
+    let edited =
+        |what: &str| assert!(wait_until(15, || !seen("editMessageText", what).is_empty()), "没改成「{what}」：{:?}", log.lock().unwrap());
+    let ask = |rig: &mut Rig, session: &str, turn: &str, call: &str, summary: &str| {
+        let data = json!({ "call": call, "tool": "run_shell", "summary": summary, "agent": null, "waiting": true });
+        push(&mut rig.resident, session, turn, "approval", data);
+    };
+    // 交给大脑的：哪段的哪件、批没批；照真的大脑回话、报它不等了
+    let decided = |rig: &mut Rig, turn: &str| -> (String, bool) {
+        let resolve = rig.resident.wait_for(20, |message| message["method"] == "approvals.resolve").expect("没交给大脑");
+        reply(&mut rig.resident, &resolve, json!({ "resolved": true }));
+        let (session, call) = (resolve["params"]["session"].as_str().unwrap().to_string(), resolve["params"]["call"].clone());
+        let yes = resolve["params"]["decision"] == "allow";
+        push(
+            &mut rig.resident,
+            &session,
+            turn,
+            "approval",
+            json!({ "call": call, "tool": "run_shell", "waiting": false, "approved": yes }),
+        );
+        (call.as_str().unwrap().to_string(), yes)
+    };
+    let quiet = |rig: &mut Rig| {
+        assert!(rig.resident.wait_for(1, |m| m["method"] == "approvals.resolve" || m["method"] == "sense").is_none(), "不该交的交了")
+    };
+    // 来得及看了
+    let read = || std::thread::sleep(Duration::from_millis(2100));
+    let none = Value::Null;
+
+    // 助手自己要做的
+    says("清一下旧的", &none);
+    rig.take_turn("a1");
+    let own = rig.session.clone();
+    ask(&mut rig, &own, "a1", "c1", "跑命令：rm -rf old");
+    let first = posted("rm -rf old", 1);
+    assert!(first["reply_markup"]["inline_keyboard"].is_array(), "{first}");
+    says("可以", &none);
+    posted("你说的是批准「跑命令：rm -rf old」吗？是就再回一次「可以」。", 1);
+    quiet(&mut rig);
+    read();
+    says("好的，可以。", &none);
+    assert_eq!(decided(&mut rig, "a1"), ("c1".into(), true));
+    edited("——已批准（小王）");
+    posted("好，批准了。", 1);
+    ask(&mut rig, &own, "a1", "c2", "跑命令：rm -rf dist");
+    posted("rm -rf dist", 1);
+    read();
+    says("不要", &none);
+    assert_eq!(decided(&mut rig, "a1"), ("c2".into(), false));
+    edited("——已拒绝（小王）");
+    posted("好，不做了。", 1);
+    // 说了别的：照旧打断它
+    ask(&mut rig, &own, "a1", "c3", "跑命令：rm -rf tmp");
+    posted("rm -rf tmp", 1);
+    read();
+    says("可以，不过先看看里面有什么", &none);
+    assert!(rig.take_turn("a2").contains("先看看里面"));
+    rig.push("a2", "text", json!({ "text": "里面有三个文件。" }));
+    rig.finish("a2", "里面有三个文件。");
+    posted("里面有三个文件。", 1);
+
+    // 别的会话要批准的：紧跟着那条回
+    push(&mut rig.resident, SESSION, "t1", "turn.started", json!({ "text": "做个登录页", "origin": { "kind": "user" } }));
+    ask(&mut rig, SESSION, "t1", "k1", "跑命令：cargo clean");
+    posted("cargo clean", 1);
+    read();
+    says("👍🏻", &none);
+    assert_eq!(decided(&mut rig, "t1"), ("k1".into(), true));
+    posted("好，批准了。", 2);
+    // 隔着助手的话：在答它问的（就是说到了这件也一样），交给它听；引用那条的算
+    ask(&mut rig, SESSION, "t1", "k2", "跑命令：npm ci");
+    let second = posted("npm ci", 1);
+    says("那边在等什么", &none);
+    rig.take_turn("a3");
+    let told = format!("#{} 在等你批准，要我先看看它改了什么吗？", &SESSION[..4]);
+    rig.push("a3", "text", json!({ "text": told }));
+    rig.finish("a3", &told);
+    let told = posted("要我先看看它改了什么吗", 1);
+    assert!(told["reply_markup"]["inline_keyboard"].is_array(), "{told}");
+    read();
+    says("可以", &none);
+    assert!(rig.take_turn("a4").contains("可以"));
+    rig.push("a4", "text", json!({ "text": "看过了，没问题。" }));
+    rig.finish("a4", "看过了，没问题。");
+    posted("看过了，没问题。", 1);
+    says("可以", &second);
+    assert_eq!(decided(&mut rig, "t1"), ("k2".into(), true));
+    posted("好，批准了。", 3);
+
+    // 别的会话的，刚发出去就到：也先问
+    ask(&mut rig, SESSION, "t1", "k6", "跑命令：npm publish");
+    posted("npm publish", 1);
+    says("不要", &none);
+    let check = posted("你说的是不做「跑命令：npm publish」吗？是就再回一次「不要」。", 1);
+    assert!(check["reply_markup"]["inline_keyboard"].is_array(), "{check}");
+    quiet(&mut rig);
+    read();
+    says("不要", &none);
+    assert_eq!(decided(&mut rig, "t1"), ("k6".into(), false));
+    edited("是就再回一次「不要」。\n——已拒绝（小王）");
+    posted("好，不做了。", 2);
+
+    // 两件一起等着：问是哪件
+    ask(&mut rig, SESSION, "t1", "k3", "跑命令：make one");
+    let third = posted("make one", 1);
+    ask(&mut rig, SESSION, "t1", "k4", "跑命令：make two");
+    posted("make two", 1);
+    read();
+    says("行", &none);
+    posted("有 2 件在等你点头，不知道你说的是哪件：引用那条再回一次，或者点它下面的按钮。", 1);
+    quiet(&mut rig);
+    says("行", &third);
+    assert_eq!(decided(&mut rig, "t1"), ("k3".into(), true));
+    posted("好，批准了。", 4);
+    // 刚回的那句隔在后面了：引用着说
+    let fourth = seen("sendMessage", "make two")[0].clone();
+    says("不行", &fourth);
+    assert_eq!(decided(&mut rig, "t1"), ("k4".into(), false));
+
+    // 没开：说去哪开，它接着等
+    rig.client.request("assistant.settings.update", json!({ "approveFromChannels": false }));
+    says("再清一次", &none);
+    rig.take_turn("a5");
+    ask(&mut rig, &own, "a5", "c5", "跑命令：rm -rf cache");
+    let last = posted("rm -rf cache", 1);
+    assert!(
+        last["reply_markup"].is_null() && last["text"].as_str().unwrap().contains("打开「允许在聊天工具里批准」后这里会有按钮"),
+        "{last}"
+    );
+    says("可以", &none);
+    posted("这件要到 Friday 里批准", 1);
+    quiet(&mut rig);
+    // 助手页上都看得到
+    let entries = rig.client.request("assistant.subscribe", json!({ "count": 60 }))["entries"].clone();
+    let texts: Vec<&str> = entries.as_array().unwrap().iter().filter_map(|entry| entry["text"].as_str()).collect();
+    assert!(["好的，可以。", "👍🏻", "行", "好，批准了。"].iter().all(|words| texts.contains(words)), "{texts:?}");
 }
 
 /// 助手自己停在那儿等批准：常驻那份重启过，大脑还在等的照旧（这时开语音就念出来问）；大脑没了，它那一轮不接着做，收掉、不再问
