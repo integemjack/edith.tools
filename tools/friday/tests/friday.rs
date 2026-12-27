@@ -1570,7 +1570,8 @@ fn storage_moves_there_and_back() {
     restart(&mut client);
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let lines = writer.join().unwrap();
-    assert_eq!(read(log.clone()).lines().count(), lines);
+    let there_too = read(folder.join("projects/p/sessions/b.jsonl")).lines().count();
+    assert_eq!(read(log.clone()).lines().count().max(there_too), lines, "丢了字");
     let mut client = start(&old);
     let state = client.request("storage.get", json!({}));
     assert!(state["error"].as_str().is_some_and(|error| error.contains("还有程序在往里写")), "{state}");

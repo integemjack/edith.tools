@@ -17728,8 +17728,8 @@ mod storage {
             Err(reason)
         };
         // 抄完再看一遍：抄的这会儿又写过的（还有程序没停）再抄，直到静了一会儿也没有变的；不然删旧的时候新写的就没了。
-        // 看一遍只要一两毫秒：机器忙的时候正在写的恰好停一下，不算没人在写
-        let (mut round, mut quiet) = (0, false);
+        // 静够一秒才算：机器忙的时候正在写的会卡住几百毫秒，不算没人在写
+        let (mut round, mut quiet) = (0, 0);
         loop {
             let mut fresh = false;
             for (relative, size) in files_in(&from, &[]) {
@@ -17761,14 +17761,14 @@ mod storage {
                 }
             }
             if !fresh {
-                if quiet {
+                if quiet == 5 {
                     break;
                 }
-                quiet = true;
+                quiet += 1;
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 continue;
             }
-            (round, quiet) = (round + 1, false);
+            (round, quiet) = (round + 1, 0);
             if round > 5 {
                 return fail(&copied, "还有程序在往里写，停不下来：关掉别的窗口再搬".into());
             }
@@ -17783,12 +17783,17 @@ mod storage {
             return fail(&copied, error);
         }
         let _ = std::fs::remove_file(to.join(HALF));
-        // 搬好了：旧的删掉（默认位置留着 storage.json）；停掉了的大脑、常驻那份的登记也删
-        for (relative, stamp) in &copied {
-            let source = from.join(relative);
-            // 刚才落盘的那会儿又写了的：再抄一次
-            if std::fs::symlink_metadata(&source).is_ok_and(|meta| meta.is_file() && (meta.len(), meta.modified().ok()) != *stamp) {
-                let _ = std::fs::copy(&source, to.join(relative));
+        // 搬好了：旧的删掉（默认位置留着 storage.json）；停掉了的大脑、常驻那份的登记也删。
+        // 先都改个名：再按名字来写的写不进去了；正打开着的等它写完。这才看落盘那会儿又写过没有，写过再抄一次——看完到删掉之间不会丢字
+        let aside = |relative: &String| {
+            let (source, aside) = (from.join(relative), from.join(format!("{relative}.edith-moved")));
+            if std::fs::rename(&source, &aside).is_ok() { aside } else { source }
+        };
+        let old_files: Vec<PathBuf> = copied.keys().map(aside).collect();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        for (source, (relative, stamp)) in old_files.iter().zip(&copied) {
+            if std::fs::symlink_metadata(source).is_ok_and(|meta| meta.is_file() && (meta.len(), meta.modified().ok()) != *stamp) {
+                let _ = std::fs::copy(source, to.join(relative));
             }
             let _ = std::fs::remove_file(source);
         }
