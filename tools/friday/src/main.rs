@@ -27395,6 +27395,151 @@ mod voice {
         format!("{}\n细节在{}。", head[..cut].trim(), if call { "聊天里" } else { "屏幕上" })
     }
 
+    /// 它要做一件得你点头的事，停下来等着（assistant::ask_own_approval 那条回执）
+    struct Wish {
+        event: String,
+        turn: String,
+        /// 念的是什么：最后念的是它，「可以」才是在答它
+        words: String,
+        /// 念过了（只写不念的：屏幕上有了）
+        told: bool,
+        /// 在这说「可以」算数（电话里要开着「在聊天工具里批准」）
+        open: bool,
+        /// 派出去的子智能体要做的：它自己没停
+        helper: bool,
+        /// 没听明白，说过几次怎么答
+        hints: u8,
+        /// 你答了什么，正交给大脑
+        said: Option<bool>,
+    }
+
+    /// 答它的话，去掉前后带的「那就」「吧」再看（quiz::nod 是打字的那份）。「嗯」「哦」不算：碰一下麦克风也常听成这个
+    const YES: &[&str] = &[
+        "可以",
+        "好",
+        "行",
+        "是",
+        "对",
+        "要",
+        "做",
+        "你做",
+        "你去做",
+        "去做",
+        "可以做",
+        "去",
+        "执行",
+        "批准",
+        "同意",
+        "允许",
+        "允许执行",
+        "准",
+        "没问题",
+        "确认",
+        "确定",
+        "继续",
+        "都行",
+        "都可以",
+        "跑",
+        "删",
+        "写",
+        "改",
+        "ok",
+        "okay",
+        "yes",
+        "yep",
+        "yeah",
+        "sure",
+        "goahead",
+        "doit",
+    ];
+    const NO: &[&str] = &[
+        "不",
+        "不行",
+        "不要",
+        "不用",
+        "不可以",
+        "不好",
+        "不做",
+        "不要做",
+        "不是",
+        "不对",
+        "不批准",
+        "不同意",
+        "不允许",
+        "否",
+        "别",
+        "别做",
+        "别跑",
+        "别删",
+        "别写",
+        "别改",
+        "别执行",
+        "拒绝",
+        "取消",
+        "先别",
+        "先别做",
+        "先不",
+        "先不要",
+        "先不用",
+        "先不做",
+        "no",
+        "nope",
+        "dont",
+    ];
+
+    /// 一句话是不是就在说「做」/「不做」：断开的几截都是一个意思才算（「好，做吧」；「可以，不过别动 dist」不是）
+    fn verdict(said: &str) -> Option<bool> {
+        let part = |part: &str| {
+            let plain = plain(part);
+            let core = ["嗯嗯", "嗯", "哦", "那就", "那", "就"].iter().find_map(|head| plain.strip_prefix(head)).unwrap_or(&plain);
+            let core = core.trim_end_matches(|c| "吧啊呀呢嘞哈的".contains(c));
+            let core = if repeats(core, NO) { core } else { core.strip_suffix('了').filter(|core| repeats(core, NO)).unwrap_or(core) };
+            match () {
+                _ if core.is_empty() => Err(true),
+                _ if repeats(core, NO) => Ok(false),
+                _ if repeats(core, YES) => Ok(true),
+                _ => Err(false),
+            }
+        };
+        let mut all = None;
+        for one in said.split(|c: char| c.is_whitespace() && !said.is_ascii() || "，,。.！!、；;？?".contains(c)) {
+            match part(one) {
+                Ok(yes) if all.is_none_or(|all| all == yes) => all = Some(yes),
+                Err(true) => {}
+                _ => return None,
+            }
+        }
+        all
+    }
+
+    /// 要点头的那件念出来的样子：「要在 work 里跑命令：rm -rf dist。要我做吗？」问的这句里不能有「可以」这类字——喇叭里的回声会替你答
+    fn wish_speech(data: &Value, call: bool, open: bool) -> String {
+        const LONGEST: usize = 60;
+        let summary = data["summary"].as_str().unwrap_or("").trim();
+        let summary = summary.split("（钩子：").next().unwrap_or(summary);
+        let (body, at) = summary.strip_suffix('）').and_then(|rest| rest.rsplit_once("（在 ")).unwrap_or((summary, ""));
+        let leaf = |path: &str| path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("").to_string();
+        let (what, thing) = body.split_once('：').unwrap_or(("做一件事", body));
+        let thing = thing.trim();
+        let absolute = thing.starts_with('/') || thing.get(1..3) == Some(":/");
+        let place = Some(leaf(at)).filter(|at| !at.is_empty()).map(|at| format!("在 {at} 里")).unwrap_or_default();
+        let whole = if call { "聊天里" } else { "屏幕上" };
+        let what = match () {
+            // 给工具的一串参数：念了也听不懂
+            _ if thing.starts_with('{') => {
+                let tool = what.rsplit(' ').next().unwrap_or(what);
+                format!("用「{}」，细节在{whole}", crate::tool_look(tool).map_or(tool, |look| look.0))
+            }
+            _ if absolute && !thing.contains(char::is_whitespace) => format!("{what}：{}", leaf(thing)),
+            _ if thing.contains('\n') || thing.chars().count() > LONGEST => {
+                let head: String = thing.lines().next().unwrap_or("").chars().take(LONGEST).collect();
+                format!("{what}：{}。后面还有，全的在{whole}", head.trim())
+            }
+            _ => format!("{what}：{thing}"),
+        };
+        format!("要{place}{what}。{}", if open { "要我做吗？" } else { "这件得在电脑上点批准。" })
+    }
+
     /// 听到了、先不交的。until：话没说完，等到这时候；None：随身模式，等它说完、空下来（assistant::ambient）
     struct Kept {
         words: String,
@@ -27454,6 +27599,9 @@ mod voice {
         latest: String,
         /// 主动说的，等有空当再念
         notices: std::collections::VecDeque<(Instant, String)>,
+        /// 等你点头的，一件一件问；这句开口的时候在问哪件（说到一半才问的，那句不是在答它）、喇叭里响着的是什么
+        wishes: std::collections::VecDeque<Wish>,
+        answering: Option<(String, String)>,
         /// 开头看着像「（不说）」的先攒着
         held_back: String,
         /// 发了打断、还没收到「已打断」的有几次（一次回一条）：这时到的音频是打断前念的，丢掉
@@ -27572,6 +27720,58 @@ mod voice {
             self.flush();
         }
 
+        /// 这一轮又写了一段：交给它念。换到新的回答的，旧的到这为止
+        fn tell(&mut self, words: &str) {
+            // 新回答的头一段：前面应过一声的接着算
+            if self.turnover != Turnover::Step && self.idle.take().is_some() && !self.telling.text.is_empty() {
+                self.telling = Telling::default();
+            }
+            if self.turnover == Turnover::Text {
+                self.turnover = Turnover::Sound;
+                self.cancel();
+                // 客户端自己念的，声音不经过这里：先告诉它
+                if let Some(Speaker::Own(client)) = &self.speaker {
+                    self.telling.ring(self.playing);
+                    self.turnover = Turnover::None;
+                    self.handed = self.ducked;
+                    if self.playing {
+                        self.state = "speaking".into();
+                    }
+                    crate::notify_clients(std::slice::from_ref(client), "voice.clearAudio", json!({ "next": true }));
+                }
+            }
+            self.telling.text.push_str(words);
+            self.speak(words);
+        }
+
+        /// 正等你点头的那件：问过了，而且最后念的就是它
+        fn wished(&self) -> Option<&Wish> {
+            let wish = self.wishes.front().filter(|wish| wish.told && wish.said.is_none())?;
+            (if self.mute { !wish.helper } else { self.aloud.ends_with(&wish.words) }).then_some(wish)
+        }
+
+        /// 你说「可以」就算数的那件；这会儿响着的话（刚放完的还有个尾巴）
+        fn wishing(&self) -> Option<(String, String)> {
+            let wish = self.wished().filter(|wish| wish.open)?;
+            let words = plain(&wish.words);
+            let tail = words.chars().skip(words.chars().count().saturating_sub(2)).collect();
+            Some((wish.event.clone(), if self.playing { plain(&self.telling.text) } else { tail }))
+        }
+
+        /// 正做着的就是这一轮
+        fn holds(&self, turn: &str) -> bool {
+            !turn.is_empty() && self.turn.as_deref() == Some(turn)
+        }
+
+        /// 停下来等你点头，问完了：是在听
+        fn await_nod(&mut self) -> bool {
+            let quiet = !self.playing && self.flushes == 0 && self.state != "listening" && self.wished().is_some();
+            if quiet {
+                self.state = "listening".into();
+            }
+            quiet
+        }
+
         /// 有空当：你没在说，它没在念、没在想
         fn free(&self) -> bool {
             let busy = self.held || self.hearing || self.playing || self.speaking || self.turn.is_some() || self.enrolling.is_some();
@@ -27643,7 +27843,7 @@ mod voice {
             Some(voice) if voice.sink == Sink::Client(client.to_string()) => json!({
                 "available": true, "own": voice.own(), "pauseMs": patience(), "active": true, "state": voice.state, "caption": voice.caption,
                 "pending": voice.kept.as_ref().map_or(&voice.pending, |kept| &kept.words),
-                "error": voice.error, "held": voice.held, "filtering": voice.filtering, "mute": voice.mute,
+                "error": voice.error, "held": voice.held, "filtering": voice.filtering, "mute": voice.mute, "asks": voice.wishing().is_some(),
             }),
             other => json!({
                 "available": ready.is_ok(), "active": false, "state": "idle", "caption": "", "pending": "",
@@ -27695,6 +27895,7 @@ mod voice {
             return Err("助手正在打电话：挂了再用语音".into());
         }
         start_sink(Sink::Client(client.to_string()), owner, input_rate, output_rate, "voice", own && local_ready().is_err())?;
+        crate::assistant::own_wishes().iter().for_each(|(event, data)| wish("", event, data));
         Ok(state_of(VOICE.lock().unwrap().as_ref(), client))
     }
 
@@ -27778,6 +27979,8 @@ mod voice {
             before: None,
             latest: String::new(),
             notices: Default::default(),
+            wishes: Default::default(),
+            answering: None,
             held_back: String::new(),
             discarding: 0,
             handed: false,
@@ -27954,7 +28157,9 @@ mod voice {
                     // 刚问完你、已经放完了：多半是回答，里头当然有它念过的字
                     voice.over |=
                         voice.playing || !voice.asks() && voice.hushed.is_some_and(|at| at.elapsed() < Duration::from_millis(500));
-                    voice.hearing = true;
+                    if !std::mem::replace(&mut voice.hearing, true) {
+                        voice.answering = voice.wishing();
+                    }
                     if kind == "partial" {
                         voice.caption = event["text"].as_str().unwrap_or("").to_string();
                     }
@@ -27976,18 +28181,19 @@ mod voice {
                     (Some(start), Some(end)) if end > start => end - start,
                     _ => -1,
                 };
-                let (held, over) = with(generation, |voice| {
+                let (held, over, answering) = with(generation, |voice| {
                     voice.caption.clear();
-                    voice.hearing = false;
+                    let asked = voice.answering.take();
+                    let asked = if std::mem::take(&mut voice.hearing) { asked } else { voice.wishing() };
                     if voice.held && !said.is_empty() {
                         voice.pending.push_str(&said);
                     }
-                    (voice.held, std::mem::take(&mut voice.over))
+                    (voice.held, std::mem::take(&mut voice.over), asked)
                 })
-                .unwrap_or((true, false));
+                .unwrap_or((true, false, None));
                 emit_state();
                 if !held && !said.is_empty() {
-                    heard_sentence(generation, &said, vector, duration, over);
+                    heard_sentence(generation, &said, vector, duration, over, answering);
                 }
                 // 这句定稿了（有字时 final 代替 speech_end，原来压低的要等念完才放回来）：交出去的念着的已经停了；
                 // 没交的（附和、杂音、不像你的、随身攒着等它说完的）接着照常念（同 Friday：附和、咳嗽不停）
@@ -28036,6 +28242,7 @@ mod voice {
                         voice.state = "listening".into();
                     }
                 }
+                voice.await_nod();
                 // 你还在说：先压着，听完再定（放出来的话后半句就听不见了）
                 !voice.hearing && std::mem::take(&mut voice.ducked)
             });
@@ -28082,8 +28289,8 @@ mod voice {
     }
 
     /// 听写定稿了一句：在登记就收下；杂音、助手忙时的附和、不像你的不交，叫它停的就停；交了的带上相似度
-    /// over：开口的时候它正响着
-    fn heard_sentence(generation: u64, said: &str, vector: Vec<f32>, duration: i64, over: bool) {
+    /// over：开口的时候它正响着；answering：开口的时候在等你点头的那件、响着的话
+    fn heard_sentence(generation: u64, said: &str, vector: Vec<f32>, duration: i64, over: bool, answering: Option<(String, String)>) {
         // 登记声纹：这句收下（不交给助手）；太短、没算出声纹的不算
         let enrolling = with(generation, |voice| {
             let list = voice.enrolling.as_mut()?;
@@ -28149,7 +28356,9 @@ mod voice {
         let Some((supported, busy, asks, echo, call, source, half)) = with(generation, |voice| {
             let busy = voice.speaking || voice.turn.is_some() || voice.playing;
             let asks = voice.asks();
-            let echo = over && is_echo(said, &voice.aloud);
+            // 在等你点头：短的也要防，和响着的一字不差的不算
+            let echo =
+                over && (is_echo(said, &voice.aloud) || answering.as_ref().is_some_and(|(_, ringing)| ringing.contains(&plain(said))));
             (
                 voice.speaker_supported,
                 busy,
@@ -28169,7 +28378,19 @@ mod voice {
         let stop = (busy || half) && is_stop(said);
         // 助手在说 / 在想时：附和、杂音（不到两个实在的字）不交；刚问了你的，「好」就是回答
         let nod = repeats(said, NODS);
-        if busy && !stop && if nod { !asks } else { meaningful(said) < 2 } {
+        let faint = if nod { !asks } else { meaningful(said) < 2 };
+        let answering = answering.filter(|_| !half).map(|(event, _)| event);
+        let answer = answering.as_ref().and_then(|event| Some((event.clone(), verdict(said)?)));
+        if let (Some(event), None) = (&answering, &answer) {
+            // 「等一下」是还没想好；「嗯」说不准是不是在答：说一声怎么答
+            if stop && said.trim_start().starts_with('等') {
+                return;
+            }
+            if !stop && (nod || faint) {
+                return hint(generation, event, "要做就说「做吧」，不做就说「不要」，我等着。");
+            }
+        }
+        if busy && !stop && answer.is_none() && faint {
             return;
         }
         let filtering = filtering(supported, call);
@@ -28198,6 +28419,10 @@ mod voice {
                         crate::voiceprint::adapt(&vector, duration);
                     }
                 }
+                // 答的那声太短，认不出是谁：别人替你点了头可不行
+                Some(_) if let Some((event, _)) = &answer => {
+                    return hint(generation, event, "太短了，没听出是不是你。说长一点，比如「没问题，你去做吧」，我等着。");
+                }
                 // 太短算不出声纹：助手又在说 / 在想时不交（多半是附和、杂音）。随身模式下电话里的记成旁边的人说的：
                 // 别人聊的那件事一句不落，用户一句「查一下」它才知道是什么（同 Friday）
                 Some(_) if busy && !stop => {
@@ -28217,6 +28442,9 @@ mod voice {
         }
         if stop {
             return interrupt(generation);
+        }
+        if let Some((event, yes)) = answer {
+            return decide(generation, event, yes);
         }
         // 随身模式：它在念 / 在想时用户又开口，多半是在跟旁边的人说话——不打断它，攒着等它说完再交，交了由它判断要不要回；
         // 前面还攒着没交的（等你这句说完）：这句接在后面一起交，不抢到前面。话没说完的（「帮我把」）也先等着，和下一句拼起来
@@ -28242,6 +28470,156 @@ mod voice {
                 }
             }
             None => {}
+        }
+    }
+
+    /// 等你点头，没听明白：说一声怎么答（最多两次，旁边开着电视的话别没完）
+    fn hint(generation: u64, event: &str, words: &str) {
+        let told = with(generation, |voice| {
+            let wish = voice.wishes.front_mut().filter(|wish| wish.event == event && wish.hints < 2)?;
+            wish.hints += 1;
+            wish.words = words.to_string();
+            if !voice.mute {
+                voice.tell(words);
+                voice.flush();
+            }
+            Some(())
+        });
+        if told.flatten().is_some() {
+            emit_state();
+        }
+    }
+
+    /// 你答了「可以」/「不要」：交给大脑。它那边怎样了随后有 approval 事件（granted）
+    fn decide(generation: u64, event: String, yes: bool) {
+        let call = with(generation, |voice| {
+            let wish = voice.wishes.front_mut().filter(|wish| wish.event == event)?;
+            wish.said = Some(yes);
+            Some(matches!(voice.sink, Sink::Call(_)))
+        });
+        let Some(call) = call.flatten() else { return };
+        emit_state();
+        std::thread::spawn(move || {
+            let place = if call { "电话里" } else { "语音里" };
+            let answered = crate::assistant::resolve_approval_event(&event, yes, &format!("你在{place}"), &format!("{place}说的"));
+            let Err(error) = answered else { return };
+            crate::serve_log("voice", &format!("说的「{}」没交到：{error}", if yes { "做" } else { "不做" }));
+            with(generation, |voice| match error.starts_with("没转达到") {
+                true => {
+                    let Some(wish) = voice.wishes.front_mut().filter(|wish| wish.event == event) else { return };
+                    wish.said = None;
+                    wish.words = "没转达到，再说一次。".into();
+                    if !voice.mute {
+                        voice.tell("没转达到，再说一次。");
+                        voice.flush();
+                    }
+                }
+                // 在别处点过了、停了
+                false => voice.wishes.retain(|wish| wish.event != event),
+            });
+            emit_state();
+        });
+    }
+
+    /// 助手自己要做的一件等着批准：念出来问你。它自己这一轮停在那儿，说「可以」就接着做；说别的，这件先不做、听你的
+    pub fn wish(turn: &str, event: &str, data: &Value) {
+        let (elsewhere, by_phone) =
+            (!crate::assistant::told_from().is_empty(), crate::assistant::config()["approveFromChannels"] == json!(true));
+        let generation = {
+            let mut voice = VOICE.lock().unwrap();
+            let Some(voice) = voice.as_mut().filter(|voice| voice.wishes.iter().all(|wish| wish.event != event)) else { return };
+            let call = matches!(voice.sink, Sink::Call(_));
+            let (mine, helper) = (voice.holds(turn), data["agent"].is_string());
+            // 聊天工具里叫它做的在那边问；在打电话，别处叫它做的也不插进来
+            if !mine && (call || elsewhere) {
+                return;
+            }
+            let open = !call || by_phone && !crate::assistant::ambient();
+            if mine && !helper {
+                step_over(voice);
+            }
+            let wish = Wish {
+                event: event.into(),
+                turn: turn.into(),
+                words: wish_speech(data, call, open),
+                told: false,
+                open,
+                helper,
+                hints: 0,
+                said: None,
+            };
+            // 它自己停在那儿的先问
+            let at = voice.wishes.iter().position(|wish| wish.helper && !helper).unwrap_or(voice.wishes.len());
+            voice.wishes.insert(at, wish);
+            voice.generation
+        };
+        beg(generation);
+    }
+
+    /// 排在最前面的那件问一声：它自己这一轮停下来等的，你没在说就问；别的等有空当
+    fn beg(generation: u64) {
+        std::thread::spawn(move || {
+            let step = |voice: &mut Voice| {
+                let wish = voice.wishes.front().filter(|wish| !wish.told)?;
+                let mine = voice.holds(&wish.turn) && !wish.helper;
+                let talking = voice.held || voice.hearing || voice.enrolling.is_some() || voice.kept.is_some() || !voice.pending.is_empty();
+                if !voice.mute && if mine { talking } else { !voice.free() } {
+                    return Some(false);
+                }
+                let words = wish.words.clone();
+                match () {
+                    _ if voice.mute => voice.idle = None,
+                    _ if mine => {
+                        voice.tell(&words);
+                        voice.flush();
+                    }
+                    _ => aloud(voice, &words),
+                }
+                voice.wishes[0].told = true;
+                voice.await_nod();
+                Some(true)
+            };
+            loop {
+                match with(generation, step).flatten() {
+                    Some(false) => std::thread::sleep(Duration::from_millis(100)),
+                    Some(true) => return emit_state(),
+                    None => return,
+                }
+            }
+        });
+    }
+
+    /// 那件不等了。approved：答的是做 / 不做（没有的是停了、你另外说了话）。你说的：应一声；它接着这一轮，又静下来的再应
+    pub fn granted(event: &str, approved: Option<bool>) {
+        let (generation, next) = {
+            let mut voice = VOICE.lock().unwrap();
+            let Some(voice) = voice.as_mut() else { return };
+            let Some(index) = voice.wishes.iter().position(|wish| wish.event == event) else { return };
+            let Some(wish) = voice.wishes.remove(index) else { return };
+            let next = voice.wishes.front().is_some_and(|wish| !wish.told);
+            let goes_on = voice.holds(&wish.turn) && !voice.asking && !wish.helper;
+            if let Some(yes) = approved {
+                let words = if yes { "好。" } else { "好，不做了。" };
+                if goes_on {
+                    voice.state = "thinking".into();
+                    voice.idle = (!voice.mute).then(|| Idle { since: Instant::now(), said: 1 });
+                }
+                match wish.said.filter(|_| !voice.mute && !next) {
+                    Some(_) if goes_on => {
+                        voice.telling = Telling { lead: meaningful(words), ..Telling::default() };
+                        voice.speak(words);
+                        voice.flush();
+                    }
+                    Some(_) => aloud(voice, words),
+                    None => {}
+                }
+            }
+            (voice.generation, next)
+        };
+        emit_state();
+        keep_company(generation);
+        if next {
+            beg(generation);
         }
     }
 
@@ -28430,6 +28808,11 @@ mod voice {
         repeats(said, STOPS)
     }
 
+    /// 只看字母、数字、汉字，英文不分大小写
+    fn plain(text: &str) -> String {
+        text.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
+    }
+
     /// 整句（只看字母、数字、汉字，英文不分大小写）是表里的词，或者表里一个词叠几遍
     fn repeats(said: &str, table: &[&str]) -> bool {
         let words: Vec<char> = said.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
@@ -28583,6 +28966,8 @@ mod voice {
         // 随身时不一定是跟它说的：不先应
         let ambient = in_call() && crate::assistant::ambient();
         let stale = with(generation, |voice| {
+            // 说了别的：等着的那件就先不做了；派出去的问过就不追着问了，还没问的接着问
+            voice.wishes.retain(|wish| wish.helper && !wish.told);
             if let Some(heard) = voice.cut() {
                 crate::assistant::cut_short(&heard, false);
             }
@@ -28610,6 +28995,7 @@ mod voice {
         })
         .flatten();
         keep_company(generation);
+        beg(generation);
         match stale {
             Some(true) => emit("voice.clearAudio", json!({})),
             Some(false) => emit("voice.clearAudio", json!({ "next": true })),
@@ -28801,26 +29187,7 @@ mod voice {
                     Some(std::mem::take(&mut voice.held_back)).filter(|text| !text.is_empty())
                 });
                 if let (Some(text), Some(voice)) = (send, guard.as_mut()) {
-                    // 新回答的头一段：前面应过一声的接着算
-                    if voice.turnover != Turnover::Step && voice.idle.take().is_some() && !voice.telling.text.is_empty() {
-                        voice.telling = Telling::default();
-                    }
-                    if voice.turnover == Turnover::Text {
-                        voice.turnover = Turnover::Sound;
-                        voice.cancel();
-                        // 客户端自己念的，声音不经过这里：先告诉它
-                        if let Some(Speaker::Own(client)) = &voice.speaker {
-                            voice.telling.ring(voice.playing);
-                            voice.turnover = Turnover::None;
-                            voice.handed = voice.ducked;
-                            if voice.playing {
-                                voice.state = "speaking".into();
-                            }
-                            crate::notify_clients(std::slice::from_ref(client), "voice.clearAudio", json!({ "next": true }));
-                        }
-                    }
-                    voice.telling.text.push_str(&text);
-                    voice.speak(&text);
+                    voice.tell(&text);
                 }
                 let begun = guard.as_ref().is_some_and(|voice| voice.own() && voice.state == "speaking");
                 drop(guard);
@@ -28911,6 +29278,7 @@ mod voice {
             voice.state = "listening".into();
             voice.cancel();
             voice.notices.clear();
+            voice.wishes.clear();
             voice.kept.take_if(|kept| kept.until.is_some());
             (voice.turnover, voice.idle, voice.telling) = (Turnover::None, None, Telling::default());
             let turn = voice.turn.take();
@@ -28961,7 +29329,8 @@ mod voice {
                 }
                 .into();
             }
-            begun || finished || back
+            let asked = !playing && voice.await_nod();
+            begun || finished || back || asked
         });
         if changed == Some(true) {
             emit_state();
@@ -29097,9 +29466,12 @@ mod voice {
                         }
                         std::thread::spawn(move || {
                             std::thread::sleep(Duration::from_millis(400));
-                            let pending = with(generation, |voice| std::mem::take(&mut voice.pending)).unwrap_or(pending);
-                            if !pending.trim().is_empty() {
-                                submit(generation, &pending, json!({}));
+                            let (pending, asked) =
+                                with(generation, |voice| (std::mem::take(&mut voice.pending), voice.wishing())).unwrap_or((pending, None));
+                            match asked.zip(verdict(&pending)) {
+                                Some(((event, _), yes)) => decide(generation, event, yes),
+                                None if pending.trim().is_empty() => {}
+                                None => submit(generation, &pending, json!({})),
                             }
                         });
                     }
@@ -29775,6 +30147,49 @@ mod voice {
             for said in ["没有报错吗", "备份", "昨晚的备份放在哪", "再跑一遍"] {
                 assert!(!is_echo(said, aloud), "{said}");
             }
+        }
+
+        #[test]
+        fn says_yes_or_no() {
+            use super::verdict;
+            for said in [
+                "可以",
+                "可以。",
+                "好的，可以。",
+                "行吧",
+                "嗯，做吧",
+                "哦，好",
+                "那就做吧",
+                "好好好",
+                "没问题，你去做吧。",
+                "OK",
+                "Go ahead.",
+            ] {
+                assert_eq!(verdict(said), Some(true), "{said}");
+            }
+            for said in ["不行", "不要了。", "先别做", "别别别", "不用了，不做了", "嗯，不要", "No."] {
+                assert_eq!(verdict(said), Some(false), "{said}");
+            }
+            for said in
+                ["", "嗯", "哦。", "可以吗？", "可以，不过别动 dist", "好，不要", "那就", "可以了", "先看看里面有什么", "不要删 dist"]
+            {
+                assert_eq!(verdict(said), None, "{said}");
+            }
+        }
+
+        #[test]
+        fn what_it_wants_is_said_aloud() {
+            use super::{verdict, wish_speech};
+            use serde_json::json;
+            let say = |summary: &str| wish_speech(&json!({ "summary": summary }), false, true);
+            assert_eq!(say("跑命令：rm -rf dist（在 /Users/me/work）"), "要在 work 里跑命令：rm -rf dist。要我做吗？");
+            assert_eq!(say("写文件：C:/me/a.txt（钩子：先问一声）"), "要写文件：a.txt。要我做吗？");
+            assert_eq!(say("能力的动作 friday__x：{\"a\":1}"), "要用「friday__x」，细节在屏幕上。要我做吗？");
+            let long = say(&format!("跑命令：echo {}\nrm -rf /（在 /w）", "长".repeat(80)));
+            assert!(long.contains("后面还有，全的在屏幕上") && !long.contains("rm -rf"), "{long}");
+            assert!(wish_speech(&json!({ "summary": "跑命令：ls" }), true, false).ends_with("这件得在电脑上点批准。"));
+            // 喇叭里的回声不能替你答
+            assert_eq!(verdict("要我做吗"), None);
         }
 
         #[test]
@@ -34185,7 +34600,10 @@ mod assistant {
                     note(&format!("{who}{result}了助手自己的工具调用：{what}"), "");
                     Ok(format!("已{result}：{what}"))
                 }
-                Ok(false) => Err("已经处理过了".into()),
+                Ok(false) => {
+                    settle_receipt(&mut approvals(), &wanted);
+                    Err("已经处理过了".into())
+                }
                 Err(error) => Err(format!("没转达到：{error}")),
             };
         }
@@ -34295,6 +34713,10 @@ mod assistant {
     fn settled_text(approvals: &Approvals, event: &str) -> (&'static str, String) {
         let by = approvals.resolvers.get(event).map(String::as_str).unwrap_or("");
         let (state, mine, session, someone) = match approvals.outcomes.get(event).copied() {
+            // 它自己那段只能从这儿点：不等了就是没做（大脑重启过，它那一轮不接着做）
+            None if approvals.receipts.get(event).is_some_and(|entry| entry["data"]["approvalSession"].is_string()) => {
+                return ("closed", "没有执行，要做再对它说一声".into());
+            }
             None => return ("closed", "会话已经不在等确认了".into()),
             Some("approved") => ("approved", "已批准", "已在会话里批准", "已批准"),
             Some("denied") => ("denied", "已拒绝", "已在会话里拒绝", "已拒绝"),
@@ -34482,6 +34904,19 @@ mod assistant {
         let over = |entry: &Value| entry["data"]["approvalSession"].is_string() && !entry["data"]["approvalAgent"].is_string();
         let events: Vec<String> = approvals.receipts.iter().filter(|(_, entry)| over(entry)).map(|(event, _)| event.clone()).collect();
         events.iter().for_each(|event| settle_receipt(&mut approvals, event));
+        drop(approvals);
+        events.iter().for_each(|event| crate::voice::granted(event, None));
+    }
+
+    /// 它自己停在那儿等批准的（刚开语音时：接着问；派出去的不追着问）：(事件 id, 念它要的那几样)
+    pub fn own_wishes() -> Vec<(String, Value)> {
+        let approvals = approvals();
+        let own = |entry: &Value| entry["data"]["approvalSession"].is_string() && !entry["data"]["approvalAgent"].is_string();
+        let wanted = |(event, entry): (&String, &Value)| {
+            let summary = text(entry, "text").split_once('\n').map_or("", |(_, summary)| summary);
+            (event.clone(), json!({ "summary": summary }))
+        };
+        approvals.receipts.iter().filter(|(_, entry)| own(entry)).map(wanted).collect()
     }
 
     /// 助手页回执上点的「批准 / 拒绝」（assistant.resolveApproval {eventID, approved, entryID?}，同 Friday 的 AssistantRuntime::resolveApproval）：
@@ -35605,9 +36040,7 @@ mod assistant {
             .collect();
         for one in sessions {
             let session = text(one, "id");
-            if Some(session.to_string()) == session_id() {
-                continue;
-            }
+            let own = Some(session.to_string()) == session_id();
             let waiting = one["waiting"].as_array().cloned().unwrap_or_default();
             let waits = |kind: &str, call: &str| waiting.iter().any(|item| item["type"] == kind && item["data"]["call"] == call);
             let conversation = json!(crate::upper(session));
@@ -35620,15 +36053,24 @@ mod assistant {
             }
             {
                 let mut approvals = approvals();
+                // 派出去的还在干：它们等着的不写在 waiting 里（只有自己这一轮的），不动
+                let out = one["team"].as_u64().is_some_and(|out| out > 0);
                 let gone = |item: &&Value| {
-                    told && item["data"]["conversationID"] == conversation
+                    let data = &item["data"];
+                    let here = data["conversationID"] == conversation || text(data, "approvalSession").eq_ignore_ascii_case(session);
+                    told && here
                         && text(item, "at") < since
-                        && !waits("approval", text(&item["data"], "approvalCall"))
+                        && !waits("approval", text(data, "approvalCall"))
+                        && !(out && data["approvalAgent"].is_string())
                 };
                 let gone: Vec<String> = approvals.receipts.iter().filter(|(_, item)| gone(item)).map(|(event, _)| event.clone()).collect();
-                for event in gone {
-                    settle_receipt(&mut approvals, &event);
-                }
+                gone.iter().for_each(|event| settle_receipt(&mut approvals, event));
+                drop(approvals);
+                gone.iter().for_each(|event| crate::voice::granted(event, None));
+            }
+            // 它自己那段不上状态板
+            if own {
+                continue;
             }
             // 断着的时候交回了、大脑换了一份：没有在干的了
             if one["team"].is_null() && BOARD.lock().unwrap().tracks.get(session).is_some_and(|track| !track.team.is_empty()) {
@@ -35730,6 +36172,15 @@ mod assistant {
             .map(|item| text(&item["data"], "conversationID").to_lowercase())
             .collect();
         asking.extend(approvals().receipts.values().map(|item| text(&item["data"], "conversationID").to_lowercase()));
+        // 助手自己要做的：它那段藏着，stored_session 不给
+        let own: HashSet<String> = approvals()
+            .receipts
+            .values()
+            .map(|item| crate::lower(text(&item["data"], "approvalSession")))
+            .filter(|id| !id.is_empty())
+            .collect();
+        asking.extend(own.iter().cloned());
+        asking.remove("");
         // 状态板上还写着子智能体在干的也核对
         asking.extend(BOARD.lock().unwrap().tracks.iter().filter(|(_, track)| !track.team.is_empty()).map(|(id, _)| id.clone()));
         if asking.is_empty() {
@@ -35738,7 +36189,10 @@ mod assistant {
         let alive: Vec<String> = crate::registry().iter().map(|entry| text(entry, "workspace").to_string()).collect();
         asking
             .into_iter()
-            .filter(|id| crate::stored_session(id).is_none_or(|session| !alive.contains(&crate::workspace_key(&session.cwd))))
+            .filter(|id| match own.contains(id) {
+                true => !alive.contains(&crate::workspace_key(&own_directory(id))),
+                false => crate::stored_session(id).is_none_or(|session| !alive.contains(&crate::workspace_key(&session.cwd))),
+            })
             .filter(|id| !holds_on(id))
             .map(|id| json!({ "id": id, "working": false }))
             .collect()
@@ -35758,8 +36212,14 @@ mod assistant {
             if kind == "approval" {
                 let event = crate::stable_uuid(&[session, "approval", text(data, "call")]);
                 match data["waiting"] == json!(true) {
-                    true => ask_own_approval(session, &event, data),
-                    false => approval_ended(&event, data),
+                    true => {
+                        ask_own_approval(session, &event, data);
+                        crate::voice::wish(turn, &event, data);
+                    }
+                    false => {
+                        approval_ended(&event, data);
+                        crate::voice::granted(&event, data["approved"].as_bool());
+                    }
                 }
             }
             on_own_event(turn, kind, data);
@@ -36573,6 +37033,8 @@ mod assistant {
         /// 这一轮是从哪来的：desktop / voice / receipt / 渠道 id
         source: String,
         last_emit: Option<Instant>,
+        /// 最后几个字还没给界面看（隔 80 毫秒给一次）
+        owed: bool,
         /// 给看的内容，各发到哪几个渠道（同下面的 files）
         details: Vec<(String, Vec<String>)>,
         /// 这一轮用 ask_user 问的（挂在这条回复上，一轮最多一张）
@@ -36950,6 +37412,7 @@ mod assistant {
                     if due {
                         reply.last_emit = Some(Instant::now());
                     }
+                    reply.owed = !due;
                     due.then(|| reply.entry.clone()).flatten()
                 };
                 if let Some(entry) = snapshot {
@@ -36963,15 +37426,19 @@ mod assistant {
             }
             "tool" => {
                 // 这段说完了：在聊天工具里说的，没换行的最后一句也写过去（用工具要好一阵）
-                let said = {
+                let (said, owed) = {
                     let mut reply = REPLY.lock().unwrap();
                     reply.paused = true;
+                    let owed = std::mem::take(&mut reply.owed);
                     let at = reply.entry.as_ref().map_or(0, |entry| text(entry, "text").trim().encode_utf16().count());
                     reply.calls.insert(text(data, "id").to_string(), (at, data["arguments"].clone()));
                     reply.doing = Some(json!({ "id": data["id"], "name": data["name"], "brief": about(&data["arguments"]) }));
-                    reply.entry.clone().filter(|entry| !is_silent(text(entry, "text")))
+                    (reply.entry.clone().filter(|entry| !is_silent(text(entry, "text"))), owed)
                 };
                 if let Some(entry) = said {
+                    if owed {
+                        record(&entry);
+                    }
                     crate::channels::writing(text(&entry, "source"), text(&entry, "id"), text(&entry, "text"), true);
                 }
                 reacting_changed();
