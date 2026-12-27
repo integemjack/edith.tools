@@ -211,6 +211,9 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   0.9 及以前的不认，按 pid 结束它）、起新的。别的拷贝起的、版本不比网关旧的不动（免得两份来回踢）。开着助手时它不会闲退，不这样就一直是旧的。
 - **助手**（`assistant.*`，同 Friday 的 AssistantRuntime / WorldBoard / Triage / TurnBrief，Friday 仓库 qt/docs/ASSISTANT.md）：在常驻那份里，
   默认关，设置里打开（`assistant.settings.update {enabled}`）。客户端的助手页看这台时看的就是它。
+  - `assistant.say {text, attachments?, source?, once?}`：`once` 是这句的编号（最长 64 字节，每句各用各的），断线后不知道到没到的拿同一个编号再交一遍：
+    说过了就回早先那条 `{entry}`，不再说（直接发给会话的、命令也一样）。编号记在日志那条的 `data.once` 里，常驻那份重启过也认得；记下了、没来得及交给大脑的
+    再交一遍，由大脑认（`sense` 的 `once`）。认不认看 `assistant.subscribe` 回话里的 `once: true`。卡片的回答不用编号：答过的再答回「已经回答过了」。
   - **脑子是 EDITH**：一段藏起来的「助手」会话（默认工作目录的大脑里，`sessions.create` 带 `owner: "#assistant"`、会话列表不列，带助手的人设当专用系统提示
     `instructions`，id 记在 `~/.edith/friday/assistant/state.json`）。用户说的话交给它，后面附上「[现在]」和状态板；助手在回时用户又说话就打断它带上这句重来
     （`urgency: interrupt`）；它的回复边写边进日志，回「（不说）」的标 silent。以「#短号」开头的话原样发给那段会话、不经过大脑。

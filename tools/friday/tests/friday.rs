@@ -5255,7 +5255,7 @@ struct Rig {
     base: String,
     log: ChatLog,
     updates: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
-    _brain: FakeBrain,
+    brain: FakeBrain,
 }
 
 impl Rig {
@@ -5297,7 +5297,7 @@ impl Rig {
         assert!(client.reply(hello).get("error").is_none());
         client.request("assistant.settings.update", json!({ "enabled": true, "autoWakesPerHour": 0 }));
         client.request("assistant.subscribe", json!({ "count": 1 }));
-        Rig { home, work, client, resident: resident.unwrap(), session: String::new(), base, log, updates, _brain: brain }
+        Rig { home, work, client, resident: resident.unwrap(), session: String::new(), base, log, updates, brain }
     }
 
     /// 接一个聊天工具，主人是小王（7）
@@ -5368,6 +5368,66 @@ impl Rig {
         self.push(turn, "text", json!({ "text": words }));
         self.finish(turn, words);
     }
+}
+
+/// 断线后同一句又交来一遍：只说一遍，命令不做第二遍。记下了、没来得及交给大脑就被重启的：再交一遍，由大脑认
+#[test]
+fn the_same_words_are_said_once() {
+    let mut rig = Rig::new("friday-said-once");
+    let say = |rig: &mut Rig, words: &str, once: &str| rig.client.send("assistant.say", json!({ "text": words, "once": once }));
+    assert_eq!(rig.client.request("assistant.subscribe", json!({ "count": 1 }))["once"], true);
+    let saying = say(&mut rig, "都在忙什么", "w1");
+    assert!(rig.take_turn("a1").contains("都在忙什么"));
+    let first = rig.client.reply(saying)["result"]["entry"]["id"].clone();
+    rig.finish("a1", "都闲着");
+    // 直接发给会话的
+    let saying = say(&mut rig, "#5d0c 再跑一遍", "w2");
+    let sense = rig.resident.wait_for(60, |message| message["method"] == "sense").expect("没发给会话");
+    assert_eq!((sense["params"]["session"].as_str(), sense["params"]["once"].as_str()), (Some(SESSION), Some("w2")));
+    reply(&mut rig.resident, &sense, json!({ "session": SESSION, "disposition": "started", "turn": "t2" }));
+    assert!(rig.client.reply(saying).get("error").is_none());
+    let saying = say(&mut rig, "/sessions", "w3");
+    assert!(rig.client.reply(saying).get("error").is_none());
+    let count = |rig: &mut Rig, wanted: &dyn Fn(&Value) -> bool| {
+        let all = rig.client.request("assistant.subscribe", json!({ "count": 50 }))["entries"].clone();
+        all.as_array().unwrap().iter().filter(|entry| wanted(entry)).count()
+    };
+    let answered = |entry: &Value| entry["kind"] == "assistant" && entry["data"]["command"] == true;
+    assert!(wait_until(20, || count(&mut rig, &answered) == 1));
+
+    for (words, once) in [("都在忙什么", "w1"), ("#5d0c 再跑一遍", "w2"), ("/sessions", "w3")] {
+        let saying = say(&mut rig, words, once);
+        let had = rig.client.reply(saying)["result"]["entry"].clone();
+        assert_eq!((had["text"].as_str(), had["data"]["once"].as_str()), (Some(words), Some(once)), "{had}");
+        assert!(once != "w1" || had["id"] == first);
+    }
+    assert!(rig.resident.wait_for(1, |message| message["method"] == "sense").is_none(), "又说了一遍");
+    assert_eq!((count(&mut rig, &answered), count(&mut rig, &|entry| entry["kind"] == "user")), (1, 3));
+
+    let entry: Value = serde_json::from_slice(&std::fs::read(rig.home.join("friday").join("serve.json")).unwrap()).unwrap();
+    kill_resident(entry["pid"].as_u64().unwrap());
+    let mut resident = rig.brain.accept(60).expect("常驻的那份没重新连上");
+    resident.request(
+        "initialize",
+        json!({ "protocolVersion": "1", "brain": { "name": "EDITH", "version": "test" }, "name": "", "focus": "s1", "once": true }),
+    );
+    resident.send(json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }));
+    let list = resident.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
+    reply(&mut resident, &list, json!([]));
+    for _ in 0..2 {
+        let saying = say(&mut rig, "都在忙什么", "w1");
+        // 换过人设要先更新；第二回这份已经交过，不再问大脑
+        while let Some(message) = resident.wait_for(3, |message| message["method"] == "sessions.create" || message["method"] == "sense") {
+            if message["method"] == "sense" {
+                assert_eq!(message["params"]["once"], "w1");
+                reply(&mut resident, &message, json!({ "session": rig.session, "disposition": "repeated", "turn": null }));
+                break;
+            }
+            reply(&mut resident, &message, json!({}));
+        }
+        assert_eq!(rig.client.reply(saying)["result"]["entry"]["id"], first);
+    }
+    assert_eq!(count(&mut rig, &|entry| entry["kind"] == "user"), 3);
 }
 
 /// 发到聊天工具的这一种请求

@@ -4301,6 +4301,8 @@ struct Brain {
     gone: AtomicBool,
     /// 常驻的那份（不是大脑）
     is_hub: bool,
+    /// 同一句话交两遍它认得（sense 的 once）
+    once: AtomicBool,
 }
 
 impl Brain {
@@ -4455,6 +4457,7 @@ fn connect_brain(entry: &Value, wait: Duration) -> Result<Arc<Brain>, String> {
         ended: Mutex::new(None),
         gone: AtomicBool::new(false),
         is_hub: false,
+        once: AtomicBool::new(false),
     });
     let (ready_sender, ready) = mpsc::channel::<()>();
     {
@@ -6761,6 +6764,7 @@ fn serve_brain_message(brain: &Arc<Brain>, message: Value, ready: &mut Option<Se
     let id = message.get("id").filter(|id| !id.is_null()).cloned();
     match (method, id) {
         (Some("initialize"), Some(id)) => {
+            brain.once.store(message["params"]["once"] == json!(true), Ordering::Relaxed);
             brain.write(&json!({ "jsonrpc": "2.0", "id": id, "result": serve_initialize() }));
         }
         (Some("initialized"), None) => {
@@ -6971,6 +6975,7 @@ fn serve_attach(entry: &Value, wait: Duration) -> Result<(), String> {
             ended: Mutex::new(Some(HashSet::new())),
             gone: AtomicBool::new(false),
             is_hub: false,
+            once: AtomicBool::new(false),
         });
         let (ready_sender, ready) = mpsc::channel::<()>();
         {
@@ -7678,6 +7683,7 @@ fn hub() -> Result<Arc<Brain>, String> {
         ended: Mutex::new(None),
         gone: AtomicBool::new(false),
         is_hub: true,
+        once: AtomicBool::new(false),
     });
     {
         let hub = hub.clone();
@@ -33379,6 +33385,34 @@ mod assistant {
         crate::notify_all_clients("assistant.entry", json!({ "entry": entry }));
     }
 
+    /// 用户说的记下来。带编号的（data.once）断线后又来一遍不再记，回早先那条。
+    /// Ok：交给大脑，第二个是「又来的」——记下了，可这份程序没交过（那会儿正好被重启）；Err：交过了
+    fn record_said(item: Value) -> Result<(Value, bool), Value> {
+        static TAKEN: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+        let once = text(&item["data"], "once").to_string();
+        if once.is_empty() {
+            record(&item);
+            return Ok((item, false));
+        }
+        let (had, first) = {
+            let mut journal = JOURNAL.lock().unwrap();
+            ensure_loaded(&mut journal);
+            let had = journal.recent.iter().rev().find(|had| text(&had["data"], "once") == once).cloned();
+            if had.is_none() {
+                store(&mut journal, &item);
+            }
+            (had, TAKEN.lock().unwrap().insert(once))
+        };
+        match had {
+            None => {
+                crate::notify_all_clients("assistant.entry", json!({ "entry": item }));
+                Ok((item, false))
+            }
+            Some(had) if first => Ok((had, true)),
+            Some(had) => Err(had),
+        }
+    }
+
     /// 记进内存里最近的那些、写进当天的文件（调用方拿着锁）
     fn store(journal: &mut Journal, entry: &Value) {
         journal.asking.retain(|item| item["id"] != entry["id"]);
@@ -33512,16 +33546,22 @@ mod assistant {
 
     /// 聊天工具里打的、渠道层直接答的命令（/status、/sessions、/bind…）：记成用户的一条（data.command），助手页上看得到问了什么。
     /// 只记日志，不叫醒大脑（同 Friday 的 AssistantRuntime.commandInput）
-    pub fn command_input(words: &str, source: &str, attachments: &[String]) -> Value {
-        let mut data = json!({ "command": true });
+    pub fn command_input(words: &str, source: &str) {
+        if !words.trim().is_empty() {
+            record(&entry("user", source, words.trim(), json!({ "command": true })));
+        }
+    }
+
+    /// 用户那条带着的：附件、这句的编号
+    fn said_with(attachments: &[String], once: &str) -> Value {
+        let mut data = json!({});
         if !attachments.is_empty() {
             data["attachments"] = json!(attachments);
         }
-        let item = entry("user", source, words.trim(), data);
-        if !words.trim().is_empty() {
-            record(&item);
+        if !once.is_empty() {
+            data["once"] = json!(once);
         }
-        item
+        data
     }
 
     /// 发到聊天工具的结果记回这条（data.delivery[渠道 id] = {ok, error}；Friday 的助手页上「没发到 X」）。
@@ -36209,6 +36249,11 @@ mod assistant {
 
     /// 同 submit，带上图片（这台上的路径：EDITH 在模型能看图时随这段话给它）
     pub fn submit_with(words: &str, source: &str, urgency: &str, images: &[String]) -> Result<String, String> {
+        hand_over(words, source, urgency, images, "", false)
+    }
+
+    /// once：这句的编号；again：以前记下过、说不准交没交到的——大脑认得编号才再交，不认的宁可不说第二遍
+    fn hand_over(words: &str, source: &str, urgency: &str, images: &[String], once: &str, again: bool) -> Result<String, String> {
         let kind = match source {
             "receipt" => "receipt",
             _ if source.starts_with("loop:") => "loop",
@@ -36219,6 +36264,9 @@ mod assistant {
         let voiced = source == "voice" || source.starts_with("call:") || spoken;
         let _serial = (kind == "user").then(|| SUBMITTING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
         let (brain, session) = session()?;
+        if again && !brain.once.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(String::new());
+        }
         let reacting = crate::TURNS.lock().unwrap().iter().any(|(_, id)| *id == session);
         let urgency = if urgency == "auto" { if reacting { "interrupt" } else { "queue" } } else { urgency };
         // 打断正在回的：那一轮（和排在它后面还没开始的）要回的几句记成还没回完的，跟这句一起交；排着的从大脑的队列里拿掉。
@@ -36272,6 +36320,9 @@ mod assistant {
         request["team"] = json!("default");
         if !images.is_empty() {
             request["images"] = json!(images);
+        }
+        if !once.is_empty() {
+            request["once"] = json!(once);
         }
         let reply = brain.request("sense", request, Duration::from_secs(30)).inspect_err(|error| {
             if !queued.is_empty() {
@@ -37638,21 +37689,25 @@ mod assistant {
 
     /// 用户说话（assistant.say）：记日志；「#短号 …」原样发给那段会话；助手开着交给大脑（在回话就打断它重来）
     fn say(words: &str, source: &str, attachments: &[String]) -> Result<Value, (i64, String)> {
+        say_once(words, source, attachments, "")
+    }
+
+    /// 同 say。once：这句的编号，断线后又交来一遍的不再说
+    fn say_once(words: &str, source: &str, attachments: &[String], once: &str) -> Result<Value, (i64, String)> {
         let words = words.trim();
         if words.is_empty() && attachments.is_empty() {
             return Err((-32602, "缺少参数 text".into()));
         }
-        let mut data = json!({});
-        if !attachments.is_empty() {
-            data["attachments"] = json!(attachments);
-        }
+        let mut data = said_with(attachments, once);
         // 直达会话：「#3f2a 再跑一遍」
         if let Some((reference, rest)) = words.strip_prefix('#').and_then(|rest| rest.split_once(char::is_whitespace))
             && let Some((session, track)) = resolve(reference)
         {
             data["direct"] = json!({ "machineID": "local", "conversationID": crate::upper(&session) });
-            let item = entry("user", source, words, data);
-            record(&item);
+            let (item, again) = match record_said(entry("user", source, words, data)) {
+                Ok(new) => new,
+                Err(had) => return Ok(had),
+            };
             let directory = if track.cwd.is_empty() { crate::default_directory() } else { track.cwd.clone() };
             let sent = crate::serve_brain_for(&directory).and_then(|brain| {
                 let files: Vec<&str> = attachments.iter().map(String::as_str).collect();
@@ -37662,6 +37717,12 @@ mod assistant {
                 }
                 let mut request = json!({ "session": session, "text": text, "urgency": "queue", "kind": "user", "commands": true });
                 crate::with_prefs(&mut request, &session, &files);
+                if !once.is_empty() {
+                    request["once"] = json!(once);
+                }
+                if again && !brain.once.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(Value::Null);
+                }
                 brain.request("sense", request, Duration::from_secs(30))
             });
             mention(&session);
@@ -37672,8 +37733,10 @@ mod assistant {
             });
             return Ok(item);
         }
-        let item = entry("user", source, words, data);
-        record(&item);
+        let (item, again) = match record_said(entry("user", source, words, data)) {
+            Ok(new) => new,
+            Err(had) => return Ok(had),
+        };
         BOARD.lock().unwrap().last_user = Some(Instant::now());
         // 提到的短号算「最近问过」
         for word in words.split(|c: char| !c.is_ascii_alphanumeric() && c != '#') {
@@ -37699,9 +37762,9 @@ mod assistant {
         if !attachments.is_empty() {
             message += &format!("\n\n[附件]\n{}", attachments.iter().map(|path| format!("- {path}")).collect::<Vec<_>>().join("\n"));
         }
-        let source = source.to_string();
+        let (source, once) = (source.to_string(), once.to_string());
         std::thread::spawn(move || {
-            if let Err(error) = submit_with(&message, &source, "auto", &images) {
+            if let Err(error) = hand_over(&message, &source, "auto", &images, &once, again) {
                 notice(&format!("没交给助手：{error}"));
             }
         });
@@ -38032,7 +38095,9 @@ mod assistant {
             "assistant.status" => Ok(json!({ "enabled": enabled(), "reacting": state()["reacting"] })),
             "assistant.subscribe" => {
                 let count = params["count"].as_u64().unwrap_or(100).clamp(1, 300) as usize;
-                Ok(json!({ "state": state(), "board": board(), "entries": recent(count), "channels": crate::channels::describe() }))
+                Ok(
+                    json!({ "state": state(), "board": board(), "entries": recent(count), "channels": crate::channels::describe(), "once": true }),
+                )
             }
             "assistant.unsubscribe" => Ok(json!({})),
             "assistant.history" => {
@@ -38043,9 +38108,16 @@ mod assistant {
                 let attachments: Vec<String> =
                     params["attachments"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
                 let (words, source) = (params["text"].as_str().unwrap_or(""), params["source"].as_str().unwrap_or("desktop"));
+                let once = params["once"].as_str().filter(|once| once.len() <= 64).unwrap_or("");
                 // 打的是命令：不经过大脑直接答（助手关着也行），问的、答的都记在这页
                 if let Some(answer) = crate::channels::page_command(words, &attachments) {
-                    let item = command_input(words, source, &attachments);
+                    let mut data = said_with(&attachments, once);
+                    data["command"] = json!(true);
+                    let item = match record_said(entry("user", source, words.trim(), data)) {
+                        Ok((item, false)) => item,
+                        // 又来一遍的：命令不做第二遍
+                        Ok((had, true)) | Err(had) => return Ok(json!({ "entry": had })),
+                    };
                     let source = source.to_string();
                     std::thread::spawn(move || {
                         command_reply(&answer(), &source);
@@ -38054,7 +38126,7 @@ mod assistant {
                     });
                     return Ok(json!({ "entry": item }));
                 }
-                say(words, source, &attachments).map(|entry| json!({ "entry": entry }))
+                say_once(words, source, &attachments, once).map(|entry| json!({ "entry": entry }))
             }
             "assistant.stop" => {
                 if let Some(id) = session_id()
@@ -40556,7 +40628,7 @@ mod channels {
             .filter(|code| code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()))
         {
             // 2026-12-05 绑定这句和回的话都记在助手页上（同 Friday）
-            crate::assistant::command_input(&words, id, &[]);
+            crate::assistant::command_input(&words, id);
             let valid = BIND
                 .lock()
                 .unwrap()
@@ -40879,7 +40951,7 @@ mod channels {
             return false;
         }
         if name != "new" || argument.is_empty() {
-            crate::assistant::command_input(words, id, &[]);
+            crate::assistant::command_input(words, id);
         }
         // 命令文件要开会话（可能要等大脑起来）：别卡着收消息的线程
         if !COMMANDS.iter().any(|(known, _)| *known == name) && name != "start" {
