@@ -5374,6 +5374,21 @@ impl Rig {
         self.resident = link;
     }
 
+    /// 有了起大脑的程序：记一笔在哪个目录起的，登记上（还是这个假大脑）。回看记下了什么
+    #[cfg(unix)]
+    fn launcher(&self) -> impl Fn() -> String + use<> {
+        use std::os::unix::fs::PermissionsExt;
+        let home = self.home.clone();
+        std::fs::copy(home.join("instances/work-1.json"), home.join("ready.json")).unwrap();
+        let (program, fresh) = (home.join("no-such-edith"), home.join("no-such-edith.new"));
+        let script =
+            "#!/bin/sh\npwd >> \"$EDITH_HOME/woken\"\ncp \"$EDITH_HOME/ready.json\" \"$EDITH_HOME/instances/work-1.json\"\nexec sleep 40\n";
+        std::fs::write(&fresh, script).unwrap();
+        std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&fresh, &program).unwrap();
+        move || std::fs::read_to_string(home.join("woken")).unwrap_or_default()
+    }
+
     /// 常驻那份也没了
     fn restart(&mut self) {
         let resident: Value = serde_json::from_slice(&std::fs::read(self.home.join("friday").join("serve.json")).unwrap()).unwrap();
@@ -5566,17 +5581,9 @@ fn a_restarted_board_knows_who_waits_for_quota() {
 #[cfg(unix)]
 #[test]
 fn a_brain_is_woken_when_the_quota_is_back() {
-    use std::os::unix::fs::PermissionsExt;
     let mut rig = Rig::new("friday-rested");
-    let (home, instance) = (rig.home.clone(), rig.home.join("instances/work-1.json"));
-    // 起大脑的程序：记一笔在哪个目录起的，登记上（还是这个假大脑）
-    std::fs::copy(&instance, home.join("ready.json")).unwrap();
-    let program = home.join("no-such-edith");
-    let script =
-        "#!/bin/sh\npwd >> \"$EDITH_HOME/woken\"\ncp \"$EDITH_HOME/ready.json\" \"$EDITH_HOME/instances/work-1.json\"\nexec sleep 40\n";
-    std::fs::write(&program, script).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let woken = || std::fs::read_to_string(home.join("woken")).unwrap_or_default();
+    let home = rig.home.clone();
+    let woken = rig.launcher();
     let status = |rig: &mut Rig| {
         // 常驻那份正在重新起来时答不了
         let asking = rig.client.send("assistant.subscribe", json!({ "count": 1 }));
@@ -5628,6 +5635,200 @@ fn a_brain_is_woken_when_the_quota_is_back() {
     rig.gone();
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(woken().lines().count(), 1, "{}", woken());
+}
+
+/// 断在半路、开着「自动继续」（edith 第 242 步：大脑再起来自己接着做）：状态板上照样在做、不说「中途退出」，没人打开那个目录也把大脑叫起来，
+/// 做完照常报、写着用户当初要的；常驻那份也没了、断的是派出去的也一样。没看着的时候做完了的，照做完报；起来了没接着做的，说一声。
+/// 断了好几回的、在计划模式的、旧的大脑、没开的：照旧马上说
+#[test]
+fn a_cut_turn_goes_on_by_itself() {
+    let mut rig = Rig::with("friday-goes-on", json!({ "autoContinue": true }));
+    let (home, cwd) = (rig.home.clone(), common_path(&rig.work));
+    let going = sessions_dir(&home).join(format!("{SESSION}.going"));
+    let agents = sessions_dir(&home).with_file_name("agents").join(SESSION).join("going");
+    std::fs::create_dir_all(&agents).unwrap();
+    // 做到一半，大脑没了
+    let begin = |rig: &mut Rig, turn: &str, text: &str| {
+        push(&mut rig.resident, SESSION, turn, "turn.started", json!({ "text": text, "origin": { "kind": "user" } }));
+        assert!(wait_until(20, || rig.board().0 == "running"));
+    };
+    let cut = |turn: &str, text: &str, cuts: Value, mode: &str| {
+        let input = json!({ "turn": turn, "text": text, "origin": { "prefs": { "mode": mode } } });
+        let head = json!({ "start": 1, "first": 0, "about": { "cuts": cuts, "input": input } });
+        std::fs::write(&going, format!("{head}\n{}\n", json!({ "text": "做到一" }))).unwrap();
+    };
+    let row = |turn: Option<(&str, &str)>| {
+        let turn = turn.map(|(id, request)| json!({ "id": id, "kind": "next", "text": "接着做完上一轮", "request": request }));
+        json!({ "id": SESSION, "cwd": cwd, "working": turn.is_some(), "waiting": [], "turn": turn })
+    };
+    // 说到第几条回执了、最后那条
+    let told = |rig: &mut Rig, count: usize| -> String {
+        let mut seen = vec![];
+        let enough = wait_until(20, || {
+            seen = rig.board().1;
+            seen.len() >= count
+        });
+        assert!(enough && seen.len() == count, "{count}：{seen:?}");
+        seen.last().unwrap()["text"].as_str().unwrap().to_string()
+    };
+    // 状态是这个，没多出回执
+    let quiet = |rig: &mut Rig, status: &str, count: usize| {
+        let mut seen = Default::default();
+        let good = wait_until(20, || {
+            seen = rig.board();
+            seen.0 == status
+        });
+        assert!(good && seen.1.len() == count, "{status} {count}：{seen:?}");
+    };
+
+    // 接着做的那一轮算同一件事
+    begin(&mut rig, "t1", "修一下登录");
+    cut("t1", "修一下登录", json!(0), "auto");
+    rig.gone();
+    quiet(&mut rig, "running", 0);
+    rig.back(row(Some(("t2", "修一下登录"))));
+    std::fs::remove_file(&going).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    quiet(&mut rig, "running", 0);
+    push(&mut rig.resident, SESSION, "t2", "done", json!({ "answer": "登录修好了" }));
+    let words = told(&mut rig, 1);
+    assert!(words.starts_with("完成｜") && words.contains("登录修好了"), "{words}");
+
+    // 常驻那份也没了；起来的大脑没接着做：说一声
+    begin(&mut rig, "t3", "改首页");
+    cut("t3", "改首页", json!(1), "auto");
+    rig.gone();
+    rig.restart();
+    quiet(&mut rig, "running", 1);
+    std::fs::remove_file(&going).unwrap();
+    rig.back(row(None));
+    let words = told(&mut rig, 2);
+    assert!(words.contains("EDITH 中途退出了"), "{words}");
+
+    // 没看着的时候做完了
+    begin(&mut rig, "t4", "数一数");
+    cut("t4", "数一数", json!(0), "auto");
+    rig.gone();
+    quiet(&mut rig, "running", 2);
+    let archive = sessions_dir(&home).join(format!("{SESSION}.jsonl"));
+    let mut text = std::fs::read_to_string(&archive).unwrap();
+    for (role, words) in [("user", "接着做完上一轮"), ("assistant", "一共七个")] {
+        text += &format!("{}\n", json!({ "type": "message", "message": { "role": role, "content": words } }));
+    }
+    std::fs::write(&archive, text).unwrap();
+    std::fs::remove_file(&going).unwrap();
+    rig.back(row(None));
+    let words = told(&mut rig, 3);
+    assert!(words.starts_with("完成｜") && words.contains("一共七个"), "{words}");
+
+    // 断的是派出去的
+    begin(&mut rig, "t5", "查账");
+    push(&mut rig.resident, SESSION, "t5", "agent", json!({ "id": "a1", "name": "查单", "state": "running" }));
+    push(&mut rig.resident, SESSION, "t5", "done", json!({ "answer": "派出去了", "more": true }));
+    let about = json!({ "cuts": 0, "turn": "t5", "request": "查账", "chat": { "mode": "auto" } });
+    std::fs::write(agents.join("a1"), format!("{}\n", json!({ "about": about }))).unwrap();
+    rig.gone();
+    // 它自己说完了，派出去的还算在干
+    quiet(&mut rig, "idle", 3);
+    rig.back(row(Some(("t6", "查账"))));
+    std::fs::remove_file(agents.join("a1")).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    quiet(&mut rig, "running", 3);
+    push(&mut rig.resident, SESSION, "t6", "done", json!({ "answer": "账对上了" }));
+    let words = told(&mut rig, 4);
+    assert!(words.starts_with("完成｜") && words.contains("账对上了"), "{words}");
+
+    // 不会接的：马上说
+    for (at, (cuts, mode)) in [(json!(2), "auto"), (json!(0), "plan"), (Value::Null, "auto"), (json!(0), "auto")].into_iter().enumerate() {
+        if at == 3 {
+            std::fs::write(home.join("config.json"), "{}").unwrap();
+        }
+        let turn = format!("u{at}");
+        begin(&mut rig, &turn, "改设置页");
+        cut(&turn, "改设置页", cuts, mode);
+        rig.gone();
+        let words = told(&mut rig, 5 + at);
+        assert!(words.contains("EDITH 中途退出了"), "{at}：{words}");
+        std::fs::remove_file(&going).unwrap();
+        rig.back(row(None));
+        std::thread::sleep(Duration::from_millis(500));
+        told(&mut rig, 5 + at);
+    }
+
+    // 关机：刚说完，常驻那份也没了，再起来不说第二遍
+    begin(&mut rig, "u4", "改设置页");
+    cut("u4", "改设置页", json!(0), "auto");
+    let journal = || -> usize {
+        let days = std::fs::read_dir(home.join("friday/assistant/journal")).unwrap().flatten();
+        days.map(|day| std::fs::read_to_string(day.path()).unwrap().matches("EDITH 中途退出了，这一轮没做完").count()).sum()
+    };
+    let working = || std::fs::read_to_string(home.join("friday/assistant/working.json")).unwrap_or_default();
+    assert!(wait_until(20, || working().contains(SESSION)));
+    let before = journal();
+    std::fs::remove_file(home.join("instances").join("work-1.json")).unwrap();
+    rig.resident.cut();
+    let since = Instant::now();
+    while journal() == before && since.elapsed() < Duration::from_secs(20) {}
+    // 说的时候已经不在「在干活的」里了
+    let (working, after) = (working(), journal());
+    assert!(after > before && !working.contains(SESSION), "{before} {after} {working}");
+    rig.restart();
+    assert!(wait_until(20, || !rig.board().1.is_empty()));
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(journal(), after);
+}
+
+/// 断在半路、会自己接上的：没人打开那个目录，把大脑叫起来；叫起来又没了、还是同一轮的不连着叫
+#[cfg(unix)]
+#[test]
+fn a_brain_is_woken_to_go_on() {
+    let mut rig = Rig::with("friday-woken", json!({ "autoContinue": true }));
+    let woken = rig.launcher();
+    let head = json!({ "about": { "cuts": 0, "input": { "turn": "t1", "text": "查账" } } });
+    std::fs::write(sessions_dir(&rig.home).join(format!("{SESSION}.going")), format!("{head}\n")).unwrap();
+    rig.gone();
+    assert!(wait_until(30, || !woken().is_empty()), "没叫起来");
+    assert_eq!(woken().trim(), common_path(&rig.work));
+    let mut link = rig.brain.accept(60).expect("叫起来了没连上");
+    link.handshake(json!({ "name": "EDITH", "version": "test" }));
+    rig.resident = link;
+    rig.gone();
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(woken().lines().count(), 1, "{}", woken());
+}
+
+/// 定时任务的那一轮断在半路、大脑再起来自己接着做（换了编号）：结果还是算那一次的
+#[test]
+fn a_scheduled_turn_that_broke_still_reports() {
+    let home = scratch("friday-goes-on-loop");
+    let soon = (chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+    let task = json!({ "id": "A", "number": 1, "trigger": { "kind": "interval", "minutes": 60 }, "content": "看 CI", "conversationID": SESSION.to_uppercase(),
+        "createdBy": "user", "createdAt": "2026-12-20T00:00:00Z", "runCount": 0, "history": [], "nextRun": soon });
+    std::fs::create_dir_all(home.join("friday")).unwrap();
+    std::fs::write(home.join("friday").join("loops.json"), json!({ "nextNumber": 2, "tasks": [task] }).to_string()).unwrap();
+    let mut rig = Rig::on(home, json!({ "autoContinue": true }));
+    let sense = rig.resident.wait_for(60, |message| message["method"] == "sense").expect("没到点发出去");
+    reply(&mut rig.resident, &sense, json!({ "session": SESSION, "disposition": "started", "turn": "t1" }));
+    push(&mut rig.resident, SESSION, "t1", "turn.started", json!({ "text": "看 CI", "origin": { "kind": "loop" } }));
+    assert!(wait_until(20, || rig.board().0 == "running"));
+    let head = json!({ "about": { "cuts": 0, "input": { "turn": "t1", "text": "看 CI" } } });
+    let going = sessions_dir(&rig.home).join(format!("{SESSION}.going"));
+    std::fs::write(&going, format!("{head}\n")).unwrap();
+    rig.gone();
+    let task = |rig: &mut Rig| rig.client.request("loops.list", json!({}))["tasks"][0].clone();
+    assert!(task(&mut rig)["runStartedAt"].is_string(), "还在做");
+    let turn = json!({ "id": "t2", "kind": "next", "text": "接着做完上一轮", "request": "看 CI" });
+    rig.back(json!({ "id": SESSION, "cwd": common_path(&rig.work), "working": true, "waiting": [], "turn": turn }));
+    std::fs::remove_file(&going).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(task(&mut rig)["runStartedAt"].is_string(), "接着做着");
+    push(&mut rig.resident, SESSION, "t2", "done", json!({ "answer": "CI 都过了" }));
+    let mut seen = Value::Null;
+    let good = wait_until(20, || {
+        seen = task(&mut rig);
+        seen["lastResult"] == "CI 都过了" && seen["runStartedAt"].is_null()
+    });
+    assert!(good && seen["runCount"] == 1, "{seen}");
 }
 
 /// 停在那儿等你批准、等你回答时大脑没了（edith 第 235 步：再起来接着等同一件）：不报「中途退出」，卡片、按钮照旧，点了交给新的大脑；
