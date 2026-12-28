@@ -13549,8 +13549,8 @@ mod rested {
                 called.insert(key, (tries + 1, Instant::now()));
                 let why = if rests["cut"].is_string() {
                     "断在半路的"
-                } else if rests["kind"] == "network" {
-                    "等网的"
+                } else if rests["kind"] == "network" || rests["kind"] == "busy" {
+                    "等模型服务的"
                 } else {
                     "等额度的，到时候了"
                 };
@@ -34369,15 +34369,25 @@ mod assistant {
         Quota,
         /// 用成过的服务连不上了（edith 第 244 步）：通了它自己接着做。状态也是 quota，只是说法不一样
         Network,
+        /// 它说自己忙不过来（第 245 步）：缓过来了自己接着做
+        Service,
     }
 
     impl Wait {
         fn of(kind: &Value) -> Wait {
-            if kind == "network" { Wait::Network } else { Wait::Quota }
+            match kind.as_str() {
+                Some("network") => Wait::Network,
+                Some("busy") => Wait::Service,
+                _ => Wait::Quota,
+            }
         }
 
         fn what(self) -> &'static str {
-            if self == Wait::Network { "网络" } else { "额度" }
+            match self {
+                Wait::Network => "网络",
+                Wait::Service => "模型服务",
+                Wait::No | Wait::Quota => "额度",
+            }
         }
     }
 
@@ -34389,7 +34399,7 @@ mod assistant {
         parent: String,
         /// running / approval / question / error / quota / idle
         status: String,
-        /// quota 的时候：等的是额度还是网络
+        /// quota 的时候：等的是额度、网络还是模型服务
         wait: Wait,
         /// 这一轮是谁开始的：user / agent / assistant / loop
         by: String,
@@ -34599,7 +34609,9 @@ mod assistant {
             // 它自己说完了，派出去的还没回来
             _ if !track.team.is_empty() => {
                 let resting = track.resting();
-                let what = if track.team.values().any(|wait| *wait == Wait::Quota) { Wait::Quota } else { Wait::Network }.what();
+                // 几样都有的先说额度、再说网络
+                let first = [Wait::Quota, Wait::Network].into_iter().find(|one| track.team.values().any(|wait| wait == one));
+                let what = first.unwrap_or(Wait::Service).what();
                 match (track.team.len() - resting, resting) {
                     (busy, 0) => format!("{busy} 个子智能体在干"),
                     (0, resting) => format!("{resting} 个子智能体在等{what}"),
@@ -35558,7 +35570,7 @@ mod assistant {
                 return Some(format!("没发：{label} 是被停下的，不要自己让它接着做；用户说了再发"));
             }
             if finished.status == "quota" {
-                return Some(format!("没发：{label} 在等额度或者等网络，恢复后它会自己接着做，不用发"));
+                return Some(format!("没发：{label} 在等额度、网络或者模型服务，恢复后它会自己接着做，不用发"));
             }
             let last = track.brief.as_ref().map(|brief| text(brief, "finishedAt")).unwrap_or("");
             if track.busy() || last != finished.finished_at {
@@ -36740,7 +36752,7 @@ mod assistant {
                 }
             }
             // 2026-11-26 额度用完 / 余额不足在等恢复（大脑在 notice 里带 quota）：标「等额度」——不算卡住、不出回执（同 Friday）；
-            // 以前一直当在跑，5 分钟后报「卡住了｜好一阵没动静」。等网络的（kind 是 network）也一样
+            // 以前一直当在跑，5 分钟后报「卡住了｜好一阵没动静」。等网络、等模型服务的（kind 是 network / busy）也一样
             "notice" if data["quota"].is_object() => {
                 with_track(session, |track| {
                     track.last_event = Some(Instant::now());

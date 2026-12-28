@@ -4394,6 +4394,8 @@ fn quota_waits_show_on_the_board() {
     let rests = |id: &str| rests_for(id, "usage");
     push(&mut resident, SESSION, "t1", "agent", rests_for("a1", "network"));
     assert_eq!(status(&mut client, "idle"), "1 个子智能体在干，1 个在等网络");
+    push(&mut resident, SESSION, "t1", "agent", rests_for("a1", "busy"));
+    assert_eq!(status(&mut client, "idle"), "1 个子智能体在干，1 个在等模型服务");
     push(&mut resident, SESSION, "t1", "agent", rests("a1"));
     assert_eq!(status(&mut client, "idle"), "1 个子智能体在干，1 个在等额度");
     push(&mut resident, SESSION, "t1", "agent", rests("a2"));
