@@ -2414,8 +2414,8 @@ struct State {
     scripts: bool,
     /// 订了 assistant.subscribe（助手页看这台）：之后推 assistant.* 事件
     assistant: bool,
-    /// 开着助手的智能体卡片（assistant.agents）：常驻那份重新起来时再跟它说一遍
-    crew: bool,
+    /// 在看助手派出去的（assistant.agents 的参数）：常驻那份重新起来时再跟它说一遍
+    crew: Option<Value>,
     /// 常驻那份开着的终端（TerminalInfo 们）、浏览器（BrowserState；还没连上它时是 None）
     terminals: Vec<Value>,
     browser: Option<Value>,
@@ -5945,9 +5945,9 @@ fn handle(method: &str, params: &Value) -> Reply {
                 "assistant.subscribe" => STATE.lock().unwrap().assistant = true,
                 "assistant.unsubscribe" => {
                     let mut state = STATE.lock().unwrap();
-                    (state.assistant, state.crew) = (false, false);
+                    (state.assistant, state.crew) = (false, None);
                 }
-                "assistant.agents" => STATE.lock().unwrap().crew = params["watch"] != json!(false),
+                "assistant.agents" => STATE.lock().unwrap().crew = (params["watch"] != json!(false)).then(|| params.clone()),
                 _ => {}
             }
             hub_forward(method, params)
@@ -7794,8 +7794,9 @@ fn revive_hub() {
         // 等它连上各个大脑、问过会话怎样了
         std::thread::sleep(Duration::from_secs(1));
         let seen = hub.request("assistant.subscribe", json!({ "count": 1 }), Duration::from_secs(10))?;
-        if STATE.lock().unwrap().crew {
-            hub.request("assistant.agents", json!({ "watch": true }), Duration::from_secs(10))?;
+        let crew = STATE.lock().unwrap().crew.clone();
+        if let Some(how) = crew {
+            hub.request("assistant.agents", how, Duration::from_secs(10))?;
         }
         Ok(seen)
     });
@@ -38275,31 +38276,47 @@ mod assistant {
         None
     }
 
-    /// 哪几个网关的人开着助手的智能体卡片：派出去的做的每一步转给它们
-    static WATCHERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    /// 哪几个网关的人在看派出去的：开着智能体卡片的每一步都转给它们；只开着助手页的（true）只说各自怎样了
+    static WATCHERS: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
 
     /// 做完的给看最近几个：助手的那段会话一直用下去，派过的会很多
     const CREW_KEPT: usize = 30;
 
-    fn watch_crew(client: &str, on: bool) {
+    fn watch_crew(client: &str, brief: Option<bool>) {
         let mut watchers = WATCHERS.lock().unwrap();
-        watchers.retain(|one| one != client);
-        if on {
-            watchers.push(client.to_string());
+        watchers.retain(|one| one.0 != client);
+        if let Some(brief) = brief {
+            watchers.push((client.to_string(), brief));
         }
     }
 
-    fn tell_watchers(method: &str, params: Value) {
-        let watchers = WATCHERS.lock().unwrap().clone();
+    fn tell_watchers(brief: bool, method: &str, params: impl FnOnce() -> Value) {
+        let watchers: Vec<String> = WATCHERS.lock().unwrap().iter().filter(|one| one.1 == brief).map(|one| one.0.clone()).collect();
         if !watchers.is_empty() {
-            crate::notify_clients(&watchers, method, params);
+            crate::notify_clients(&watchers, method, params());
         }
+    }
+
+    /// 是谁、哪次派的、怎样了：不带做过什么
+    fn outline(one: &Value) -> Value {
+        let keys = ["id", "name", "parent", "kind", "call", "slot", "state", "started", "finished"];
+        let mut brief: serde_json::Map<String, Value> = keys.iter().map(|key| (key.to_string(), one[*key].clone())).collect();
+        if one["activity"]["kind"] == "quota" {
+            brief.insert("activity".into(), one["activity"].clone());
+        }
+        Value::Object(brief)
     }
 
     /// 派出去的变了、做了一步：原样给在看的
     pub fn show_step(session: &str, event: &Value) {
-        if matches!(text(event, "type"), "agent" | "agent.event") && session_id().as_deref() == Some(session) {
-            tell_watchers("assistant.agent", json!({ "type": event["type"], "at": event["at"], "data": event["data"] }));
+        let kind = text(event, "type");
+        if !matches!(kind, "agent" | "agent.event") || session_id().as_deref() != Some(session) {
+            return;
+        }
+        let step = |data: Value| json!({ "type": kind, "at": event["at"], "data": data });
+        tell_watchers(false, "assistant.agent", || step(event["data"].clone()));
+        if kind == "agent" {
+            tell_watchers(true, "assistant.agent", || step(outline(&event["data"])));
         }
     }
 
@@ -38311,7 +38328,8 @@ mod assistant {
         let old = all.iter().filter(over).count().saturating_sub(CREW_KEPT);
         let old: std::collections::HashSet<&str> = all.iter().filter(over).take(old).map(|one| text(one, "id")).collect();
         let kept: Vec<&Value> = all.iter().filter(|one| !old.contains(text(one, "id"))).collect();
-        tell_watchers("assistant.agents", json!({ "agents": kept }));
+        tell_watchers(false, "assistant.agents", || json!({ "agents": kept }));
+        tell_watchers(true, "assistant.agents", || json!({ "agents": kept.iter().map(|one| outline(one)).collect::<Vec<_>>() }));
     }
 
     /// 有人在看：去问一遍。大脑的回话和它们的每一步走同一条路，先后不会乱；大脑没连着就看存着的。
@@ -40279,13 +40297,14 @@ mod assistant {
                 )
             }
             "assistant.unsubscribe" => {
-                watch_crew(client, false);
+                watch_crew(client, None);
                 Ok(json!({}))
             }
-            // 开着智能体卡片：派出去过的整份推来（assistant.agents），之后每一步推一次（assistant.agent），到 watch: false 为止
+            // 开着智能体卡片：派出去过的整份推来（assistant.agents），之后每一步推一次（assistant.agent），到 watch: false 为止。
+            // brief：只看各自怎样了，不要做过什么
             "assistant.agents" => {
                 let on = params["watch"] != json!(false);
-                watch_crew(client, on);
+                watch_crew(client, on.then_some(params["brief"] == true));
                 if on {
                     ask_crew(None);
                 }
@@ -40428,7 +40447,7 @@ mod assistant {
     /// 网关断了：它看着的会话不算了
     pub fn forget(client: &str) {
         BOARD.lock().unwrap().presence.remove(client);
-        watch_crew(client, false);
+        watch_crew(client, None);
     }
 
     /// 常驻那份起来时：状态板变了 80 毫秒合并推一次，每 30 秒看有没有卡住的

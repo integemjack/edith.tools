@@ -6776,6 +6776,26 @@ fn whoever_looks_sees_what_the_helpers_do() {
         rig.client.event("assistant.state", |state| left(state) == wanted);
     }
 
+    // 只开着助手页：说各自怎样了，不说做过什么
+    rig.client.request("assistant.agents", json!({ "watch": true, "brief": true }));
+    let asked = rig.resident.wait_for(20, |message| message["method"] == "agents.list").expect("没问");
+    let mut one = agent("k1", "running");
+    (one["call"], one["transcript"], one["reply"]) = (json!("c1"), json!([{ "type": "text", "text": "先看" }]), json!("看到一半"));
+    reply(&mut rig.resident, &asked, json!([one]));
+    let brief = |one: &Value| (one["call"].clone(), one["state"].clone(), one["transcript"].is_null() && one["reply"].is_null());
+    let whole = rig.client.event("assistant.agents", |_| true);
+    assert_eq!(brief(&whole["params"]["agents"][0]), (json!("c1"), json!("running"), true), "{whole}");
+    rig.push("a1", "agent.event", step("k1", "只看怎样了，不转"));
+    (one["state"], one["activity"]) = (json!("waiting"), json!({ "kind": "quota", "of": "quota", "resumeAt": "2026-12-28T05:00:00Z" }));
+    rig.push("a1", "agent", one);
+    let step_seen = rig.client.event("assistant.agent", |params| {
+        assert_eq!(params["type"], "agent", "{params}");
+        params["data"]["state"] == "waiting"
+    })["params"]
+        .clone();
+    assert_eq!((&step_seen["type"], brief(&step_seen["data"])), (&json!("agent"), (json!("c1"), json!("waiting"), true)), "{step_seen}");
+    assert_eq!(step_seen["data"]["activity"]["of"], "quota");
+
     // 问着的时候它又做了一步：也在整份后面到
     rig.client.request("assistant.agents", json!({ "watch": true }));
     let asked = rig.resident.wait_for(20, |message| message["method"] == "agents.list" && message["params"]["last"] == 30).expect("没问");
