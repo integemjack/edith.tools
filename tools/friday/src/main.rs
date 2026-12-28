@@ -49102,6 +49102,8 @@ mod pty {
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::io::{Read, Write};
     use std::path::Path;
+    #[cfg(unix)]
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, LazyLock, Mutex};
     use std::time::{Duration, Instant};
@@ -49120,8 +49122,47 @@ mod pty {
         fn kill(&self);
         /// shell 里在跑的是哪个进程；停在提示符上是 None
         fn front(&self) -> Option<u32>;
+        /// 不在前台、终端关了会跟着停的。shell：它自己的命令行
+        fn behind(&self, shell: &str) -> Vec<Back>;
+        /// 往里打了一行：头一回之前就有的是配置文件自己起的（提示符的小帮手），不算人放到后台的
+        fn typed(&self);
+        /// 有东西没完：不能收、不能换
         fn busy(&self) -> bool {
-            self.front().is_some()
+            self.front().is_some() || !self.behind("").is_empty()
+        }
+    }
+
+    /// 不在前台的一条：`命令 &` 放到后台的，按 Ctrl+Z 停着的
+    #[derive(Clone, Debug)]
+    struct Back {
+        pid: u32,
+        name: String,
+        paused: bool,
+    }
+
+    /// 名字不比：后台的循环一直在换
+    impl PartialEq for Back {
+        fn eq(&self, other: &Back) -> bool {
+            (self.pid, self.paused) == (other.pid, other.paused)
+        }
+    }
+
+    #[derive(Default)]
+    struct Behind {
+        last: Vec<Back>,
+        said: Vec<Back>,
+    }
+
+    impl Behind {
+        /// 连着两眼都在的才算：提示符、补全也常起一闪就没的。变了回 true
+        fn look(&mut self, now: Vec<Back>) -> bool {
+            let both: Vec<Back> = now.iter().filter(|back| self.last.iter().any(|last| last.pid == back.pid)).cloned().collect();
+            self.last = now;
+            let turned = both != self.said;
+            if turned {
+                self.said = both;
+            }
+            turned
         }
     }
 
@@ -49248,6 +49289,7 @@ mod pty {
         /// 没人看着时又打出过字：等人看过再换新版
         unseen: AtomicBool,
         job: Mutex<Job>,
+        behind: Mutex<Behind>,
         /// 起的 shell 的命令行
         shell: String,
         pty: Box<dyn Pty>,
@@ -49303,6 +49345,10 @@ mod pty {
                 }
                 if !job.name.is_empty() {
                     (info["doing"], info["since"]) = (json!(job.name), json!(job.since));
+                }
+                let behind = self.behind.lock().unwrap();
+                if !behind.said.is_empty() {
+                    info["background"] = behind.said.iter().map(|back| json!({ "name": back.name, "paused": back.paused })).collect();
                 }
             }
             info
@@ -49361,7 +49407,7 @@ mod pty {
         all
     }
 
-    /// 离不开的终端有几个（智能体的后台命令、人自己开的里面有东西在跑或者有没看过的）：常驻的那份不换新版（serve.retire）
+    /// 离不开的终端有几个（智能体的后台命令、人自己开的里面有东西没完或者有没看过的）：常驻的那份不换新版（serve.retire）
     pub fn working() -> usize {
         let works = |terminal: &&Arc<Terminal>| {
             let running = terminal.running.load(Ordering::Relaxed);
@@ -49377,6 +49423,7 @@ mod pty {
         for terminal in own().iter().filter(|terminal| terminal.running.load(Ordering::Relaxed)) {
             let front = terminal.pty.front();
             turned |= terminal.job.lock().unwrap().look(front, command_of, &terminal.shell);
+            turned |= terminal.behind.lock().unwrap().look(terminal.pty.behind(&terminal.shell));
         }
         if turned {
             changed();
@@ -49387,7 +49434,7 @@ mod pty {
         TERMINALS.lock().unwrap().values().filter(|terminal| terminal.session.is_empty()).cloned().collect()
     }
 
-    /// 人自己开的，没人看着、停在提示符上过了一天的收掉（客户端关了、断了都留着，不能一直攒）
+    /// 人自己开的，没人看着、什么也没跑过了一天的收掉（客户端关了、断了都留着，不能一直攒）
     pub fn sweep() {
         static LIMIT: LazyLock<Duration> = LazyLock::new(|| {
             let given = std::env::var("EDITH_FRIDAY_SHELL_IDLE").ok().and_then(|seconds| seconds.parse().ok());
@@ -49548,6 +49595,7 @@ mod pty {
             needed: Mutex::new(Instant::now()),
             unseen: AtomicBool::new(false),
             job: Mutex::default(),
+            behind: Mutex::default(),
             shell: one_line(&std::iter::once(program.to_string()).chain(args.iter().cloned()).collect::<Vec<_>>()).unwrap_or_default(),
             pty,
             started: Instant::now(),
@@ -49641,6 +49689,9 @@ mod pty {
         if data == b"\x03" && !terminal.watchers.lock().unwrap().contains(client) {
             let mut job = terminal.job.lock().unwrap();
             job.stopped = job.busy;
+        }
+        if data.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
+            terminal.pty.typed();
         }
         terminal.pty.write(data).map_err(|error| format!("写不进终端：{error}"))?;
         Ok(json!({}))
@@ -49743,6 +49794,8 @@ mod pty {
         struct Unix {
             master: Mutex<std::fs::File>,
             pid: libc::pid_t,
+            /// 头一回打一行时它已经有的子进程
+            before: OnceLock<Vec<i32>>,
             /// 停在提示符上时自己管每个键（bash、zsh 这些；dash 不管）
             edits: AtomicBool,
         }
@@ -49786,10 +49839,102 @@ mod pty {
                 }
                 self.edits.load(Ordering::Relaxed).then_some(front as u32)
             }
+            fn typed(&self) {
+                self.before.get_or_init(|| children(self.pid));
+            }
+            /// shell 自己的子进程，一组（管道连着的）算一条
+            fn behind(&self, shell: &str) -> Vec<Back> {
+                use std::os::fd::AsRawFd;
+                let Some(before) = self.before.get() else { return Vec::new() };
+                let group = |pid: i32| unsafe { libc::getpgid(pid) };
+                let mut seen = vec![self.pid, unsafe { libc::tcgetpgrp(self.master.lock().unwrap().as_raw_fd()) }];
+                let mut all = Vec::new();
+                for pid in children(self.pid) {
+                    // 不在这个终端里的（自己另开了终端的）不管
+                    if before.contains(&pid) || unsafe { libc::getsid(pid) } != self.pid || seen.contains(&group(pid)) {
+                        continue;
+                    }
+                    // 不理挂断的（nohup）终端关了照跑
+                    let Some(paused) = state(pid).filter(|state| !state.deaf).map(|state| state.paused) else { continue };
+                    seen.push(group(pid));
+                    // 括号里的一串、后台的循环：看着和 shell 一样，说它正在跑的那条
+                    let name = |pid: i32| command_of(pid as u32).filter(|name| name != shell);
+                    let name = name(pid).or_else(|| children(pid).into_iter().find_map(name)).unwrap_or_else(|| "一条命令".into());
+                    all.push(Back { pid: pid as u32, name, paused });
+                }
+                all
+            }
         }
-        let pty = Unix { master: Mutex::new(std::fs::File::from(master)), pid, edits: AtomicBool::new(false) };
+        let pty = Unix { master: Mutex::new(std::fs::File::from(master)), pid, before: OnceLock::new(), edits: AtomicBool::new(false) };
         let waiter = Box::new(move || child.wait().ok().and_then(|status| status.code()));
         Ok((Box::new(pty), Box::new(reader), waiter))
+    }
+
+    #[cfg(unix)]
+    struct State {
+        paused: bool,
+        /// 不理挂断
+        deaf: bool,
+    }
+
+    /// 它起的，先起的在前
+    #[cfg(target_os = "macos")]
+    fn children(pid: i32) -> Vec<i32> {
+        let mut all = vec![0i32; 1024];
+        let got = unsafe { libc::proc_listchildpids(pid, all.as_mut_ptr().cast(), size_of_val(&all[..]) as i32) };
+        all.truncate(got.max(0) as usize);
+        all.sort_unstable();
+        all
+    }
+
+    /// 内核没带那份清单的（老的、裁过的）：一个个翻
+    #[cfg(target_os = "linux")]
+    fn children(pid: i32) -> Vec<i32> {
+        let mut all: Vec<i32> = match std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")) {
+            Ok(list) => list.split_whitespace().filter_map(|child| child.parse().ok()).collect(),
+            Err(_) => {
+                let every =
+                    std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|entry| entry.file_name().to_str()?.parse().ok());
+                every.filter(|child: &i32| field(*child, "PPid:").is_some_and(|of| of.parse() == Ok(pid))).collect()
+            }
+        };
+        all.sort_unstable();
+        all
+    }
+
+    #[cfg(target_os = "linux")]
+    fn field(pid: i32, name: &str) -> Option<String> {
+        let all = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        all.lines().find_map(|line| line.strip_prefix(name)).map(|rest| rest.trim().to_string())
+    }
+
+    /// 完了、等着收的不算
+    #[cfg(target_os = "linux")]
+    fn state(pid: i32) -> Option<State> {
+        let how = field(pid, "State:").filter(|how| !how.starts_with(['Z', 'X']))?;
+        let deaf = u64::from_str_radix(&field(pid, "SigIgn:")?, 16).is_ok_and(|bits| bits & 1 << (libc::SIGHUP - 1) != 0);
+        Some(State { paused: how.starts_with(['T', 't']), deaf })
+    }
+
+    /// kinfo_proc 里的三格（libc 没写它的样子）：p_stat、p_pid、p_sigignore
+    #[cfg(target_os = "macos")]
+    fn state(pid: i32) -> Option<State> {
+        let mut raw = [0u8; 648];
+        let (mut size, mut which) = (raw.len(), [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid]);
+        let got = unsafe { libc::sysctl(which.as_mut_ptr(), 4, raw.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) };
+        let word = |at: usize| u32::from_ne_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]);
+        let known = got == 0 && size == raw.len() && word(40) == pid as u32 && raw[36] != libc::SZOMB as u8;
+        known.then(|| State { paused: raw[36] == libc::SSTOP as u8, deaf: word(232) & 1 << (libc::SIGHUP - 1) != 0 })
+    }
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    fn children(_pid: i32) -> Vec<i32> {
+        Vec::new()
+    }
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    fn state(_pid: i32) -> Option<State> {
+        None
     }
 
     #[cfg(unix)]
@@ -50038,6 +50183,11 @@ mod pty {
                     // shell 起过、还在的
                     process(|entry| entry.th32ParentProcessID == self.pid).map(|found| found.0)
                 }
+                /// 上面那样看，放到后台的本来就算在跑
+                fn behind(&self, _shell: &str) -> Vec<Back> {
+                    Vec::new()
+                }
+                fn typed(&self) {}
             }
             let (process, pid) = (information.hProcess as usize, information.dwProcessId);
             let pty = Windows { input: Mutex::new(std::fs::File::from_raw_handle(input_write)), console: console as usize, process, pid };

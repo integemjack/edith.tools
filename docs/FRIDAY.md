@@ -81,6 +81,9 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   看终端是不是逐键模式，分得开停在提示符上和正换下一条（dash 不管每个键，分不开，当停着）。Windows 上问不到参数，`doing` 只有程序名。
   没接着它的客户端用 `term.write` 单发一个 Ctrl+C（`\x03`）是从外面停它：停下以后 `unseen` 是 false，另外带 `stopped: true`，别的客户端也不用再提；
   下一条跑起来就清。
+  不在前台、终端关了就跟着停的另写在 `background`（`[{name, paused}]`，没有就不写）：`命令 &` 放到后台的，`paused` 是按 Ctrl+Z 停着的；一组管道算一条，
+  后台的循环写它正在跑的那条。看的是 shell 自己的子进程（Unix）：头一回打回车之前就有的不算（配置文件自己起的，提示符的小帮手），不理挂断的（`nohup`）
+  不算（终端关了照跑），`disown` 过的分不出来、照算。Windows 上放到后台的本来就算在 `busy` 里。有 `background` 的终端也不收、不为它换新版。
 - **智能体的终端**（0.12，同 Friday v2.88）：常驻的那份在大脑里开 `run_in_terminal` / `read_terminal` / `close_terminal`（模型那边叫 `friday__*`，
   批准同 run_shell：删除类自动模式也问）。shell 只跑这条命令（Unix `$SHELL -l -i -c`、Windows PowerShell `-EncodedCommand`），屏幕第一行写一行淡色的 `$ 命令`，
   Unix 上环境里另外带 `DISABLE_AUTO_UPDATE=true`（同 Friday 2026-11-24：`-i` 读 rc，装了 oh-my-zsh、它的更新检查到期时会在 shell 开头问

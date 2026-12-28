@@ -1995,6 +1995,67 @@ fn a_command_stops_when_told_to() {
     assert_eq!(cut["params"]["terminals"][0]["stopped"], Value::Null, "{cut}");
 }
 
+/// 放到后台的（`命令 &`）、Ctrl+Z 停着的：说得出来，闲着的时候不收这个终端，也不换新版；nohup 的不算（终端关了它照跑）
+#[test]
+#[cfg(unix)]
+fn a_command_put_behind_keeps_its_terminal() {
+    use base64::Engine;
+    let home = scratch("friday-own-behind");
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    write_session(&home, &work);
+    let connect = || {
+        let env = [("EDITH_FRIDAY_HUB", "nobrains"), ("SHELL", "/bin/bash"), ("EDITH_FRIDAY_SHELL_IDLE", "4")];
+        let mut client = Client::start_with(&home, &work, &env);
+        let hello = client.request("hello", json!({ "protocol": 1, "features": ["shells"] }));
+        (client, hello)
+    };
+    let write = |client: &mut Client, text: &str| {
+        let data = base64::engine::general_purpose::STANDARD.encode(text);
+        client.request("term.write", json!({ "id": "甲", "data": data }));
+    };
+    let is = |params: &Value, behind: Value| {
+        let one = &params["terminals"][0];
+        one["busy"] == false && one["background"] == behind
+    };
+    let (mut first, _) = connect();
+    let open = client_open(&mut first, "甲", &work);
+    assert!(open.get("error").is_none(), "{open}");
+    // nohup 的不算；一组管道算一条
+    write(&mut first, "nohup sleep 301 >/dev/null 2>&1 & echo $! > deaf\n");
+    write(&mut first, "sleep 302 | cat &\n");
+    let one = |name: &str, paused: bool| json!({ "name": name, "paused": paused });
+    first.event_within(20, "terminals", |params| is(params, json!([one("sleep 302", false)])));
+    // Ctrl+Z 停着的
+    write(&mut first, "sleep 303\n");
+    first.event_within(20, "terminals", |params| params["terminals"][0]["doing"] == "sleep 303");
+    write(&mut first, "\x1a");
+    let both = json!([one("sleep 302", false), one("sleep 303", true)]);
+    first.event_within(20, "terminals", |params| is(params, both.clone()));
+    // 换新版：等它
+    let registered: Value = serde_json::from_slice(&std::fs::read(home.join("friday").join("serve.json")).unwrap()).unwrap();
+    let mut stream = TcpStream::connect(registered["address"].as_str().unwrap()).unwrap();
+    writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "method": "auth", "params": { "token": registered["token"] } })).unwrap();
+    writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "id": 1, "method": "serve.retire", "params": {} })).unwrap();
+    let lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+    let busy = lines.filter_map(|line| serde_json::from_str::<Value>(&line).ok()).find(|message| message["id"] == 1).unwrap();
+    assert_eq!(busy["result"]["busy"], 1, "{busy}");
+    drop(stream);
+    // 没人看着、停在提示符上，过了闲着的时限：还在
+    first.close_gateway();
+    std::thread::sleep(Duration::from_secs(9));
+    let (mut second, hello) = connect();
+    assert!(is(&hello["state"]["terminals"], both), "{hello}");
+    // 都完了：说一声，接着换新版
+    second.request("term.attach", json!({ "id": "甲" }));
+    write(&mut second, "kill %2; kill -9 %3\n");
+    second.event_within(20, "terminals", |params| params["terminals"][0]["id"] == "甲" && is(params, Value::Null));
+    second.event_within(20, "terminals", |params| params["terminals"].as_array().unwrap().is_empty());
+    // 终端没了，nohup 的还在跑：自己收
+    let deaf: i32 = std::fs::read_to_string(work.join("deaf")).unwrap().trim().parse().unwrap();
+    assert_eq!(unsafe { libc::kill(deaf, libc::SIGKILL) }, 0);
+}
+
 fn client_open(client: &mut Client, id: &str, work: &Path) -> Value {
     let open = client.send("term.open", json!({ "id": id, "cols": 80, "rows": 24, "workingDirectory": work.to_string_lossy() }));
     client.reply(open)
