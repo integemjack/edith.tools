@@ -2014,11 +2014,28 @@ fn a_command_put_behind_keeps_its_terminal() {
         let data = base64::engine::general_purpose::STANDARD.encode(text);
         client.request("term.write", json!({ "id": "甲", "data": data }));
     };
+    // 组号、什么时候起的：有就行
     let is = |params: &Value, behind: Value| {
         let one = &params["terminals"][0];
-        one["busy"] == false && one["background"] == behind
+        let mut now = one["background"].clone();
+        for back in now.as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
+            assert!(
+                back.remove("group").is_some_and(|group| group.as_u64() > Some(1))
+                    && back.remove("since").is_some_and(|since| since.is_string())
+            );
+        }
+        one["busy"] == false && now == behind
+    };
+    let group = |params: &Value, name: &str| {
+        params["terminals"][0]["background"].as_array().unwrap().iter().find(|back| back["name"] == name).unwrap()["group"].clone()
+    };
+    let finished = |params: &Value| -> Vec<(String, bool)> {
+        let all = params["terminals"][0]["finished"].as_array().into_iter().flatten();
+        all.map(|back| (back["name"].as_str().unwrap().to_string(), back["unseen"] == true)).collect()
     };
     let (mut first, _) = connect();
+    // 收请求的这一份说得出自己会停
+    let stops = |params: &Value| params["terminals"][0]["stops"] == true;
     let open = client_open(&mut first, "甲", &work);
     assert!(open.get("error").is_none(), "{open}");
     // nohup 的不算；一组管道算一条
@@ -2026,6 +2043,25 @@ fn a_command_put_behind_keeps_its_terminal() {
     write(&mut first, "sleep 302 | cat &\n");
     let one = |name: &str, paused: bool| json!({ "name": name, "paused": paused });
     first.event_within(20, "terminals", |params| is(params, json!([one("sleep 302", false)])));
+    // 单独停一条：前台的照跑，完了不算没看过；不是它的停不了
+    write(&mut first, "sleep 304 &\n");
+    let two = json!([one("sleep 302", false), one("sleep 304", false)]);
+    let now = first.event_within(20, "terminals", |params| is(params, two.clone()) && stops(params));
+    let stop = |client: &mut Client, group: Value| {
+        let id = client.send("term.stop", json!({ "id": "甲", "group": group }));
+        let reply = client.reply(id);
+        reply.get("error").map(|error| error["message"].as_str().unwrap_or("").to_string())
+    };
+    for other in [json!(1), json!(std::process::id()), Value::Null] {
+        assert_eq!(stop(&mut first, other).as_deref(), Some("它已经不在跑了"));
+    }
+    assert_eq!(stop(&mut first, group(&now["params"], "sleep 304")), None);
+    let now = first.event_within(20, "terminals", |params| is(params, json!([one("sleep 302", false)])));
+    assert!(finished(&now["params"]).is_empty(), "{now}");
+    // 自己跑完的：看着的时候完的不算没看过
+    write(&mut first, "sleep 4 &\n");
+    first.event_within(20, "terminals", |params| params["terminals"][0]["background"].as_array().is_some_and(|all| all.len() == 2));
+    first.event_within(20, "terminals", |params| finished(params) == [("sleep 4".to_string(), false)]);
     // Ctrl+Z 停着的
     write(&mut first, "sleep 303\n");
     first.event_within(20, "terminals", |params| params["terminals"][0]["doing"] == "sleep 303");
@@ -2041,15 +2077,20 @@ fn a_command_put_behind_keeps_its_terminal() {
     let busy = lines.filter_map(|line| serde_json::from_str::<Value>(&line).ok()).find(|message| message["id"] == 1).unwrap();
     assert_eq!(busy["result"]["busy"], 1, "{busy}");
     drop(stream);
-    // 没人看着、停在提示符上，过了闲着的时限：还在
+    // 没人看着、停在提示符上，过了闲着的时限：还在；这会儿跑完的算没看过，接上来看了就不算
+    write(&mut first, "sleep 5 &\n");
+    first.event_within(20, "terminals", |params| params["terminals"][0]["background"].as_array().is_some_and(|all| all.len() == 3));
     first.close_gateway();
     std::thread::sleep(Duration::from_secs(9));
     let (mut second, hello) = connect();
-    assert!(is(&hello["state"]["terminals"], both), "{hello}");
-    // 都完了：说一声，接着换新版
+    let terminals = &hello["state"]["terminals"];
+    assert!(is(terminals, both), "{hello}");
+    assert_eq!(finished(terminals), [("sleep 4".to_string(), false), ("sleep 5".to_string(), true)], "{hello}");
     second.request("term.attach", json!({ "id": "甲" }));
-    write(&mut second, "kill %2; kill -9 %3\n");
-    second.event_within(20, "terminals", |params| params["terminals"][0]["id"] == "甲" && is(params, Value::Null));
+    second.event_within(20, "terminals", |params| finished(params).len() == 2 && finished(params).iter().all(|one| !one.1));
+    // 都完了：说一声，接着换新版
+    write(&mut second, "kill '%?302'; kill -9 '%?303'\n");
+    second.event_within(20, "terminals", |params| params["terminals"][0]["id"] == "甲" && is(params, Value::Null) && !stops(params));
     second.event_within(20, "terminals", |params| params["terminals"].as_array().unwrap().is_empty());
     // 终端没了，nohup 的还在跑：自己收
     let deaf: i32 = std::fs::read_to_string(work.join("deaf")).unwrap().trim().parse().unwrap();
