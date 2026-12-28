@@ -23,6 +23,7 @@
 //! 重试、改一条重发与切分支、子智能体、会话改动、会话上选的权限模式 / 思考档位 / 模型、模型和密钥、设置页、记忆、终端、浏览器、
 //! 智能体的浏览器工具、会话的动静。
 //! 别的方法回 -32601（没有）或错误 4（这一版的 EDITH 还不支持）；server.features 只报做了的，客户端就不去用别的。
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 mod bring;
 mod claims;
@@ -4721,7 +4722,7 @@ fn spawn_brain(workspace: &Path, linger: Option<&str>) -> Result<std::process::C
     #[cfg(windows)]
     return desktop::apart(&mut command).map_err(failed);
     #[cfg(unix)]
-    command.spawn().map_err(failed)
+    friday_core::launch::spawn(&mut command).map_err(failed)
 }
 
 /// 在这个工作目录起一个大脑，等它登记。没人连着、闲 EDITH_FRIDAY_LINGER 秒（默认半小时，0 是一直开着）就自己退；
@@ -4947,7 +4948,9 @@ fn hostname() -> String {
         .ok()
         .or_else(|| std::env::var("COMPUTERNAME").ok())
         .or_else(|| {
-            std::process::Command::new("hostname").output().ok().map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            friday_core::launch::output(&mut std::process::Command::new("hostname"))
+                .ok()
+                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
         })
         .unwrap_or_default()
 }
@@ -6148,9 +6151,8 @@ fn move_to_trash(path: &Path) -> Result<(), String> {
             "Add-Type -AssemblyName Microsoft.VisualBasic;[Microsoft.VisualBasic.FileIO.FileSystem]::{}('{quoted}','OnlyErrorDialogs','SendToRecycleBin')",
             if path.is_dir() { "DeleteDirectory" } else { "DeleteFile" }
         );
-        let done = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .status()
+        let mut powershell = std::process::Command::new("powershell");
+        let done = friday_core::launch::status(powershell.args(["-NoProfile", "-NonInteractive", "-Command", &script]))
             .is_ok_and(|status| status.success());
         if done && !path.exists() {
             return Ok(());
@@ -7581,7 +7583,7 @@ fn spawn_apart(what: &str) -> Result<u32, String> {
     #[cfg(windows)]
     let mut child = desktop::apart(&mut process).map_err(|error| format!("起不了 {what}：{error}"))?;
     #[cfg(unix)]
-    let mut child = process.spawn().map_err(|error| format!("起不了 {what}：{error}"))?;
+    let mut child = friday_core::launch::spawn(&mut process).map_err(|error| format!("起不了 {what}：{error}"))?;
     let pid = child.id();
     // 常驻那份在起它的网关还在时退了（被新版本请退、闲够了）：收掉，不留僵尸进程
     std::thread::spawn(move || {
@@ -8211,7 +8213,8 @@ mod powers {
         let extra = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
         usual.iter().map(String::as_str).chain(extra.split(':')).any(|dir| !dir.is_empty() && Path::new(dir).join(name).exists())
             || ["/sbin/ldconfig", "/usr/sbin/ldconfig"].iter().any(|tool| {
-                Command::new(tool).arg("-p").output().is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(name))
+                friday_core::launch::output(Command::new(tool).arg("-p"))
+                    .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(name))
             })
     }
 
@@ -8752,7 +8755,8 @@ mod powers {
     }
 
     fn extract(archive: &Path, into: &Path) -> Result<(), String> {
-        let output = untar(archive, into).and_then(|mut tar| tar.output()).map_err(|error| format!("解压失败：{error}"))?;
+        let output =
+            untar(archive, into).and_then(|mut tar| friday_core::launch::output(&mut tar)).map_err(|error| format!("解压失败：{error}"))?;
         if !output.status.success() {
             return Err(format!("解压失败：{}", String::from_utf8_lossy(&output.stderr).trim()));
         }
@@ -9187,7 +9191,7 @@ mod powers {
         running.stopping = false;
         running.runtime_dir = installed.runtime_dir.clone();
         crate::serve_log("powers", &format!("拉起本地能力 {id} {}", installed.version));
-        let mut child = match command.spawn() {
+        let mut child = match friday_core::launch::spawn(&mut command) {
             Ok(child) => child,
             Err(error) => {
                 running.status = Status::Failed;
@@ -11454,9 +11458,9 @@ mod models {
         static CACHED: LazyLock<Vec<(String, u64)>> = LazyLock::new(|| {
             let minimum = 1u64 << 30;
             let mut list: Vec<(String, u64)> = Vec::new();
-            if let Ok(output) =
-                std::process::Command::new("nvidia-smi").args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"]).output()
-                && output.status.success()
+            if let Ok(output) = friday_core::launch::output(
+                std::process::Command::new("nvidia-smi").args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"]),
+            ) && output.status.success()
             {
                 for line in String::from_utf8_lossy(&output.stdout).lines() {
                     if let Some((name, memory)) = line.rsplit_once(',') {
@@ -13782,7 +13786,7 @@ mod startup {
 
     /// 现在的 crontab；None 是没装。读不出来的不能当成空的，不然写回去就把别人的冲掉了
     fn crontab() -> Result<Option<String>, String> {
-        let output = match Command::new("crontab").arg("-l").env("LC_ALL", "C").stdin(Stdio::null()).output() {
+        let output = match friday_core::launch::output(Command::new("crontab").arg("-l").env("LC_ALL", "C")) {
             Ok(output) => output,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(format!("读不了 crontab：{error}")),
@@ -13796,8 +13800,8 @@ mod startup {
     }
 
     fn set_crontab(text: &str) -> Result<(), String> {
-        let mut child =
-            Command::new("crontab").arg("-").stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|error| error.to_string())?;
+        let mut child = friday_core::launch::spawn(Command::new("crontab").arg("-").stdin(Stdio::piped()).stderr(Stdio::piped()))
+            .map_err(|error| error.to_string())?;
         child.stdin.take().unwrap().write_all(text.as_bytes()).map_err(|error| error.to_string())?;
         let output = child.wait_with_output().map_err(|error| error.to_string())?;
         if output.status.success() {
@@ -13814,7 +13818,7 @@ mod startup {
         process.arg(verb).args(RUN).args(more).stdin(Stdio::null());
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut process, 0x0800_0000);
-        process.output()
+        friday_core::launch::output(&mut process)
     }
 
     /// 写着的那条（没有就是关着）
@@ -14028,12 +14032,9 @@ mod scripts {
         }
         let Some(bwrap) = which("bwrap") else { return Vec::new() };
         // 有的机器上 bwrap 装了却用不了（没开用户命名空间）：试一下
-        let works = Command::new(&bwrap)
-            .args(["--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "true"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
+        let mut trial = Command::new(&bwrap);
+        trial.args(["--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "true"]).stdout(Stdio::null()).stderr(Stdio::null());
+        let works = friday_core::launch::status(&mut trial).is_ok_and(|status| status.success());
         if !works {
             return Vec::new();
         }
@@ -14110,7 +14111,7 @@ mod scripts {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000);
         }
-        let mut child = command.spawn().map_err(|error| format!("无法启动 {}：{error}", interpreter.display()))?;
+        let mut child = friday_core::launch::spawn(&mut command).map_err(|error| format!("无法启动 {}：{error}", interpreter.display()))?;
         let input = input.to_vec();
         if let Some(mut stdin) = child.stdin.take() {
             std::thread::spawn(move || {
@@ -14180,7 +14181,7 @@ mod scripts {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000);
         }
-        let mut child = command.spawn().map_err(|error| format!("无法启动 {}：{error}", interpreter.display()))?;
+        let mut child = friday_core::launch::spawn(&mut command).map_err(|error| format!("无法启动 {}：{error}", interpreter.display()))?;
         let input = serde_json::to_vec(if arguments.is_null() { &Value::Null } else { arguments }).unwrap_or_default();
         if let Some(mut stdin) = child.stdin.take() {
             std::thread::spawn(move || {
@@ -15179,7 +15180,7 @@ mod hooks {
             use std::os::windows::process::CommandExt;
             process.creation_flags(0x0800_0000);
         }
-        let mut child = match process.spawn() {
+        let mut child = match friday_core::launch::spawn(&mut process) {
             Ok(child) => child,
             Err(error) => {
                 return Ran {
@@ -15740,7 +15741,7 @@ mod plugins {
         };
         let mut last = String::new();
         for mut command in attempts {
-            match command.output() {
+            match friday_core::launch::output(&mut command) {
                 Ok(output) if output.status.success() => return Ok(()),
                 Ok(output) => last = String::from_utf8_lossy(&output.stderr).trim().to_string(),
                 Err(error) => last = error.to_string(),
@@ -16283,12 +16284,9 @@ mod prompt_files {
         let names: &[&str] = if cfg!(windows) { &["git.exe", "git.cmd"] } else { &["git"] };
         let git = std::env::split_paths(&path).flat_map(|dir| names.iter().map(move |name| dir.join(name))).find(|path| path.is_file())?;
         if cfg!(target_os = "macos") && std::fs::canonicalize(&git).ok().as_deref() == Some(Path::new("/usr/bin/git")) {
-            let installed = std::process::Command::new("/usr/bin/xcode-select")
-                .arg("-p")
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success());
+            let mut asks = std::process::Command::new("/usr/bin/xcode-select");
+            asks.arg("-p").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            let installed = friday_core::launch::status(&mut asks).is_ok_and(|status| status.success());
             if !installed {
                 return None;
             }
@@ -16314,7 +16312,8 @@ mod prompt_files {
             return;
         }
         let run = |args: &[&str]| {
-            std::process::Command::new(git)
+            let mut command = std::process::Command::new(git);
+            command
                 .args([
                     "-c",
                     "user.name=Friday",
@@ -16328,9 +16327,8 @@ mod prompt_files {
                 .args(args)
                 .current_dir(&dir)
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success())
+                .stderr(std::process::Stdio::null());
+            friday_core::launch::status(&mut command).is_ok_and(|status| status.success())
         };
         let _ = run(&["init", "-q"]) && run(&["add", "-A"]) && run(&["commit", "-q", "-m", "EDITH 自带的提示词"]);
     }
@@ -17187,15 +17185,8 @@ mod commands {
     /// 现成的子智能体（EDITH 的：edith agents --json，在会话的工作目录里问）
     pub fn agents(directory: &str) -> Vec<Value> {
         let cwd = if directory.is_empty() || !Path::new(directory).is_dir() { crate::user_home() } else { PathBuf::from(directory) };
-        let Ok(output) = std::process::Command::new(crate::edith_program())
-            .args(["agents", "--json"])
-            .current_dir(&cwd)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-        else {
-            return Vec::new();
-        };
+        let mut command = std::process::Command::new(crate::edith_program());
+        let Ok(output) = friday_core::launch::output(command.args(["agents", "--json"]).current_dir(&cwd)) else { return Vec::new() };
         let list: Vec<Value> =
             serde_json::from_slice::<Value>(&output.stdout).ok().and_then(|value| value.as_array().cloned()).unwrap_or_default();
         list.into_iter()
@@ -21189,13 +21180,10 @@ mod capnet {
     }
 
     fn run(program: &Path, arguments: &[String], timeout: u64) -> Option<(bool, Vec<u8>, String)> {
-        let mut child = std::process::Command::new(program)
-            .args(arguments)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .ok()?;
+        let mut command = std::process::Command::new(program);
+        command.args(arguments).stdin(std::process::Stdio::null());
+        let mut child =
+            friday_core::launch::spawn(command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())).ok()?;
         let mut stdout = child.stdout.take()?;
         let mut stderr = child.stderr.take()?;
         let out = std::thread::spawn(move || {
@@ -33413,14 +33401,8 @@ path CLAUDE.md
         /// git -C dir args…：退出码（起不来是 -1）和输出
         fn run_git(dir: &str, arguments: &[&str]) -> (i32, String) {
             let Some(git) = git() else { return (-1, "没有 git".into()) };
-            match std::process::Command::new(git)
-                .arg("-C")
-                .arg(dir)
-                .args(arguments)
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .stdin(std::process::Stdio::null())
-                .output()
-            {
+            let mut command = std::process::Command::new(git);
+            match friday_core::launch::output(command.arg("-C").arg(dir).args(arguments).env("GIT_TERMINAL_PROMPT", "0")) {
                 Ok(output) => (
                     output.status.code().unwrap_or(-1),
                     format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)).trim().to_string(),
@@ -42479,7 +42461,7 @@ mod channels {
                 let script = crate::expand_tilde(&self.script);
                 let mut command = std::process::Command::new(&script);
                 command.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
-                let mut child = match command.spawn() {
+                let mut child = match friday_core::launch::spawn(&mut command) {
                     Ok(child) => child,
                     Err(error) => return set_status(&self.id, "error", &format!("起不来 {}：{error}", script.display())),
                 };
@@ -47712,15 +47694,15 @@ mod calls {
             if work.child.is_some() {
                 return Ok(());
             }
-            let mut child = std::process::Command::new(&*crate::EXE)
+            let mut command = std::process::Command::new(&*crate::EXE);
+            command
                 .arg("--attach")
                 .env("EDITH_FRIDAY_CHANNEL", "work")
                 .env("EDITH_FRIDAY_WORK_ID", request)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .map_err(|error| error.to_string())?;
+                .stderr(std::process::Stdio::piped());
+            let mut child = friday_core::launch::spawn(&mut command).map_err(|error| error.to_string())?;
             let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
             work.stdin = child.stdin.take();
             work.child = Some(child);
@@ -49392,15 +49374,20 @@ mod pty {
 
         static PTSNAME: Mutex<()> = Mutex::new(());
         let failed = |what: &str| format!("开不了伪终端（{what}）：{}", std::io::Error::last_os_error());
-        let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        // 不让起的程序带着主端：带着的话常驻的这份没了，主端还开着，里面跑的收不到挂断，一直卡在写上
+        let master = friday_core::launch::alone(|| unsafe {
+            let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            if master >= 0 {
+                libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            master
+        });
         if master < 0 {
             return Err(failed("posix_openpt"));
         }
         let master = unsafe { OwnedFd::from_raw_fd(master) };
         use std::os::fd::AsRawFd;
         let fd = master.as_raw_fd();
-        // 不让起的程序带着主端：带着的话常驻的这份没了，主端还开着，里面跑的收不到挂断，一直卡在写上
-        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
         if unsafe { libc::grantpt(fd) } != 0 || unsafe { libc::unlockpt(fd) } != 0 {
             return Err(failed("grantpt"));
         }
@@ -49437,7 +49424,7 @@ mod pty {
                 Ok(())
             });
         }
-        let mut child = command.spawn().map_err(|error| format!("起不了 {program}：{error}"))?;
+        let mut child = friday_core::launch::spawn(&mut command).map_err(|error| format!("起不了 {program}：{error}"))?;
         drop(slave);
         let pid = child.id() as libc::pid_t;
         let reader = std::fs::File::from(master.try_clone().map_err(|error| error.to_string())?);
@@ -50064,8 +50051,10 @@ mod browser {
         use std::os::unix::process::CommandExt;
         args.push("--remote-debugging-pipe".into());
         args.push("about:blank".into());
-        let (child_read, to_browser) = std::io::pipe().map_err(|error| format!("建不了管道：{error}"))?;
-        let (from_browser, child_write) = std::io::pipe().map_err(|error| format!("建不了管道：{error}"))?;
+        #[allow(clippy::disallowed_methods)]
+        let pipes = friday_core::launch::alone(|| Ok((std::io::pipe()?, std::io::pipe()?)));
+        let ((child_read, to_browser), (from_browser, child_write)) =
+            pipes.map_err(|error: std::io::Error| format!("建不了管道：{error}"))?;
         let (read_fd, write_fd) = (child_read.as_raw_fd(), child_write.as_raw_fd());
         let mut command = std::process::Command::new(program);
         command.args(&args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
@@ -50078,7 +50067,7 @@ mod browser {
                 Ok(())
             });
         }
-        let child = command.spawn().map_err(|error| format!("起不来浏览器（{}）：{error}", program.display()))?;
+        let child = friday_core::launch::spawn(&mut command).map_err(|error| format!("起不来浏览器（{}）：{error}", program.display()))?;
         drop(child_read);
         drop(child_write);
         *BROWSER.process.lock().unwrap() = Some(child);

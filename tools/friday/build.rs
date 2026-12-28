@@ -1,5 +1,6 @@
 //! 打开 calls 特性时编通话内核（call/，CMake，见 call/README.md）并静态链进来；没开什么也不做（没有 CMake 也能编）。
 //! 构建目录在 <target 目录>[/<目标平台>]/call-engine：debug、release、测试共用一份（第一次要拉依赖、编几分钟）。
+#![allow(clippy::disallowed_methods)]
 
 use std::env;
 use std::path::{Path, PathBuf};

@@ -1,4 +1,5 @@
 //! edith-friday：测试一头扮 Friday 客户端（标准输入 / 输出讲 Friday 远程协议），一头扮 EDITH 大脑（support 的假套接字，登记在 instances/ 里）
+#![allow(clippy::disallowed_methods)]
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
