@@ -6698,7 +6698,7 @@ fn what_it_wants_is_dropped_with_the_brain() {
     is(&mut rig, &[("old", AGAIN), ("side", AGAIN), ("dist", AGAIN)]);
 }
 
-/// 它派子智能体去做的：做完交回，说的那句回到叫它做的那个聊天里，不是只写在助手页上
+/// 助手自己说完了、派出去的还在干：助手页知道有几个、停着的在等什么；大脑断了又连上也对
 #[test]
 fn its_page_says_who_is_still_at_it() {
     let mut rig = Rig::new("friday-helpers");
@@ -6755,6 +6755,66 @@ fn its_page_says_who_is_still_at_it() {
     assert!(wait_until(20, || rig.page().0["helpers"].is_null()));
 }
 
+/// 清空跟它说过的话：正在回的、派出去的叫大脑停下，旧的那段整段删掉；停下时说的不又冒出来，下一句是新的一段。
+/// 大脑没在跑时，没做完的也删掉，不然它下回起来又接着做
+#[test]
+fn clearing_leaves_nothing_behind() {
+    let mut rig = Rig::new("friday-cleared");
+    let agent = |state: &str| json!({ "id": "k1", "name": "查磁盘的", "state": state, "started": "2026-12-28T02:00:00Z" });
+    let kept = |rig: &Rig, name: &str| rig.home.join("friday/assistant").join(name).exists();
+    let entries = |rig: &mut Rig| {
+        let got = rig.client.request("assistant.subscribe", json!({ "count": 50 }));
+        (got["state"].clone(), got["entries"].as_array().unwrap().len())
+    };
+    rig.say("看看谁占着磁盘", "a1");
+    rig.push("a1", "agent", agent("running"));
+    rig.push("a1", "done", json!({ "answer": "派去看了。", "stopped": false, "error": null, "more": true }));
+    rig.says("没说", |entry| whole(entry, "派去看了。"));
+    rig.say("再看看内存", "a2");
+    rig.push("a2", "text", json!({ "text": "好，我来看看内存用了多少，稍等一下，看完了马上告诉你。" }));
+    rig.client.event("assistant.entry", |params| params["entry"]["text"].as_str().unwrap().starts_with("好，我来看看"));
+    assert!(kept(&rig, "reply.json") && kept(&rig, "out.json"));
+
+    let old = rig.session.clone();
+    let clearing = rig.client.send("assistant.clear", json!({}));
+    let asked = rig.resident.wait_for(20, |message| message["method"] == "sessions.remove").expect("没叫大脑删");
+    assert_eq!(asked["params"], json!({ "id": old }));
+    rig.push("a2", "done", json!({ "answer": "", "stopped": true, "error": null }));
+    rig.push("a1", "agent", agent("stopped"));
+    std::fs::remove_file(sessions_dir(&rig.home).join(format!("{old}.jsonl"))).unwrap();
+    reply(&mut rig.resident, &asked, json!({ "removed": true, "kids": [] }));
+    assert!(rig.client.reply(clearing).get("error").is_none());
+    // 收尾的几件来晚了，也不算数
+    rig.push("a1", "rest", json!({}));
+    rig.push("a1", "agent", agent("running"));
+    std::thread::sleep(Duration::from_millis(300));
+    let (state, count) = entries(&mut rig);
+    assert_eq!((&state["reacting"], &state["helpers"], count), (&json!(false), &Value::Null, 0), "{state}");
+    assert!(!["reply.json", "out.json", "state.json"].iter().any(|name| kept(&rig, name)));
+
+    rig.say("在吗", "b1");
+    assert_ne!(rig.session, old);
+    rig.push("b1", "agent", agent("running"));
+    rig.push("b1", "done", json!({ "answer": "在，又派了一个去看。", "stopped": false, "error": null, "more": true }));
+    rig.says("没说", |entry| whole(entry, "在，又派了一个去看。"));
+
+    // 大脑没了，派出去的停在那儿
+    rig.gone();
+    let session = sessions_dir(&rig.home).join(format!("{}.jsonl", rig.session));
+    let team = session.ancestors().nth(2).unwrap().join("agents").join(&rig.session);
+    std::fs::create_dir_all(team.join("going")).unwrap();
+    std::fs::write(team.join("going/k1"), json!({ "paused": { "waiting": [], "quota": { "kind": "quota" } } }).to_string()).unwrap();
+    std::fs::write(session.with_extension("going"), "{}").unwrap();
+    let since = Instant::now();
+    rig.client.request("assistant.clear", json!({}));
+    assert!(since.elapsed() < Duration::from_secs(5), "{:?}", since.elapsed());
+    let left =
+        || [session.clone(), session.with_extension("going"), team.clone()].into_iter().filter(|path| path.exists()).collect::<Vec<_>>();
+    assert!(wait_until(10, || left().is_empty()), "{:?}", left());
+    assert_eq!(entries(&mut rig).1, 0);
+}
+
+/// 它派子智能体去做的：做完交回，说的那句回到叫它做的那个聊天里，不是只写在助手页上
 #[test]
 fn what_it_sends_out_comes_back_to_who_asked() {
     let mut rig = Rig::new("friday-sent-out");
@@ -8008,7 +8068,10 @@ fn the_assistant_keeps_its_own_loops() {
 
     // 清空助手的历史：换一段会话接着做
     let old = rig.session.clone();
-    rig.client.request("assistant.clear", json!({}));
+    let clearing = rig.client.send("assistant.clear", json!({}));
+    let removing = rig.resident.wait_for(20, |message| message["method"] == "sessions.remove").expect("没叫大脑删");
+    reply(&mut rig.resident, &removing, json!({ "removed": true, "kids": [] }));
+    assert!(rig.client.reply(clearing).get("error").is_none());
     rig.client.request("loops.runNow", json!({ "id": task["id"] }));
     rig.take_turn("t3");
     assert_ne!(rig.session, old);
@@ -8114,8 +8177,10 @@ fn talks_through_the_clients_own_ear_and_mouth() {
     rig.push("t3", "text", json!({ "text": "一共三份。" }));
     assert_eq!(speaks(&mut rig), "一共三份。", "这一步它还没看到你说的：照念");
     rig.push("t3", "stats", json!({}));
-    let said = rig.take_turn("t4");
-    assert!(said.contains("那放在哪") && !said.contains("好的") && !said.contains("昨晚"), "{said}");
+    // 只看用户说的那段：念到哪是按放了多久估的，机器慢时会写上「昨晚」
+    let given = rig.take_turn("t4");
+    let said = given.split_once("[用户说]").and_then(|(_, rest)| rest.split_once("[现在]")).expect(&given).0;
+    assert_eq!(said.trim(), "那放在哪");
     rig.push("t4", "text", json!({ "text": "在外置盘。" }));
     rig.push("t4", "text", json!({ "text": "要删旧的吗？" }));
     assert_eq!([speaks(&mut rig), speaks(&mut rig), speaks(&mut rig)], ["cancel", "在外置盘。", "要删旧的吗？"]);

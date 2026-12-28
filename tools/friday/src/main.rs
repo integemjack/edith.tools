@@ -5474,6 +5474,19 @@ fn select_branch(session: &Stored, child: &str) -> Reply {
     Ok(json!({}))
 }
 
+/// 大脑不在、或者是没有 sessions.remove 的旧版：一段会话在盘上的都删掉（同 EDITH 的 sessions::remove）
+fn remove_archive(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    for left in ["going", "ledger"] {
+        let _ = std::fs::remove_file(path.with_extension(left));
+    }
+    if let (Some(project), Some(id)) = (path.parent().and_then(Path::parent), path.file_stem()) {
+        let _ = std::fs::remove_file(project.join("reads").join(id).with_extension("json"));
+        let _ = std::fs::remove_dir_all(project.join("agents").join(id));
+        let _ = std::fs::remove_dir_all(project.join("changes").join(id));
+    }
+}
+
 /// 重试（runner.retry，最后一条回复出错了才能）：从这一轮用户说的那句起重做——截到它之前、再发一遍
 /// （消息 id 和原来的一样，出错的那条换成新的回复）
 fn retry(session: &Stored) -> Reply {
@@ -5658,12 +5671,7 @@ fn handle(method: &str, params: &Value) -> Reply {
                     if let Some(brain) = connected_brain(&session) {
                         let _ = brain.request("sessions.stop", json!({ "id": session.id }), Duration::from_secs(10));
                     }
-                    let _ = std::fs::remove_file(path);
-                    if let Some(project) = path.parent().and_then(Path::parent) {
-                        let _ = std::fs::remove_file(project.join("reads").join(format!("{}.json", session.id)));
-                        let _ = std::fs::remove_dir_all(project.join("agents").join(&session.id));
-                        let _ = std::fs::remove_dir_all(project.join("changes").join(&session.id));
-                    }
+                    remove_archive(path);
                 }
             }
             META.forget(&session.id);
@@ -37117,10 +37125,72 @@ mod assistant {
         stored.filter(|cwd| Path::new(cwd).is_dir()).unwrap_or_else(crate::default_directory)
     }
 
+    /// 开新的一段、清空时换掉旧的：一次一件（头一回几件事同时来的，也只开一段）
+    static OPENING: Mutex<()> = Mutex::new(());
+
+    /// 清空跟它说过的话。旧的那段整段删掉，正在回的、派出去的先停下，不然看不见了还在后台干、等着没人看得到的批准；下一句开新的一段
+    fn clear() {
+        let _one = OPENING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        halt();
+        MENDING.lock().unwrap().take();
+        let mut old = session_id();
+        if let Some(id) = &old {
+            let brain = crate::SERVED.lock().unwrap().get(&crate::workspace_key(&own_directory(id))).cloned();
+            // 连着的当场删，回了话再清日志：停下时记的几句也一起没
+            let gone = brain.is_some_and(|brain| brain.request("sessions.remove", json!({ "id": id }), Duration::from_secs(15)).is_ok());
+            if crate::voice::awaiting(id) {
+                crate::voice::dropped(id, "");
+            }
+            crate::loops::on_done(id, &[String::new()], &json!({ "stopped": true }));
+            crate::UNFINISHED.lock().unwrap().retain(|(_, session), _| session != id);
+            crate::META.forget(id);
+            old.take_if(|_| gone);
+        }
+        for file in journal_files() {
+            let _ = std::fs::remove_file(file);
+        }
+        {
+            let mut approvals = approvals();
+            approvals.receipts.clear();
+            let mut journal = JOURNAL.lock().unwrap();
+            journal.recent.clear();
+            journal.loaded = true;
+        }
+        let path = old.as_deref().and_then(session_file);
+        let _ = std::fs::remove_file(dir().join("state.json"));
+        *SESSION_CACHE.lock().unwrap() = None;
+        *REPLY.lock().unwrap() = Reply::default();
+        ASKED.lock().unwrap().clear();
+        SOURCES.lock().unwrap().clear();
+        keep_reply();
+        change_helpers(BTreeMap::clear);
+        change_rest(&Value::Null);
+        crate::notify_all_clients("assistant.reset", json!({}));
+        if let (Some(id), Some(path)) = (old, path) {
+            std::thread::spawn(move || remove_left(&id, &path));
+        }
+    }
+
+    /// 清空时大脑没连着：没在跑的，这里删掉存档和没做完的（不然它下回起来又接着做）；在跑的连上了叫它删
+    fn remove_left(id: &str, path: &Path) {
+        let directory = crate::read_session(path).map(|stored| stored.cwd).unwrap_or_default();
+        let key = crate::workspace_key(&directory);
+        let running = || crate::registry().iter().any(|entry| text(entry, "workspace") == key);
+        // 拿着起大脑的锁：正删着不会有一个起来
+        let lock = (!running()).then(|| crate::start_lock(&key).ok()).flatten();
+        if lock.is_some() && !running() {
+            return crate::remove_archive(path);
+        }
+        drop(lock);
+        let removed = crate::serve_brain_for(&directory)
+            .and_then(|brain| brain.request("sessions.remove", json!({ "id": id }), Duration::from_secs(30)));
+        if let Err(error) = removed {
+            crate::serve_log("assistant", &format!("清空前的那段没删掉：{error}"));
+        }
+    }
+
     /// 助手会话（没有就在默认工作目录建一段）：(那里的大脑, 会话 id)
     pub fn session() -> Result<(std::sync::Arc<crate::Brain>, String), String> {
-        // 头一回：几件事同时来的，也只开一段
-        static OPENING: Mutex<()> = Mutex::new(());
         let _one = OPENING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let saved = session_id().filter(|id| session_file(id).is_some());
         let directory = saved.as_ref().map_or_else(crate::default_directory, |id| own_directory(id));
@@ -40182,25 +40252,7 @@ mod assistant {
                 Ok(json!({}))
             }
             "assistant.clear" => {
-                for file in journal_files() {
-                    let _ = std::fs::remove_file(file);
-                }
-                {
-                    let mut approvals = approvals();
-                    approvals.receipts.clear();
-                    let mut journal = JOURNAL.lock().unwrap();
-                    journal.recent.clear();
-                    journal.loaded = true;
-                }
-                // 新的一段助手会话（旧的留在 EDITH 里，名下照旧不列）
-                let _ = std::fs::remove_file(dir().join("state.json"));
-                *SESSION_CACHE.lock().unwrap() = None;
-                *MENDING.lock().unwrap() = None;
-                let _ = std::fs::remove_file(reply_file());
-                change_out(Vec::clear);
-                change_helpers(BTreeMap::clear);
-                change_rest(&Value::Null);
-                crate::notify_all_clients("assistant.reset", json!({}));
+                clear();
                 Ok(json!({}))
             }
             method if method.starts_with("assistant.channels.") => crate::channels::request(method, params),
