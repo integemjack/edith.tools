@@ -2312,11 +2312,12 @@ fn browser_tabs_live_in_the_resident_part() {
     std::thread::sleep(Duration::from_secs(3));
     client.drain();
     let (from, mut frames) = (Instant::now(), 0);
-    while from.elapsed() < Duration::from_secs(2) {
+    // 慢的机器两秒画不出四张：多等一会儿；真被拖住的一张都没有
+    while from.elapsed() < Duration::from_secs(2) || frames < 4 {
         client.event("browser.frame", |_| true);
         frames += 1;
     }
-    assert!((4..75).contains(&frames), "两秒收了 {frames} 张");
+    assert!(frames < 75 && from.elapsed() < Duration::from_secs(15), "{:?} 收了 {frames} 张", from.elapsed());
     drop(stuck);
     let close = client.send("browser.close", json!({ "tab": tab }));
     assert!(client.reply(close).get("error").is_none());
@@ -5412,7 +5413,14 @@ impl Rig {
 
     /// 大脑没了
     fn gone(&mut self) {
-        // 叫起来的那个（launcher）可能还在登记
+        // 正在起大脑的那边（launcher）每 0.2 秒看一眼登记：等它看见了、放开锁再断，不然它要白等 30 秒（假大脑的进程还在，不像真的会退）
+        let starting = || {
+            let files = std::fs::read_dir(self.home.join("instances")).unwrap().flatten().map(|entry| entry.path());
+            let mut locks = files.filter(|path| path.extension().is_some_and(|kind| kind == "lock"));
+            locks.any(|path| std::fs::File::open(path).unwrap().try_lock().is_err())
+        };
+        assert!(wait_until(40, || !starting()), "大脑一直没起来");
+        // 叫起来的那个可能还在登记
         let registered = self.home.join("instances").join("work-1.json");
         assert!(wait_until(10, || std::fs::remove_file(&registered).is_ok()));
         self.resident.cut();

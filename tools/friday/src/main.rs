@@ -6954,15 +6954,15 @@ fn serve_attach(entry: &Value, wait: Duration) -> Result<(), String> {
     if serve_mode() == "nobrains" || SERVED.lock().unwrap().contains_key(&workspace) {
         return Ok(());
     }
-    if !SERVING.lock().unwrap().insert(workspace.clone()) {
-        // 别的线程正在连：等它连好
-        let deadline = Instant::now() + wait;
-        while Instant::now() < deadline && !SERVED.lock().unwrap().contains_key(&workspace) {
-            std::thread::sleep(Duration::from_millis(50));
+    // 别的线程正在连：等它连完，没连上的自己再连
+    let deadline = Instant::now() + wait;
+    while !SERVING.lock().unwrap().insert(workspace.clone()) {
+        if Instant::now() > deadline {
+            return Ok(());
         }
-        return Ok(());
+        std::thread::sleep(Duration::from_millis(50));
     }
-    // 上面看过之后别的线程可能刚连好：再看一眼，不然同一个大脑连着两条
+    // 别的线程可能刚连好：再看一眼，不然同一个大脑连着两条
     if SERVED.lock().unwrap().contains_key(&workspace) {
         SERVING.lock().unwrap().remove(&workspace);
         return Ok(());
