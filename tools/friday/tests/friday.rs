@@ -6249,7 +6249,8 @@ fn a_dropped_answer_is_spoken_to_the_end() {
     reply(&mut rig.resident, &sense, json!({ "session": rig.session, "disposition": "started", "turn": "t3" }));
     std::thread::sleep(Duration::from_millis(300));
     let ledger = sessions_dir(&rig.home).join(format!("{}.ledger", rig.session));
-    std::fs::write(&ledger, "{}\n").unwrap();
+    std::fs::write(&ledger, format!("\n{}", json!({ "out": [], "next": [{ "role": "user", "content": "还剩多少" }], "inputs": [{}] })))
+        .unwrap();
     rig.gone();
     rig.met(row);
     let sent = rig.mends("t4");
@@ -6624,7 +6625,6 @@ fn what_it_wants_is_dropped_with_the_brain() {
         reply(&mut link, &list, json!([row]));
         rig.resident = link;
     };
-    const OVER: &str = "没有执行，要做再对它说一声";
     const AGAIN: &str = "没有执行，它接着做时会再问";
 
     let saying = rig.client.send("assistant.say", json!({ "text": "清一下旧的" }));
@@ -6653,7 +6653,7 @@ fn what_it_wants_is_dropped_with_the_brain() {
     // 大脑没了
     std::fs::remove_file(&entry).unwrap();
     rig.resident.cut();
-    is(&mut rig, &[("old", AGAIN), ("side", OVER)]);
+    is(&mut rig, &[("old", AGAIN), ("side", AGAIN)]);
     rig.client.event("voice.state", |p| p["asks"] == false);
 
     // 两个都没了，大脑先起来：它没在等
@@ -6663,10 +6663,252 @@ fn what_it_wants_is_dropped_with_the_brain() {
     rig.take_turn("a2");
     rig.client.reply(saying);
     rig.push("a2", "approval", ask("dist", Value::Null));
-    is(&mut rig, &[("old", AGAIN), ("side", OVER), ("dist", "")]);
+    is(&mut rig, &[("old", AGAIN), ("side", AGAIN), ("dist", "")]);
     restart(&mut rig);
     back(&mut rig, idle);
-    is(&mut rig, &[("old", AGAIN), ("side", OVER), ("dist", AGAIN)]);
+    is(&mut rig, &[("old", AGAIN), ("side", AGAIN), ("dist", AGAIN)]);
+}
+
+/// 它派子智能体去做的：做完交回，说的那句回到叫它做的那个聊天里，不是只写在助手页上
+#[test]
+fn what_it_sends_out_comes_back_to_who_asked() {
+    let mut rig = Rig::new("friday-sent-out");
+    rig.add("telegram", "7");
+    let log = rig.log.clone();
+    let told = |what: &str| sent(&log, "sendMessage").iter().any(|body| body.to_string().contains(what));
+    let out = rig.home.join("friday/assistant/out.json");
+    let ask = |rig: &mut Rig, words: &str, turn: &str| {
+        let id = log.lock().unwrap().len() as u64 + 100;
+        rig.updates.lock().unwrap().push(json!({ "update_id": id, "message": { "message_id": id, "chat": { "id": 7, "type": "private" },
+            "from": { "id": 7, "first_name": "小王" }, "text": words } }));
+        rig.take_turn(turn);
+    };
+    // 派了一个出去，自己先说完了
+    let sends = |rig: &mut Rig, turn: &str, agent: &str, words: &str| {
+        rig.push(turn, "agent", json!({ "id": agent, "name": "查账的", "state": "working" }));
+        rig.push(turn, "text", json!({ "text": words }));
+        rig.push(turn, "done", json!({ "answer": words, "stopped": false, "error": null, "more": true }));
+    };
+    let back = |rig: &mut Rig, turn: &str, by: Value| {
+        let mut origin = json!({ "kind": "agent" });
+        if !by.is_null() {
+            origin["turns"] = by;
+        }
+        rig.push(turn, "turn.started", json!({ "text": "子 Agent「查账的」（k1）交回结果：\n三月的多了一笔", "origin": origin }));
+    };
+    let from = |entry: &Value| entry["source"].as_str().unwrap_or("").to_string();
+
+    ask(&mut rig, "查一下三月的账", "a1");
+    sends(&mut rig, "a1", "k1", "已经让人去查了，查完告诉你。");
+    assert!(wait_until(20, || told("已经让人去查了") && out.exists()));
+    // 这中间在电脑上问的，跟它没关系
+    rig.say("现在几点", "a2");
+    rig.push("a2", "done", json!({ "answer": "十点了。", "stopped": false, "error": null, "more": true }));
+    rig.says("没说", |entry| whole(entry, "十点了。"));
+    back(&mut rig, "b1", json!(["a1"]));
+    rig.push("b1", "text", json!({ "text": "查完了：三月多扣了一笔。" }));
+    rig.finish("b1", "查完了：三月多扣了一笔。");
+    let entry = rig.says("没说", |entry| whole(entry, "查完了：三月多扣了一笔。"));
+    assert!(wait_until(20, || told("三月多扣了一笔")), "{:?}", sent(&log, "sendMessage"));
+    assert!(from(&entry).starts_with("telegram") && !told("十点了") && !out.exists(), "{entry}");
+
+    // 正在电脑上说着的时候交回的：两边都给
+    ask(&mut rig, "再查四月的", "c1");
+    sends(&mut rig, "c1", "k2", "这就去查四月的。");
+    assert!(wait_until(20, || told("这就去查四月的")));
+    rig.say("帮我看看磁盘", "c2");
+    rig.push(
+        "c2",
+        "input",
+        json!({ "text": "子 Agent「查账的」（k2）交回结果：\n四月没问题", "origin": { "kind": "agent", "turns": ["c1"] } }),
+    );
+    rig.push("c2", "text", json!({ "text": "磁盘还剩一半。四月的账没有问题。" }));
+    rig.finish("c2", "磁盘还剩一半。四月的账没有问题。");
+    assert!(wait_until(20, || told("四月的账没有问题")), "{:?}", sent(&log, "sendMessage"));
+    assert_eq!(from(&rig.says("没说", |entry| whole(entry, "磁盘还剩一半。四月的账没有问题。"))), "desktop");
+
+    // 交回来还没说完，你又说了一句：没说完的一起回，也发过去
+    ask(&mut rig, "五月的呢", "d1");
+    sends(&mut rig, "d1", "k3", "这就去查五月的。");
+    back(&mut rig, "d2", json!(["d1"]));
+    std::thread::sleep(Duration::from_millis(300));
+    let saying = rig.client.send("assistant.say", json!({ "text": "顺便看看电费" }));
+    let sense = rig.resident.wait_for(60, |message| message["method"] == "sense").expect("没交过去");
+    reply(&mut rig.resident, &sense, json!({ "session": rig.session, "disposition": "interrupted", "turn": "d3" }));
+    let text = sense["params"]["text"].as_str().unwrap();
+    assert!(text.contains("[还没回完的]") && text.contains("子 Agent「查账的」（k1）交回结果"), "{text}");
+    assert!(rig.client.reply(saying).get("error").is_none());
+    std::thread::sleep(Duration::from_millis(300));
+    rig.push("d2", "done", json!({ "answer": "", "stopped": true, "error": null }));
+    rig.push("d3", "turn.started", json!({ "text": text, "origin": { "kind": "user" } }));
+    rig.finish("d3", "五月多了一笔，电费正常。");
+    assert!(wait_until(20, || told("五月多了一笔，电费正常。")), "{:?}", sent(&log, "sendMessage"));
+
+    // 旧的大脑不说是哪一轮派的：算最近的
+    ask(&mut rig, "六月的呢", "e1");
+    sends(&mut rig, "e1", "k4", "这就去查六月的。");
+    back(&mut rig, "e2", Value::Null);
+    rig.finish("e2", "六月没有问题。");
+    assert!(wait_until(20, || told("六月没有问题")), "{:?}", sent(&log, "sendMessage"));
+
+    // 都停下了：不再记着
+    ask(&mut rig, "七月的呢", "f1");
+    sends(&mut rig, "f1", "k5", "这就去查七月的。");
+    assert!(wait_until(20, || out.exists()));
+    rig.push("", "rest", json!({}));
+    assert!(wait_until(20, || !out.exists()));
+    back(&mut rig, "f2", json!(["f1"]));
+    rig.finish("f2", "七月的停了。");
+    assert_eq!(from(&rig.says("没说", |entry| whole(entry, "七月的停了。"))), "desktop");
+    assert!(!told("七月的停了"));
+
+    // 还在说的时候按了停：派出去的一起停了，也不再记着
+    ask(&mut rig, "十月的呢", "h1");
+    rig.push("h1", "agent", json!({ "id": "k7", "name": "查账的", "state": "working" }));
+    rig.push("h1", "text", json!({ "text": "这就去查十月的" }));
+    let stopping = rig.client.send("assistant.stop", json!({}));
+    let stop = rig.resident.wait_for(60, |message| message["method"] == "sessions.stop").expect("没停");
+    rig.push("h1", "agent", json!({ "id": "k7", "name": "查账的", "state": "stopped" }));
+    reply(&mut rig.resident, &stop, json!({ "stopping": true }));
+    rig.push("h1", "done", json!({ "answer": "这就去查十月的", "stopped": true, "error": null }));
+    assert!(rig.client.reply(stopping).get("error").is_none());
+    rig.says("没停下", |entry| entry["text"] == "这就去查十月的" && entry["interrupted"] == true);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!out.exists());
+
+    // 说话问的：交回来念给他听；语音关了的只写在助手页上
+    rig.client.request("voice.start", json!({ "inputSampleRate": 16000, "outputSampleRate": 24000, "own": true }));
+    let speaks = |rig: &mut Rig| {
+        let next = rig.client.event("voice.speak", |p| p["type"] != "start")["params"].clone();
+        next["text"].as_str().unwrap_or(next["type"].as_str().unwrap()).to_string()
+    };
+    rig.client.request("voice.listened", json!({ "type": "final", "text": "八月的呢", "message": "八月的呢" }));
+    rig.take_turn("g1");
+    sends(&mut rig, "g1", "k6", "这就去查八月的。");
+    assert_eq!([speaks(&mut rig), speaks(&mut rig)], ["这就去查八月的。", "flush"]);
+    rig.client.request("voice.spoken", json!({ "type": "done" }));
+    rig.client.event("voice.state", |p| p["state"] == "listening");
+    back(&mut rig, "g2", json!(["g1"]));
+    rig.push("g2", "text", json!({ "text": "八月的没有问题。" }));
+    rig.push("g2", "done", json!({ "answer": "八月的没有问题。", "stopped": false, "error": null, "more": true }));
+    assert_eq!([speaks(&mut rig), speaks(&mut rig)], ["八月的没有问题。", "flush"]);
+    rig.client.request("voice.stop", json!({}));
+    back(&mut rig, "g3", json!(["g1"]));
+    rig.finish("g3", "九月的也没有问题。");
+    assert_eq!(from(&rig.says("没说", |entry| whole(entry, "九月的也没有问题。"))), "desktop");
+}
+
+/// 大脑没了、派出去的还没交回：把大脑起起来。停着的接着等，做完了照样回到那个聊天里；断在半路的叫它接着派，断了几回就说没做完。
+/// 常驻那份没了的时候交回来的，补上
+#[cfg(unix)]
+#[test]
+fn what_it_sent_out_goes_on_without_the_brain() {
+    let mut rig = Rig::new("friday-sent-gone");
+    let woken = rig.launcher();
+    rig.add("telegram", "7");
+    let log = rig.log.clone();
+    let reached = |what: &str| {
+        let told = || sent(&log, "sendMessage").iter().any(|body| body.to_string().contains(what));
+        assert!(wait_until(20, told), "没发到 {what}：{:?}", sent(&log, "sendMessage"));
+    };
+    let asks = |rig: &mut Rig, turn: &str, words: &str| {
+        let id = log.lock().unwrap().len() as u64 + 100;
+        rig.updates.lock().unwrap().push(json!({ "update_id": id, "message": { "message_id": id, "chat": { "id": 7, "type": "private" },
+            "from": { "id": 7, "first_name": "小王" }, "text": words } }));
+        rig.take_turn(turn);
+    };
+    let sends = |rig: &mut Rig, turn: &str| {
+        rig.push(turn, "agent", json!({ "id": "k1", "name": "清理的", "state": "working" }));
+        rig.push(turn, "done", json!({ "answer": format!("{turn} 派出去了。"), "stopped": false, "error": null, "more": true }));
+        reached(&format!("{turn} 派出去了。"));
+    };
+    let row = |rig: &Rig, more: Value| {
+        let mut row = json!({ "id": rig.session, "cwd": common_path(&rig.work), "owner": "#assistant", "working": false });
+        more.as_object().unwrap().iter().for_each(|(key, value)| row[key] = value.clone());
+        row
+    };
+
+    // 停在那儿等批准的：没开推送，也去叫它做的那个聊天里问
+    rig.client.request("assistant.settings.update", json!({ "pushRule": "none" }));
+    asks(&mut rig, "a1", "清一下旧的备份");
+    let wish = json!({ "call": "c1", "tool": "run_shell", "summary": "跑命令：rm -rf old", "agent": "k1", "waiting": true });
+    sends(&mut rig, "a1");
+    rig.push("a1", "approval", wish.clone());
+    let receipt = |rig: &mut Rig| {
+        let got = rig.client.request("assistant.subscribe", json!({ "count": 50 }));
+        got["entries"].as_array().unwrap().iter().find(|entry| entry["data"]["approvalCall"] == "c1").cloned().unwrap_or_default()
+    };
+    assert!(wait_until(20, || receipt(&mut rig).is_object()));
+    reached("跑命令：rm -rf old");
+    // 停在那儿的大脑记在盘上，接着等了才收走
+    let asking = json!([{ "type": "approval", "data": wish }]);
+    let going = sessions_dir(&rig.home).with_file_name("agents").join(&rig.session).join("going");
+    std::fs::create_dir_all(&going).unwrap();
+    let paused = json!({ "paused": { "events": [], "n": 3, "waiting": asking, "batch": { "calls": [], "images": [] }, "tries": 0 } });
+    std::fs::write(going.join("k1"), format!("{}\n{paused}\n", json!({ "start": 1, "first": 0 }))).unwrap();
+    rig.gone();
+    let held = row(&rig, json!({ "more": true, "team": 1, "asking": asking }));
+    rig.met(held.clone());
+    std::fs::remove_dir_all(&going).unwrap();
+    let list = rig.asked();
+    reply(&mut rig.resident, &list, json!([held]));
+    std::thread::sleep(Duration::from_millis(500));
+    let kept = receipt(&mut rig);
+    assert!(kept["data"]["approval"].is_null(), "还在等，批得了：{kept}");
+    assert_eq!(woken().lines().count(), 1);
+    rig.push(
+        "a2",
+        "turn.started",
+        json!({ "text": "子 Agent「清理的」（k1）交回结果：\n清好了", "origin": { "kind": "agent", "turns": ["a1"] } }),
+    );
+    rig.finish("a2", "旧的备份清掉了。");
+    reached("旧的备份清掉了。");
+
+    // 断在半路的：叫它接着派，说的话还回那个聊天
+    asks(&mut rig, "b1", "查查谁占着磁盘");
+    sends(&mut rig, "b1");
+    for turn in ["b2", "b3"] {
+        rig.gone();
+        let idle = row(&rig, json!({}));
+        rig.met(idle);
+        let told = rig.mends(turn);
+        let text = told["text"].as_str().unwrap();
+        assert!(text.starts_with("（这句不是用户说的，是 EDITH 说的：你派出去的还没交回") && !text.contains("还没回完的"), "{text}");
+        assert_eq!((&told["kind"], &told["urgency"]), (&json!("user"), &json!("queue")));
+        sends(&mut rig, turn);
+    }
+    rig.gone();
+    let idle = row(&rig, json!({}));
+    rig.met(idle.clone());
+    let list = rig.asked();
+    reply(&mut rig.resident, &list, json!([idle]));
+    let lost = "EDITH 中途退出了，派出去的没做完；要接着做，对它说一声「接着做」";
+    rig.says("没说没做完", |entry| entry["data"]["error"] == lost);
+    reached(lost);
+    assert!(!rig.home.join("friday/assistant/out.json").exists());
+
+    // 只有常驻那份没了，这会儿交回来、也说完了
+    asks(&mut rig, "c1", "看看日志有没有报错");
+    sends(&mut rig, "c1");
+    let stored = sessions_dir(&rig.home).join(format!("{}.jsonl", rig.session));
+    let mut lines = std::fs::read_to_string(&stored).unwrap();
+    for message in [
+        json!({ "role": "user", "content": "子 Agent「看日志的」（k1）交回结果：\n没有报错" }),
+        json!({ "role": "assistant", "content": "日志里没有报错。" }),
+    ] {
+        lines += &format!("{}\n", json!({ "type": "message", "message": message }));
+    }
+    rig.restart();
+    std::fs::write(&stored, lines).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    rig.client.send("assistant.subscribe", json!({ "count": 1 }));
+    let idle = row(&rig, json!({}));
+    rig.met(idle.clone());
+    let list = rig.asked();
+    reply(&mut rig.resident, &list, json!([idle]));
+    reached("日志里没有报错。");
+    let said = rig.says("没补上", |entry| whole(entry, "日志里没有报错。"));
+    assert!(said["source"].as_str().unwrap().starts_with("telegram"), "{said}");
 }
 
 /// 断线后同一句又交来一遍：只说一遍，命令不做第二遍。记下了、没来得及交给大脑就被重启的：再交一遍，由大脑认

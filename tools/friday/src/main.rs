@@ -12882,7 +12882,7 @@ mod loops {
                 continue;
             }
             // 助手断了的那句正在接回来
-            if task.conversation == ASSISTANT && crate::assistant::mending() {
+            if task.conversation == ASSISTANT && crate::assistant::unsettled() {
                 continue;
             }
             // 停在那儿等用户的（它自己、它派出去的）、断了会自己接上的：大脑再起来接着做
@@ -29098,6 +29098,11 @@ mod voice {
         call_generation().is_some()
     }
 
+    /// 这个来源的语音还开着（voice、call:渠道）
+    pub fn on(source: &str) -> bool {
+        VOICE.lock().unwrap().as_ref().is_some_and(|voice| voice.source == source)
+    }
+
     /// 能不能登记声纹：本地语音装着、开着、能算声纹，助手开着
     pub fn enroll_ready() -> Result<(), String> {
         available()?;
@@ -29306,6 +29311,10 @@ mod voice {
             }
             if kind == "turn.started" {
                 voice.latest = turn.to_string();
+                // 派出去的交回了：说完了有空当再念（notice），别当成在回刚说的那句
+                if data["origin"]["kind"] == "agent" && voice.turn.as_deref() != Some(turn) {
+                    return;
+                }
                 // 别处问的、主动说的不在这里念（主动说的见 notice）。刚交出去、从哪来还没记上的算桌面端；和别处说的并成一轮的也念
                 let awaited = voice.asking && (source == "desktop" || voice.turn.as_deref() == Some(turn));
                 if voice.turn.is_none() || source != voice.source && !awaited {
@@ -29484,6 +29493,7 @@ mod voice {
         if turn.is_some() {
             std::thread::spawn(|| {
                 if let Ok((brain, session)) = conversation() {
+                    crate::assistant::halt();
                     let _ = brain.request("sessions.stop", json!({ "id": session }), Duration::from_secs(10));
                 }
             });
@@ -34972,10 +34982,9 @@ mod assistant {
     fn settled_text(approvals: &Approvals, event: &str) -> (&'static str, String) {
         let by = approvals.resolvers.get(event).map(String::as_str).unwrap_or("");
         let (state, mine, session, someone) = match approvals.outcomes.get(event).copied() {
-            // 它自己那段只能从这儿点：不等了就是没做。大脑没了、它自己接着回的（mend）会再问；派出去的不接着做
+            // 它自己那段只能从这儿点：不等了就是没做。大脑没了、它接着回（mend）、接着派（look_after）的会再问
             None if approvals.receipts.get(event).is_some_and(|entry| entry["data"]["approvalSession"].is_string()) => {
-                let own = approvals.receipts.get(event).is_some_and(|entry| !entry["data"]["approvalAgent"].is_string());
-                let how = if own && mending() { "它接着做时会再问" } else { "要做再对它说一声" };
+                let how = if mending() || sent_out() { "它接着做时会再问" } else { "要做再对它说一声" };
                 return ("closed", format!("没有执行，{how}"));
             }
             None => return ("closed", "会话已经不在等确认了".into()),
@@ -35121,7 +35130,7 @@ mod assistant {
     });
 
     /// 出一条带「批准 / 拒绝」的回执（各客户端认得的那种），推给用户
-    fn ask_own_approval(session: &str, event: &str, data: &Value) {
+    fn ask_own_approval(session: &str, turn: &str, event: &str, data: &Value) {
         // 出过了（常驻那份重启过、又连上来时补的）：不出第二条
         if approvals().receipts.contains_key(event) {
             return;
@@ -35136,7 +35145,10 @@ mod assistant {
         let item = entry("receipt", "", &words, extra);
         record(&item);
         track_receipt(&mut approvals(), &item);
-        let channel = told_from();
+        // 派出去的问的：去叫它做的那个聊天里问（它自己那一轮早说完了）
+        let sender = if helper { whose(&json!([turn])).into_iter().find_map(|one| one.to.into_iter().next()) } else { None };
+        let sender = sender.map(|(source, _)| channel_of(&source).to_string()).filter(|channel| crate::channels::is_channel(channel));
+        let channel = sender.unwrap_or_else(told_from);
         crate::notify_all_clients("assistant.push", json!({ "text": words, "kind": "receipt", "targets": [] }));
         if !channel.is_empty() || config()["pushRule"] != json!("none") {
             crate::channels::ask_approval(&words, event, &channel);
@@ -36351,8 +36363,13 @@ mod assistant {
                 drop(approvals);
                 gone.iter().for_each(|event| crate::voice::granted(event, None));
             }
-            // 它自己那段不上状态板
+            // 它自己那段不上状态板。没连着的时候来问的补上
             if own {
+                for item in waiting.iter().chain(asking.into_iter().flatten()).filter(|item| item["type"] == "approval") {
+                    if !approvals().receipts.contains_key(&approval_event(session, &item["data"])) {
+                        on_event(session, text(&one["turn"], "id"), "approval", &item["data"]);
+                    }
+                }
                 continue;
             }
             // 上一个大脑没了时停在那儿的，这个没接着做；派出去的接着做的有几个、是哪些，它们一动就知道
@@ -36651,7 +36668,7 @@ mod assistant {
                 let event = approval_event(session, data);
                 match data["waiting"] == json!(true) {
                     true => {
-                        ask_own_approval(session, &event, data);
+                        ask_own_approval(session, turn, &event, data);
                         crate::voice::wish(turn, &event, data);
                     }
                     false => {
@@ -37014,8 +37031,9 @@ mod assistant {
     pub fn load_session_id() {
         let id = text(&crate::read_json_file(&dir().join("state.json")), "session").to_string();
         *SESSION_CACHE.lock().unwrap() = (!id.is_empty()).then_some(id);
-        // 常驻那份和大脑一起没了时回到一半的
+        // 常驻那份和大脑一起没了时回到一半的、派出去还没交回的
         *MENDING.lock().unwrap() = left_over();
+        *OUT.lock().unwrap() = kept_out();
     }
 
     fn set_session_id(id: &str) {
@@ -37333,20 +37351,20 @@ mod assistant {
 
     /// 同 submit，带上图片（这台上的路径：EDITH 在模型能看图时随这段话给它）
     pub fn submit_with(words: &str, source: &str, urgency: &str, images: &[String]) -> Result<String, String> {
-        hand_over(words, source, urgency, images, "", false, false)
+        hand_over(words, source, urgency, images, "", false, How::Said)
     }
 
-    /// once：这句的编号；again：以前记下过、说不准交没交到的——大脑认得编号才再交，不认的宁可不说第二遍；
-    /// mends：不是新的话，是接着回断了的那条（go_on）
-    fn hand_over(
-        words: &str,
-        source: &str,
-        urgency: &str,
-        images: &[String],
-        once: &str,
-        again: bool,
-        mends: bool,
-    ) -> Result<String, String> {
+    /// 交给它的是什么：新的话；接着回断了的那条（go_on）；派出去的断了、接着派（look_after）
+    #[derive(Clone, Copy, PartialEq)]
+    enum How {
+        Said,
+        Mends,
+        Resends,
+    }
+
+    /// once：这句的编号；again：以前记下过、说不准交没交到的——大脑认得编号才再交，不认的宁可不说第二遍
+    fn hand_over(words: &str, source: &str, urgency: &str, images: &[String], once: &str, again: bool, how: How) -> Result<String, String> {
+        let (said_now, mends) = (how == How::Said, how == How::Mends);
         let kind = match source {
             "receipt" => "receipt",
             _ if source.starts_with("loop:") => "loop",
@@ -37355,7 +37373,7 @@ mod assistant {
         // 有语音的（语音模式、通话、聊天工具里的语音消息）用大脑（要快）；打字、回执用「打字和回执」选的（没选同大脑；同 Friday 的 reactionEngine）
         let spoken = kind == "user" && words.starts_with(crate::channels::SPOKEN);
         let voiced = source == "voice" || source.starts_with("call:") || spoken;
-        let _serial = (kind == "user" || mends).then(|| SUBMITTING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        let _serial = (kind == "user" || !said_now).then(|| SUBMITTING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
         let (brain, session) = session()?;
         if again && !brain.once.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(String::new());
@@ -37364,14 +37382,14 @@ mod assistant {
         let urgency = if urgency == "auto" { if reacting { "interrupt" } else { "queue" } } else { urgency };
         // 打断正在回的：那一轮（和排在它后面还没开始的）要回的几句记成还没回完的，跟这句一起交；排着的从大脑的队列里拿掉。
         // 叫停的（「停」「别说了」）不算：那几句就不回了。打断到时那一轮正好回完了也会算进来——说明里写了「上面已经做了的别重做」
-        let (mut unfinished, queued) = if !mends && kind == "user" && urgency == "interrupt" && !crate::voice::is_stop(words) {
+        let (mut unfinished, queued) = if said_now && kind == "user" && urgency == "interrupt" && !crate::voice::is_stop(words) {
             take_unfinished(&mut ASKED.lock().unwrap())
         } else {
             Default::default()
         };
         // 断了、还没接上又说了新的：同打断，那条就到这儿，没回完的跟这句一起回（接着回的那一轮排着的，上面已经一起拿掉了）
         let waits = |left: &mut Mending| left.next.is_empty() || queued.contains(&left.next);
-        let left = if kind == "user" && !mends { MENDING.lock().unwrap().take_if(waits) } else { None };
+        let left = if kind == "user" && said_now { MENDING.lock().unwrap().take_if(waits) } else { None };
         let mut over = queued.clone();
         if let Some(left) = left {
             if left.next.is_empty() && !crate::voice::is_stop(words) {
@@ -37404,7 +37422,7 @@ mod assistant {
         };
         // 用户说话时带上这之前旁边的人说的（声纹认出不是用户的；只给一次，之后它在助手会话的历史里）
         let ambient_on = ambient();
-        let heard_before = if kind == "user" && !mends {
+        let heard_before = if kind == "user" && said_now {
             let lines: Vec<String> = std::mem::take(&mut *OVERHEARD.lock().unwrap()).into_iter().map(|(_, line)| line).collect();
             Some(overheard_block(&lines, overheard_limits(ambient_on).1))
                 .filter(|block| !block.is_empty())
@@ -37414,10 +37432,10 @@ mod assistant {
         };
         // 随身模式：电话里用户说的不一定是对它说的——来源标「随身」，最后接怎么判断要不要回
         let ambient_words = ambient_on && kind == "user" && source.starts_with("call:");
-        if kind == "user" && !mends {
+        if kind == "user" && said_now {
             mentions(&said.text);
         }
-        let cut = if kind == "user" && !mends { cut_line() } else { None };
+        let cut = if kind == "user" && said_now { cut_line() } else { None };
         let mut attached = format!("{}{}", heard_before.unwrap_or_default(), context_block(source, ambient_words));
         if let Some(cut) = cut {
             attached += &format!("\n{cut}");
@@ -37450,6 +37468,8 @@ mod assistant {
                 return Err("大脑没收下".into());
             }
             mended(&turn);
+        }
+        if !said_now {
             return Ok(turn);
         }
         crate::voice::merged(source, &over, &turn);
@@ -37518,6 +37538,16 @@ mod assistant {
         begun: i64,
         /// 断了接着回过几次
         mends: u32,
+        /// 断之前它是哪几轮
+        turns: Vec<String>,
+        /// 这一轮派了活出去
+        sent: bool,
+        /// 叫停了：派出去的跟着停了，不等它们
+        halted: bool,
+        /// 回的是派出去的：断了以后叫它接着派过几回
+        tries: u32,
+        /// 说完也发一份的（一起交回的，有别处叫它做的）：来源、哪个聊天
+        also: Vec<(String, String)>,
         /// 中间断开过、大脑一直在回的：漏了一段，不边写边给，回完了整段给
         late: bool,
         last_emit: Option<Instant>,
@@ -37537,6 +37567,18 @@ mod assistant {
     }
 
     impl Reply {
+        fn fresh() -> Reply {
+            Reply { id: uuid::Uuid::new_v4().to_string(), begun: now_ms(), ..Reply::default() }
+        }
+
+        /// 说完也给那边发一份（助手页上看得到的不用）
+        fn also_to(&mut self, to: &(String, String)) {
+            let shown = matches!(to.0.as_str(), "" | "receipt" | "desktop" | "voice");
+            if !shown && (to.0 != self.source || to.1 != self.chat) && !self.also.contains(to) {
+                self.also.push(to.clone());
+            }
+        }
+
         /// 这一轮的那条回复，还没写字
         fn blank(&self) -> Value {
             let mut item = entry("assistant", if self.source == "receipt" { "" } else { &self.source }, "", json!({}));
@@ -37690,14 +37732,24 @@ mod assistant {
             if let Some(session) = session_id() {
                 crate::voice::dropped(&session, GONE);
             }
+            std::thread::spawn(carry_on);
             return;
         };
         if !enabled() || left.reply.mends >= MENDS {
-            return give_up(left);
+            give_up(left);
+        } else {
+            *MENDING.lock().unwrap() = Some(left);
+            reacting_changed();
         }
-        *MENDING.lock().unwrap() = Some(left);
-        reacting_changed();
-        std::thread::spawn(mend);
+        std::thread::spawn(carry_on);
+    }
+
+    /// 断了的那句先接着回，再看派出去的
+    fn carry_on() {
+        if mending() {
+            mend();
+        }
+        look_after();
     }
 
     /// 断了的从各处拿出来；没在回、也没排着的是 None
@@ -37720,7 +37772,7 @@ mod assistant {
         }
         if reply.source.is_empty() {
             // 还没开始回：大脑收着（ledger）的才算
-            let kept = session_id().is_some_and(|session| under_way(&session));
+            let kept = session_id().is_some_and(|session| under_way(&session, true));
             let from = turns.last().and_then(|turn| sources.get(turn)).cloned();
             let from = from.or_else(|| sources.values().find(|(source, _)| source == "receipt").cloned()).filter(|_| kept)?;
             reply = Reply { source: from.0, chat: from.1, id: uuid::Uuid::new_v4().to_string(), ..Reply::default() };
@@ -37777,7 +37829,7 @@ mod assistant {
                 left.into_iter().for_each(|left| close(left, &json!({ "answer": answer })));
                 crate::voice::dropped(&session, "");
                 return Ok(());
-            } else if turn.is_empty() && left.said.is_empty() && !under_way(&session) {
+            } else if turn.is_empty() && left.said.is_empty() && !under_way(&session, false) {
                 // 叫醒它的回执，那一轮早就没了
                 *mending = None;
                 drop(mending);
@@ -37790,7 +37842,7 @@ mod assistant {
             let source = if crate::loops::drives(&left.turns) { format!("loop:{source}") } else { source.clone() };
             (source, mending_words(&left.reply))
         };
-        let sent = hand_over(&words, &source, "queue", &[], "", false, true);
+        let sent = hand_over(&words, &source, "queue", &[], "", false, How::Mends);
         if let Some(left) = MENDING.lock().unwrap().as_mut() {
             left.sending = false;
         }
@@ -37801,14 +37853,23 @@ mod assistant {
         Ok(())
     }
 
-    /// 大脑那里它还有没做完的一轮（正在做的、断了的，或者排着的）
-    fn under_way(session: &str) -> bool {
-        session_file(session).is_some_and(|path| ["ledger", "going"].iter().any(|kind| path.with_extension(kind).exists()))
+    /// 大脑那里它还有没做完的一轮（正在做的、断了的，或者排着的）。单子上只剩派出去的不算。
+    /// held：大脑拿着、读不了的（Windows）算不算
+    fn under_way(session: &str, held: bool) -> bool {
+        let queued = |text: Vec<u8>| {
+            let text = String::from_utf8_lossy(&text);
+            let kept: Option<Value> = text.lines().rev().find_map(|line| serde_json::from_str(line).ok());
+            kept.is_none_or(|kept| kept["next"].as_array().is_some_and(|next| !next.is_empty()))
+        };
+        session_file(session).is_some_and(|path| {
+            path.with_extension("going").metadata().is_ok_and(|file| file.len() > 0)
+                || draft(&path.with_extension("ledger")).map_or_else(|error| held && taken(&error), queued)
+        })
     }
 
     /// 断了的那一轮其实好好回完了（存档里最后一轮就是它）：它的回答
     fn answered(session: &str, left: &Mending) -> Option<String> {
-        if under_way(session) {
+        if under_way(session, false) {
             return None;
         }
         let history = crate::read_session(&session_file(session)?)?.history;
@@ -37839,7 +37900,8 @@ mod assistant {
             };
             format!("你上一条回到一半，EDITH 意外退出了。{from}上面已经做了的别重做；最后那一步可能做了、也可能没做，先看看再说。")
         };
-        format!("{MENDED}{how}不用提断过这件事。）")
+        let others = if sent_out() { "你之前派出去的先不用管，后面单独跟你说。" } else { "" };
+        format!("{MENDED}{how}{others}不用提断过这件事。）")
     }
 
     /// 大脑收下了，接着回的是 turn 这一轮：记着旧的那几轮的都改认它
@@ -37851,6 +37913,7 @@ mod assistant {
             left.next = turn.to_string();
             left.reply.mends += 1;
             let turns = left.turns.clone();
+            left.reply.turns = turns.clone();
             left.turns.push(turn.to_string());
             (turns, left.said.clone())
         };
@@ -37914,7 +37977,10 @@ mod assistant {
     fn close(left: Mending, data: &Value) {
         let turn = left.reply.turn.clone();
         let other = std::mem::replace(&mut *REPLY.lock().unwrap(), left.reply);
-        for (kind, data) in sift_own(&turn, "done", data) {
+        // 派出去的回没回来，这里不知道：别当成都回来了
+        let mut ending = data.clone();
+        ending["more"] = json!(true);
+        for (kind, data) in sift_own(&turn, "done", &ending) {
             on_own_event(&turn, kind, &data);
         }
         if !other.source.is_empty() {
@@ -37941,7 +38007,10 @@ mod assistant {
         let mut turns: Vec<String> = asked.iter().map(|(turn, _)| turn.clone()).collect();
         let mut said = take_unfinished(&mut asked).0;
         let mut sources = SOURCES.lock().unwrap().clone();
-        let head = |reply: &Reply| json!({ "id": reply.id, "turn": reply.turn, "source": reply.source, "chat": reply.chat, "begun": reply.begun, "mends": reply.mends });
+        let head = |reply: &Reply| {
+            json!({ "id": reply.id, "turn": reply.turn, "source": reply.source, "chat": reply.chat, "begun": reply.begun, "mends": reply.mends,
+            "sent": reply.sent, "tries": reply.tries, "also": reply.also })
+        };
         let mut kept = match &*MENDING.lock().unwrap() {
             Some(left) => {
                 said.splice(0..0, left.said.iter().filter(|one| !said.contains(one)).cloned().collect::<Vec<_>>());
@@ -37977,11 +38046,6 @@ mod assistant {
             let _ = std::fs::remove_file(reply_file());
             return None;
         }
-        // 电话、语音早断了：写给他看
-        let land = |source: &str| match channel_of(source) {
-            "voice" => "desktop".to_string(),
-            channel => channel.to_string(),
-        };
         let place = |one: &Value| (land(one[0].as_str().unwrap_or("")), one[1].as_str().unwrap_or("").to_string());
         let sources: HashMap<String, (String, String)> =
             kept["sources"].as_object().into_iter().flatten().map(|(turn, one)| (turn.clone(), place(one))).collect();
@@ -37997,6 +38061,9 @@ mod assistant {
             chat: text(&kept, "chat").to_string(),
             begun: kept["begun"].as_i64().or(kept["at"].as_i64()).unwrap_or(0),
             mends: kept["mends"].as_u64().unwrap_or(0) as u32,
+            sent: kept["sent"] == json!(true),
+            tries: kept["tries"].as_u64().unwrap_or(0) as u32,
+            also: kept["also"].as_array().into_iter().flatten().map(place).collect(),
             // 日志里它用的工具跟着这个编号
             id: kept["id"].as_str().map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_string),
             ..Reply::default()
@@ -38011,6 +38078,236 @@ mod assistant {
             }
         }
         Some(Mending { reply, said, turns, sources, next: String::new(), sending: false, alive: false })
+    }
+
+    // MARK: - 派出去的交回了：回到叫它做的那个地方
+    //
+    // 它派子智能体去做，自己那一轮先完了；做完交回，大脑另开一轮，那一轮说的才是要的结果。所以哪一轮派的、从哪来的要记着（盘上是 out.json），
+    // 交回的那一轮大脑说了是哪几轮派的（origin.turns，edith 第 247 步；旧的大脑不说，算最近的），就回到那里去。
+    //
+    // 大脑没了：停在那儿等批准、等额度的，大脑起来自己接着等（edith 的 revive.rs）；断在半路的不敢重做，叫它看看做到哪了、接着派。
+
+    /// 派了活、自己先完了的一轮
+    #[derive(Clone, Default)]
+    struct Away {
+        /// 哪一轮；断过、接着回过的有几个
+        turns: Vec<String>,
+        /// 从哪来的，在哪个聊天里；头一个是正主
+        to: Vec<(String, String)>,
+        loud: bool,
+        spoken: bool,
+        review: Option<Finished>,
+        /// 断了以后叫它接着派过几回
+        tries: u32,
+        at: i64,
+    }
+
+    static OUT: Mutex<Vec<Away>> = Mutex::new(Vec::new());
+    /// 叫它接着派的那句的开头
+    const RESENDS: &str = "（这句不是用户说的，是 EDITH 说的：";
+
+    fn sent_out() -> bool {
+        !OUT.lock().unwrap().is_empty()
+    }
+
+    /// 断了的那句、派出去的还没有着落
+    pub fn unsettled() -> bool {
+        mending() || sent_out()
+    }
+
+    /// 叫停了：派出去的跟着停，不等它们
+    pub fn halt() {
+        REPLY.lock().unwrap().halted = true;
+        change_out(Vec::clear);
+    }
+
+    fn out_file() -> PathBuf {
+        dir().join("out.json")
+    }
+
+    fn change_out(change: impl FnOnce(&mut Vec<Away>)) {
+        let mut out = OUT.lock().unwrap();
+        let before = out.len();
+        change(&mut out);
+        if out.is_empty() {
+            if before > 0 {
+                let _ = std::fs::remove_file(out_file());
+            }
+            return;
+        }
+        let kept: Vec<Value> = out
+            .iter()
+            .map(
+                |one| json!({ "turns": one.turns, "to": one.to, "loud": one.loud, "spoken": one.spoken, "tries": one.tries, "at": one.at }),
+            )
+            .collect();
+        let _ = std::fs::create_dir_all(dir());
+        let _ = crate::write_json_file(&out_file(), &json!({ "out": kept }));
+    }
+
+    fn kept_out() -> Vec<Away> {
+        let word = |value: &Value| value.as_str().unwrap_or("").to_string();
+        let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+        let away = |one: &Value| Away {
+            turns: list(&one["turns"]).iter().map(word).collect(),
+            to: list(&one["to"]).iter().map(|to| (word(&to[0]), word(&to[1]))).collect(),
+            loud: one["loud"] == json!(true),
+            spoken: one["spoken"] == json!(true),
+            review: None,
+            tries: one["tries"].as_u64().unwrap_or(0) as u32,
+            at: one["at"].as_i64().unwrap_or(0),
+        };
+        list(&crate::read_json_file(&out_file())["out"]).iter().map(away).collect()
+    }
+
+    /// 电话、语音早断了：写给他看
+    fn land(source: &str) -> String {
+        match channel_of(source) {
+            "voice" => "desktop".to_string(),
+            channel => channel.to_string(),
+        }
+    }
+
+    /// 交回来的是哪几轮派的
+    fn whose(turns: &Value) -> Vec<Away> {
+        let turns: Vec<&str> = turns.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let ours = |all: &[String]| all.iter().any(|turn| turns.contains(&turn.as_str()));
+        {
+            let out = OUT.lock().unwrap();
+            let found: Vec<Away> = out.iter().filter(|one| ours(&one.turns)).cloned().collect();
+            if !found.is_empty() || turns.is_empty() {
+                return if found.is_empty() { out.last().cloned().into_iter().collect() } else { found };
+            }
+        }
+        // 派它们的那一轮断了、还没接上
+        let mending = MENDING.lock().unwrap();
+        let left = mending.as_ref().filter(|left| ours(&left.turns));
+        left.map(|left| Away { to: vec![(left.reply.source.clone(), left.reply.chat.clone())], ..Away::default() }).into_iter().collect()
+    }
+
+    /// 派它们的从哪来，交回来就回到哪：有人问的在前（头一个是正主），它自己看会话动静派的在后
+    fn towards(out: &[Away]) -> Vec<(String, String)> {
+        let mut to: Vec<(String, String)> = Vec::new();
+        for (source, chat) in out.iter().flat_map(|one| &one.to) {
+            let talking = source == "voice" || source.starts_with("call:");
+            let there = (if talking && !crate::voice::on(source) { land(source) } else { source.clone() }, chat.clone());
+            if !to.contains(&there) {
+                to.push(there);
+            }
+        }
+        to.sort_by_key(|(source, _)| source == "receipt");
+        if to.is_empty() {
+            to.push(("desktop".into(), String::new()));
+        }
+        to
+    }
+
+    /// 交回来的这一轮的那条回复
+    fn answers(turn: &str, out: Vec<Away>) -> Reply {
+        let mut to = towards(&out);
+        let (source, chat) = to.remove(0);
+        for (set, on) in [(&LOUD, out.iter().any(|one| one.loud)), (&SPOKEN_TURNS, out.iter().any(|one| one.spoken))] {
+            if on {
+                set.lock().unwrap().insert(turn.to_string());
+            }
+        }
+        let tries = out.iter().map(|one| one.tries).max().unwrap_or(0);
+        if let Some(review) = out.into_iter().filter_map(|one| one.review).next_back() {
+            REVIEWS.lock().unwrap().insert(turn.to_string(), review);
+        }
+        let mut reply = Reply { turn: turn.to_string(), source, chat, tries, ..Reply::fresh() };
+        to.iter().for_each(|to| reply.also_to(to));
+        reply
+    }
+
+    /// 大脑断开过、常驻那份重起过，派出去的还没交回：把大脑起起来看看
+    fn look_after() {
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for _ in 0..2 {
+            if !enabled() {
+                change_out(Vec::clear);
+            }
+            if !sent_out() {
+                return;
+            }
+            // 起不来的先记着，下回再看
+            match check_out() {
+                Ok(()) => return,
+                Err(error) => crate::serve_log("assistant", &format!("派出去的还没接上：{error}")),
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+
+    /// 还在等的、还在做的不用管；没连着的时候交回了的，补上；断在半路的，叫它接着派
+    fn check_out() -> Result<(), String> {
+        let (brain, session) = session()?;
+        let all = brain.request("sessions.list", json!({}), Duration::from_secs(30))?;
+        let row = all.as_array().into_iter().flatten().find(|row| text(row, "id") == session).cloned().unwrap_or_default();
+        if row["team"].as_u64().is_some_and(|out| out > 0) || row["more"] == json!(true) {
+            return Ok(());
+        }
+        let back = |words: &str| crate::report_from(words).is_some() && !words.starts_with("[EDITH 中途退出过");
+        let missed = |reply: Reply, turns: Vec<String>, data: Value| {
+            let left =
+                Mending { reply, said: Vec::new(), turns, sources: HashMap::new(), next: String::new(), sending: false, alive: false };
+            close(left, &data);
+        };
+        let take = || {
+            let mut out = Vec::new();
+            change_out(|all| out = std::mem::take(all));
+            let turns: Vec<String> = out.iter().flat_map(|one| one.turns.clone()).collect();
+            (out, turns)
+        };
+        let now = &row["turn"];
+        if row["working"] == json!(true) {
+            // 正在说交回来的，开头没看着
+            if back(text(now, "text")) {
+                let turn = text(now, "id");
+                let reply = answers(turn, whose(&json!([])));
+                let mut current = REPLY.lock().unwrap();
+                if !crate::TURNS.lock().unwrap().iter().any(|(_, id)| *id == session) {
+                    return Err("刚说完".into());
+                }
+                if current.turn != turn {
+                    *current = Reply { late: true, ..reply };
+                }
+                return Ok(());
+            }
+        } else if let Some(answer) = handed_in(&session, back) {
+            let (out, turns) = take();
+            missed(Reply { late: true, ..answers("", out) }, turns, json!({ "answer": answer }));
+            return Ok(());
+        }
+        let first = OUT.lock().unwrap().iter().map(|one| (one.tries, one.at)).max();
+        let Some((tries, at)) = first else { return Ok(()) };
+        if tries >= MENDS || now_ms() - at > 24 * 3600 * 1000 {
+            let (out, turns) = take();
+            missed(answers("", out), turns, json!({ "error": CUT_TEAM }));
+            return Ok(());
+        }
+        change_out(|out| out.iter_mut().for_each(|one| one.tries += 1));
+        let out = OUT.lock().unwrap().clone();
+        let turns: Vec<String> = out.iter().flat_map(|one| one.turns.clone()).collect();
+        let source = towards(&out).remove(0).0;
+        let source = if crate::loops::drives(&turns) { format!("loop:{source}") } else { source };
+        let words = format!(
+            "{RESENDS}你派出去的还没交回，EDITH 就意外退出了，没做完的有哪些见上面。先看看各做到哪了，还没做完的重新派出去；\
+             已经又派出去了的不用管。都不用管就只回「（不说）」。不用跟用户提断过这件事。）"
+        );
+        let turn = hand_over(&words, &source, "queue", &[], "", false, How::Resends)?;
+        crate::serve_log("assistant", &format!("派出去的断在半路，叫它接着派：{turn}"));
+        Ok(())
+    }
+
+    /// 没连着的时候交回来、也说完了的：它说的
+    fn handed_in(session: &str, back: impl Fn(&str) -> bool) -> Option<String> {
+        let history = crate::read_session(&session_file(session)?)?.history;
+        let asked = history.iter().rfind(|message| message["role"] == "user")?;
+        let last = history.last().filter(|last| last["role"] == "assistant" && !broke(&history))?;
+        let words = last["content"].as_str().filter(|text| !text.trim().is_empty())?;
+        back(&crate::claims::texts(&asked["content"])).then(|| words.to_string())
     }
 
     const CUT_TURN: &str = "EDITH 中途退出了，这一轮没做完；要接着做，对它说一声「接着做」";
@@ -38247,15 +38544,32 @@ mod assistant {
     fn on_own_event(turn: &str, kind: &str, data: &Value) {
         match kind {
             "turn.started" => {
+                let (words, origin) = (text(data, "text"), &data["origin"]);
+                let mut out = Vec::new();
+                if words.starts_with(RESENDS) {
+                    change_out(|all| out = std::mem::take(all));
+                    let turns: Vec<String> = out.iter().flat_map(|one| one.turns.clone()).collect();
+                    crate::loops::goes_on(&turns, turn);
+                } else if origin["kind"] == "agent" {
+                    out = whose(&origin["turns"]);
+                }
+                let handed = !out.is_empty();
                 let mut reply = REPLY.lock().unwrap();
                 // 接回来的（bring_back）还写在原来那条上
                 if reply.turn != turn || reply.mends == 0 {
-                    let (source, chat) = SOURCES.lock().unwrap().remove(turn).unwrap_or_else(|| ("desktop".into(), String::new()));
-                    crate::channels::reply_to(channel_of(&source), &chat);
-                    let id = uuid::Uuid::new_v4().to_string();
-                    *reply = Reply { turn: turn.to_string(), source, chat, id, begun: now_ms(), ..Reply::default() };
+                    *reply = match SOURCES.lock().unwrap().remove(turn) {
+                        Some((source, chat)) => Reply { turn: turn.to_string(), source, chat, ..Reply::fresh() },
+                        None => answers(turn, out),
+                    };
+                    crate::channels::reply_to(channel_of(&reply.source), &reply.chat);
                 }
+                let source = reply.source.clone();
                 drop(reply);
+                // 交回来的还没说给他听就被打断、断了的：跟他的话一样，下一轮补上
+                if handed && source != "receipt" {
+                    let said = Said { at: crate::clock::now(), source, text: words.lines().next().unwrap_or("").trim().to_string() };
+                    ASKED.lock().unwrap().push((turn.to_string(), Asked { unfinished: Vec::new(), said: vec![said], started: true }));
+                }
                 settle_own_approvals();
                 if let Some((_, asked)) = ASKED.lock().unwrap().iter_mut().find(|(id, _)| id == turn) {
                     asked.started = true;
@@ -38263,6 +38577,25 @@ mod assistant {
                 keep_reply();
                 reacting_changed();
             }
+            // 在说着的时候交回来的：别处叫它做的，说完也发一份过去
+            "input" if data["origin"]["kind"] == "agent" => {
+                let out = whose(&data["origin"]["turns"]);
+                let mut reply = REPLY.lock().unwrap();
+                if reply.turn == turn {
+                    out.iter().flat_map(|one| &one.to).for_each(|(source, chat)| reply.also_to(&(land(source), chat.clone())));
+                }
+            }
+            "agent" => {
+                let sent = {
+                    let mut reply = REPLY.lock().unwrap();
+                    reply.turn == turn && !reply.source.is_empty() && !std::mem::replace(&mut reply.sent, true)
+                };
+                if sent {
+                    keep_reply();
+                }
+            }
+            // 派出去的都停下了
+            "rest" => change_out(Vec::clear),
             "text" => {
                 let piece = text(data, "text").to_string();
                 let snapshot = {
@@ -38365,10 +38698,24 @@ mod assistant {
                 let blank = left.blank();
                 let (finished, source, details, question) = (left.entry.take(), left.source, left.details, left.question);
                 // 这一轮核对完了（§19）
-                REVIEWS.lock().unwrap().remove(turn);
+                let review = REVIEWS.lock().unwrap().remove(turn);
                 let loud = LOUD.lock().unwrap().remove(turn);
                 let spoken = SPOKEN_TURNS.lock().unwrap().remove(turn);
-                let elsewhere = finished_asked(turn, &source);
+                let mut elsewhere: Vec<(String, String)> = left.also;
+                for from in finished_asked(turn, &source) {
+                    if !elsewhere.iter().any(|(there, _)| *there == from) {
+                        elsewhere.push((from, String::new()));
+                    }
+                }
+                if data["more"] != json!(true) && data["stopped"] != json!(true) {
+                    // 派出去的都交回了、说完了
+                    change_out(Vec::clear);
+                } else if left.sent && !left.halted {
+                    let turns = left.turns.into_iter().chain([turn.to_string()]).collect();
+                    let to = [(source.clone(), left.chat)].into_iter().chain(elsewhere.clone()).collect();
+                    let tries = left.tries.max(left.mends);
+                    change_out(|out| out.push(Away { turns, to, loud, spoken, review, tries, at: now_ms() }));
+                }
                 keep_reply();
                 let answer = text(data, "answer").to_string();
                 let mut item = finished.unwrap_or(blank);
@@ -38454,7 +38801,8 @@ mod assistant {
                     }
                     // 一起回的还没回完的那几句有从别处说的：回完了也发过去
                     if !silent && data["stopped"] != json!(true) && data["error"].as_str().is_none_or(str::is_empty) {
-                        for target in &elsewhere {
+                        for (target, chat) in &elsewhere {
+                            crate::channels::reply_to(channel_of(target), chat);
                             deliver(target, &item, silent);
                         }
                     }
@@ -39314,7 +39662,7 @@ mod assistant {
         }
         let (source, once) = (source.to_string(), once.to_string());
         std::thread::spawn(move || {
-            if let Err(error) = hand_over(&message, &source, "auto", &images, &once, again, false) {
+            if let Err(error) = hand_over(&message, &source, "auto", &images, &once, again, How::Said) {
                 notice(&format!("没交给助手：{error}"));
             }
         });
@@ -39683,6 +40031,7 @@ mod assistant {
                 if let Some(left) = left {
                     close(left, &json!({ "stopped": true }));
                 }
+                halt();
                 if let Some(id) = session_id()
                     && let Ok((brain, _)) = session()
                 {
@@ -39737,6 +40086,7 @@ mod assistant {
                 *SESSION_CACHE.lock().unwrap() = None;
                 *MENDING.lock().unwrap() = None;
                 let _ = std::fs::remove_file(reply_file());
+                change_out(Vec::clear);
                 crate::notify_all_clients("assistant.reset", json!({}));
                 Ok(json!({}))
             }
@@ -39801,9 +40151,7 @@ mod assistant {
         drop(approvals());
         crate::channels::apply();
         let before = crate::read_json_file(&working_file());
-        if mending() {
-            std::thread::spawn(mend);
-        }
+        std::thread::spawn(carry_on);
         std::thread::spawn(move || {
             tell_leftovers(before);
             catch_up(&held_over(), &now_iso());
