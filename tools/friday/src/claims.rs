@@ -44,6 +44,11 @@ pub struct Sieve {
     told: Vec<String>,
     /// 正在写的这段
     segment: String,
+    /// 接着写断了的那条：断之前最后给出去的几个字，新写的开头先攒着对一对
+    seam: Option<String>,
+    sought: String,
+    /// 写过字（全和接缝重的、收回去的也算）
+    wrote: bool,
     /// 前面有话了、这段才开头：还看不出是不是重复
     opening: bool,
     /// 这段是重复的
@@ -284,14 +289,44 @@ impl Sieve {
         Self { turn: turn.to_string(), ..Self::default() }
     }
 
+    /// 接着回断了的那条：断之前用过的工具（日志里那一条的 data）也算数
+    pub fn knew(&mut self, used: &Value) {
+        if used["ok"] != false {
+            self.called.insert(used["name"].as_str().unwrap_or("").to_string());
+        }
+        self.context += &format!("\n{}\n{}", texts(&used["arguments"]), texts(&used["result"]));
+    }
+
+    /// 接着写在 shown 后面。大脑存盘的比给出去的少几个字，它从存着的那里往下写时，接缝上的几个字会重一遍：去掉
+    pub fn after(&mut self, shown: &str) {
+        let skip = shown.chars().count().saturating_sub(400);
+        self.seam = Some(shown.chars().skip(skip).collect());
+    }
+
+    /// 新写的几个字，去掉和接缝重的；还看不出来的先攒着（over：没有下文了）
+    fn join(&mut self, piece: &str, over: bool) -> String {
+        let Some(seam) = &self.seam else { return piece.to_string() };
+        self.sought.push_str(piece);
+        let ends = || seam.char_indices().map(|(at, _)| &seam[at..]);
+        if !over && ends().any(|end| end.len() > self.sought.len() && end.starts_with(&self.sought)) {
+            return String::new();
+        }
+        // 只重一个字的不算：「看」「看看」分不清
+        let same = ends().find(|end| end.chars().count() > 1 && self.sought.starts_with(end)).map_or(0, str::len);
+        self.seam = None;
+        std::mem::take(&mut self.sought).split_off(same)
+    }
+
     /// 这一轮写过字
     pub fn spoke(&self) -> bool {
-        !self.segment.is_empty() || !self.told.is_empty() || !self.removed.is_empty()
+        self.wrote
     }
 
     /// 又写了几个字
     pub fn text(&mut self, piece: &str, facts: &Facts) -> Given {
-        self.segment.push_str(piece);
+        self.wrote |= !piece.is_empty();
+        let piece = self.join(piece, false);
+        self.segment.push_str(&piece);
         if self.skip {
             return Given::default();
         }
@@ -306,13 +341,16 @@ impl Sieve {
                 self.held.push_str(&self.segment);
             }
         } else {
-            self.held.push_str(piece);
+            self.held.push_str(&piece);
         }
         self.release(facts)
     }
 
     /// 这段写完了（去用工具、做完了）
     fn close(&mut self) {
+        let rest = self.join("", true);
+        self.segment.push_str(&rest);
+        self.held.push_str(&rest);
         if self.segment.is_empty() {
             return;
         }
@@ -701,5 +739,27 @@ mod tests {
         // 头一段就是「（不说）」的照给（外面认得）
         let mut sieve = Sieve::new("");
         assert_eq!(DESK.say(&mut sieve, "（不说）"), "（不说）");
+    }
+
+    /// 接着写断了的那条：接缝上重的几个字去掉，不重的一个不少
+    #[test]
+    fn the_seam_is_not_said_twice() {
+        let desk = Desk { quiet: (0, 0), unsent: false };
+        let joined = |shown: &str, words: &str| {
+            let mut sieve = Sieve::new("t2");
+            sieve.after(shown);
+            let said = desk.say(&mut sieve, words);
+            assert_eq!(sieve.spoke(), !words.is_empty());
+            format!("{said}{}", desk.finish(&mut sieve, true)).trim_end().to_string()
+        };
+        assert_eq!(joined("2. 重启服务", "启服务，看一眼日志。"), "，看一眼日志。");
+        assert_eq!(joined("2. 重启服务", "，看一眼日志。"), "，看一眼日志。");
+        assert_eq!(joined("2. 重启服务", "重启服务，看一眼日志。"), "，看一眼日志。");
+        assert_eq!(joined("你看", "看就知道了。"), "看就知道了。");
+        // 写了一半和接缝像、后来不一样的；只重了前半就没有下文的；正好写完接缝的
+        assert_eq!(joined("重启服务", "重启一下。"), "重启一下。");
+        assert_eq!(joined("重启服务", "重启"), "重启");
+        assert_eq!(joined("重启服务", "启服务"), "");
+        assert_eq!(joined("", "重启服务。"), "重启服务。");
     }
 }

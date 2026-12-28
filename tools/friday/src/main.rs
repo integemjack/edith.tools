@@ -7005,11 +7005,7 @@ fn serve_attach(entry: &Value, wait: Duration) -> Result<(), String> {
                     served.remove(&brain.workspace);
                 }
                 drop(served);
-                // 正在回的；你刚对它说了一句、还没开始回的
-                let mine = assistant::session_id().is_some_and(|id| {
-                    TURNS.lock().unwrap().contains(&(brain.workspace.clone(), id.clone()))
-                        || voice::awaiting(&id) && assistant::lives_in(&brain.workspace)
-                });
+                let mine = assistant::lives_in(&brain.workspace);
                 TURNS.lock().unwrap().retain(|(owner, _)| *owner != brain.workspace);
                 if mine {
                     assistant::brain_gone();
@@ -12885,6 +12881,10 @@ mod loops {
             if crate::workspace_key(if session.cwd.is_empty() { continue } else { &session.cwd }) != workspace {
                 continue;
             }
+            // 助手断了的那句正在接回来
+            if task.conversation == ASSISTANT && crate::assistant::mending() {
+                continue;
+            }
             // 停在那儿等用户的（它自己、它派出去的）、断了会自己接上的：大脑再起来接着做
             if crate::assistant::holds_on(&session.id, true) || crate::assistant::holds_on(&session.id, false) {
                 continue;
@@ -13257,6 +13257,22 @@ mod loops {
             None if data["stopped"].as_bool() == Some(true) => finish(&id, "被停下了", "failed"),
             None => finish(&id, data["answer"].as_str().unwrap_or(""), "ok"),
         }
+    }
+
+    /// 助手的这几轮里有定时任务这次的
+    pub fn drives(turns: &[String]) -> bool {
+        with(|loops| loops.tasks.iter().any(|task| task.running() && task.conversation == ASSISTANT && turns.contains(&task.run_turn)))
+    }
+
+    /// 大脑断了，助手接着回的是这一轮：这次改认它
+    pub fn goes_on(turns: &[String], turn: &str) {
+        with(|loops| {
+            let ours = |task: &&mut Task| task.running() && task.conversation == ASSISTANT && turns.contains(&task.run_turn);
+            if let Some(task) = loops.tasks.iter_mut().find(ours) {
+                task.run_turn = turn.to_string();
+                save(loops);
+            }
+        });
     }
 
     fn finish(id: &str, reply: &str, status: &str) {
@@ -29408,6 +29424,16 @@ mod voice {
         }
     }
 
+    /// 大脑断了，接着回的是这一轮：改等它
+    pub fn goes_on(turns: &[String], turn: &str) {
+        if let Some(voice) = VOICE.lock().unwrap().as_mut()
+            && voice.turn.as_ref().is_some_and(|waited| turns.contains(waited))
+        {
+            voice.asking = voice.latest != turn;
+            voice.turn = Some(turn.to_string());
+        }
+    }
+
     /// 交出去的那句不会有下文了（在别处点了停、大脑断开了）：不等了，它的工具也别再拦着
     pub fn dropped(session: &str, error: &str) {
         let turn = VOICE.lock().unwrap().as_mut().filter(|voice| voice.session == session).and_then(|voice| {
@@ -34946,9 +34972,11 @@ mod assistant {
     fn settled_text(approvals: &Approvals, event: &str) -> (&'static str, String) {
         let by = approvals.resolvers.get(event).map(String::as_str).unwrap_or("");
         let (state, mine, session, someone) = match approvals.outcomes.get(event).copied() {
-            // 它自己那段只能从这儿点：不等了就是没做（大脑重启过，它那一轮不接着做）
+            // 它自己那段只能从这儿点：不等了就是没做。大脑没了、它自己接着回的（mend）会再问；派出去的不接着做
             None if approvals.receipts.get(event).is_some_and(|entry| entry["data"]["approvalSession"].is_string()) => {
-                return ("closed", "没有执行，要做再对它说一声".into());
+                let own = approvals.receipts.get(event).is_some_and(|entry| !entry["data"]["approvalAgent"].is_string());
+                let how = if own && mending() { "它接着做时会再问" } else { "要做再对它说一声" };
+                return ("closed", format!("没有执行，{how}"));
             }
             None => return ("closed", "会话已经不在等确认了".into()),
             Some("approved") => ("approved", "已批准", "已在会话里批准", "已批准"),
@@ -36986,6 +37014,8 @@ mod assistant {
     pub fn load_session_id() {
         let id = text(&crate::read_json_file(&dir().join("state.json")), "session").to_string();
         *SESSION_CACHE.lock().unwrap() = (!id.is_empty()).then_some(id);
+        // 常驻那份和大脑一起没了时回到一半的
+        *MENDING.lock().unwrap() = left_over();
     }
 
     fn set_session_id(id: &str) {
@@ -37212,7 +37242,7 @@ mod assistant {
     }
 
     /// 交给助手会话、还没做完的用户的一轮
-    #[derive(Default, Debug)]
+    #[derive(Clone, Default, Debug)]
     struct Asked {
         /// 它带着的还没回完的（被它打断的那几轮要回的）
         unfinished: Vec<Said>,
@@ -37265,8 +37295,8 @@ mod assistant {
         }
     }
 
-    /// 「[还没回完的]」那一块（没有就是空串）：一行一句「- 06:35 （SChat 通话）每天12点清理系统磁盘」
-    fn unfinished_block(items: &[Said]) -> String {
+    /// 「[还没回完的]」那一块（没有就是空串；note 是括号里的说明）：一行一句「- 06:35 （SChat 通话）每天12点清理系统磁盘」
+    fn unfinished_block(items: &[Said], note: &str) -> String {
         if items.is_empty() {
             return String::new();
         }
@@ -37278,7 +37308,7 @@ mod assistant {
                 format!("- {}（{}）{text}", item.at.format("%H:%M "), source_label(&item.source))
             })
             .collect();
-        format!("[还没回完的]（{UNFINISHED_NOTE}）\n{}", lines.join("\n"))
+        format!("[还没回完的]（{note}）\n{}", lines.join("\n"))
     }
 
     /// 这一轮做完了：拿掉记着的；还没回完的那几句有从别处说的（聊天工具、P2P 文字、电话）——回复也发过去（同 Friday 的 targets）
@@ -37303,11 +37333,20 @@ mod assistant {
 
     /// 同 submit，带上图片（这台上的路径：EDITH 在模型能看图时随这段话给它）
     pub fn submit_with(words: &str, source: &str, urgency: &str, images: &[String]) -> Result<String, String> {
-        hand_over(words, source, urgency, images, "", false)
+        hand_over(words, source, urgency, images, "", false, false)
     }
 
-    /// once：这句的编号；again：以前记下过、说不准交没交到的——大脑认得编号才再交，不认的宁可不说第二遍
-    fn hand_over(words: &str, source: &str, urgency: &str, images: &[String], once: &str, again: bool) -> Result<String, String> {
+    /// once：这句的编号；again：以前记下过、说不准交没交到的——大脑认得编号才再交，不认的宁可不说第二遍；
+    /// mends：不是新的话，是接着回断了的那条（go_on）
+    fn hand_over(
+        words: &str,
+        source: &str,
+        urgency: &str,
+        images: &[String],
+        once: &str,
+        again: bool,
+        mends: bool,
+    ) -> Result<String, String> {
         let kind = match source {
             "receipt" => "receipt",
             _ if source.starts_with("loop:") => "loop",
@@ -37316,7 +37355,7 @@ mod assistant {
         // 有语音的（语音模式、通话、聊天工具里的语音消息）用大脑（要快）；打字、回执用「打字和回执」选的（没选同大脑；同 Friday 的 reactionEngine）
         let spoken = kind == "user" && words.starts_with(crate::channels::SPOKEN);
         let voiced = source == "voice" || source.starts_with("call:") || spoken;
-        let _serial = (kind == "user").then(|| SUBMITTING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        let _serial = (kind == "user" || mends).then(|| SUBMITTING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
         let (brain, session) = session()?;
         if again && !brain.once.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(String::new());
@@ -37325,25 +37364,47 @@ mod assistant {
         let urgency = if urgency == "auto" { if reacting { "interrupt" } else { "queue" } } else { urgency };
         // 打断正在回的：那一轮（和排在它后面还没开始的）要回的几句记成还没回完的，跟这句一起交；排着的从大脑的队列里拿掉。
         // 叫停的（「停」「别说了」）不算：那几句就不回了。打断到时那一轮正好回完了也会算进来——说明里写了「上面已经做了的别重做」
-        let (unfinished, queued) = if kind == "user" && urgency == "interrupt" && !crate::voice::is_stop(words) {
+        let (mut unfinished, queued) = if !mends && kind == "user" && urgency == "interrupt" && !crate::voice::is_stop(words) {
             take_unfinished(&mut ASKED.lock().unwrap())
         } else {
             Default::default()
         };
+        // 断了、还没接上又说了新的：同打断，那条就到这儿，没回完的跟这句一起回（接着回的那一轮排着的，上面已经一起拿掉了）
+        let waits = |left: &mut Mending| left.next.is_empty() || queued.contains(&left.next);
+        let left = if kind == "user" && !mends { MENDING.lock().unwrap().take_if(waits) } else { None };
+        let mut over = queued.clone();
+        if let Some(left) = left {
+            if left.next.is_empty() && !crate::voice::is_stop(words) {
+                unfinished.splice(0..0, left.said.clone());
+            }
+            over.extend(left.turns.clone());
+            close(left, &json!({ "stopped": true }));
+        }
+        if mends {
+            // 这会儿你又说了新的、按了停：那条已经不用接了
+            let mut mending = MENDING.lock().unwrap();
+            let Some(left) = mending.as_mut().filter(|left| left.next.is_empty()) else { return Ok(String::new()) };
+            left.sending = true;
+            unfinished = left.said.clone();
+        }
         for turn in &queued {
             let _ = brain.request("sessions.dequeue", json!({ "id": session, "turn": turn }), Duration::from_secs(10));
         }
-        let block = unfinished_block(&unfinished);
+        let block = unfinished_block(&unfinished, if mends { MENDED_NOTE } else { UNFINISHED_NOTE });
         // say() 把附件列在原话后面：记的只是原话（附件在历史里）
         let said = Said {
             at: crate::clock::now(),
             source: source.to_string(),
             text: words.split("\n\n[附件]\n").next().unwrap_or("").trim().to_string(),
         };
-        let words = if block.is_empty() { words.to_string() } else { format!("{block}\n\n[用户说]\n{words}") };
+        let words = match (block.is_empty(), mends) {
+            (true, _) => words.to_string(),
+            (_, true) => format!("{words}\n\n{block}"),
+            _ => format!("{block}\n\n[用户说]\n{words}"),
+        };
         // 用户说话时带上这之前旁边的人说的（声纹认出不是用户的；只给一次，之后它在助手会话的历史里）
         let ambient_on = ambient();
-        let heard_before = if kind == "user" {
+        let heard_before = if kind == "user" && !mends {
             let lines: Vec<String> = std::mem::take(&mut *OVERHEARD.lock().unwrap()).into_iter().map(|(_, line)| line).collect();
             Some(overheard_block(&lines, overheard_limits(ambient_on).1))
                 .filter(|block| !block.is_empty())
@@ -37353,10 +37414,10 @@ mod assistant {
         };
         // 随身模式：电话里用户说的不一定是对它说的——来源标「随身」，最后接怎么判断要不要回
         let ambient_words = ambient_on && kind == "user" && source.starts_with("call:");
-        if kind == "user" {
+        if kind == "user" && !mends {
             mentions(&said.text);
         }
-        let cut = if kind == "user" { cut_line() } else { None };
+        let cut = if kind == "user" && !mends { cut_line() } else { None };
         let mut attached = format!("{}{}", heard_before.unwrap_or_default(), context_block(source, ambient_words));
         if let Some(cut) = cut {
             attached += &format!("\n{cut}");
@@ -37379,12 +37440,19 @@ mod assistant {
             request["once"] = json!(once);
         }
         let reply = brain.request("sense", request, Duration::from_secs(30)).inspect_err(|error| {
-            if !queued.is_empty() {
+            if !over.is_empty() {
                 crate::voice::dropped(&session, error);
             }
         })?;
         let turn = text(&reply, "turn").to_string();
-        crate::voice::merged(source, &queued, &turn);
+        if mends {
+            if turn.is_empty() {
+                return Err("大脑没收下".into());
+            }
+            mended(&turn);
+            return Ok(turn);
+        }
+        crate::voice::merged(source, &over, &turn);
         let disposition = text(&reply, "disposition");
         // 定时任务的回复回到建它的地方
         let source = source.strip_prefix("loop:").unwrap_or(source);
@@ -37417,8 +37485,8 @@ mod assistant {
         if kind == "user" {
             USER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        // 用户的、定时任务的这一轮要回的：做完前又被打断就算还没回完的（只记下来的不算）
-        if kind != "receipt" && !turn.is_empty() && disposition != "noted" {
+        // 用户的、定时任务的这一轮要回的：做完前又被打断就算还没回完的（只记下来的、以前交过的不算）
+        if kind != "receipt" && !turn.is_empty() && disposition != "noted" && disposition != "repeated" {
             let mut asked = ASKED.lock().unwrap();
             match asked.iter_mut().find(|(id, _)| *id == turn) {
                 Some((_, entry)) => entry.said.push(said),
@@ -37428,6 +37496,7 @@ mod assistant {
                 }
             }
         }
+        keep_reply();
         Ok(turn)
     }
 
@@ -37442,8 +37511,15 @@ mod assistant {
         turn: String,
         /// 去用的工具：写到哪去的（UTF-16 的第几个，同 Friday）、参数
         calls: HashMap<String, (usize, Value)>,
-        /// 这一轮是从哪来的：desktop / voice / receipt / 渠道 id
+        /// 这一轮是从哪来的：desktop / voice / receipt / 渠道 id；在那个渠道的哪个聊天里说的
         source: String,
+        chat: String,
+        /// 什么时候开始的（毫秒）
+        begun: i64,
+        /// 断了接着回过几次
+        mends: u32,
+        /// 中间断开过、大脑一直在回的：漏了一段，不边写边给，回完了整段给
+        late: bool,
         last_emit: Option<Instant>,
         /// 最后几个字还没给界面看（隔 80 毫秒给一次）
         owed: bool,
@@ -37555,7 +37631,8 @@ mod assistant {
 
     /// 助手正在回一句
     pub fn replying() -> bool {
-        !REPLY.lock().unwrap().source.is_empty()
+        let replying = !REPLY.lock().unwrap().source.is_empty();
+        replying || mending()
     }
 
     /// 它那段会话在不在这个大脑那里
@@ -37564,19 +37641,376 @@ mod assistant {
         stored.is_some_and(|stored| crate::workspace_key(&stored.cwd) == workspace)
     }
 
-    const GONE: &str = "大脑断开了，这句没回完";
+    // MARK: - 回到一半大脑没了：接着回完
+    //
+    // 别的会话断在半路，大脑再起来自己接着做（edith 的 again.rs）；助手那段归这边管，大脑不接，这边把它起起来、另开一轮叫它接着回，
+    // 还写在原来那条上。排着还没轮到的几句一起回。常驻那份也一起没了的（电脑重启），照盘上记的（reply.json）再起来时接。
 
-    /// 助手会话所在的大脑断开了：正在回的那句不会再有下文，照出错收尾
+    const GONE: &str = "大脑断开了，这句没回完";
+    /// 同一条最多接几回：别是它把大脑弄没的
+    const MENDS: u32 = 2;
+    /// 接着回的那一轮里「[还没回完的]」那一块的说明
+    const MENDED_NOTE: &str = "这几句还没回完，这次都要回";
+    /// 叫它接着回的那句的开头
+    const MENDED: &str = "（这句不是用户说的：";
+
+    /// 断了、正在接回来的那条
+    struct Mending {
+        reply: Reply,
+        /// 要回的几句
+        said: Vec<Said>,
+        /// 断了的那几轮（在回的、排着的）
+        turns: Vec<String>,
+        /// 还排着的那几轮从哪来
+        sources: HashMap<String, (String, String)>,
+        /// 接着回它的是哪一轮；还没交给大脑是空的
+        next: String,
+        /// 正在交（下一轮是哪一轮还不知道）
+        sending: bool,
+        /// 大脑一直在，那一轮没断：等它的下一件事
+        alive: bool,
+    }
+
+    static MENDING: Mutex<Option<Mending>> = Mutex::new(None);
+
+    pub fn mending() -> bool {
+        MENDING.lock().unwrap().is_some()
+    }
+
+    fn now_ms() -> i64 {
+        chrono::Utc::now().timestamp_millis()
+    }
+
+    /// 助手会话所在的大脑断开了：正在回的、排着的接着回；接不了的（关着、断了好几回）照出错收尾
     pub fn brain_gone() {
-        let turn = REPLY.lock().unwrap().turn.clone();
-        if replying() {
-            for (kind, data) in sift_own(&turn, "done", &json!({ "error": GONE })) {
-                on_own_event(&turn, kind, &data);
+        if MENDING.lock().unwrap().as_ref().is_some_and(|left| left.next.is_empty() && !left.alive) {
+            return; // 正在接，mend 自己会再试
+        }
+        let Some(left) = broken() else {
+            if let Some(session) = session_id() {
+                crate::voice::dropped(&session, GONE);
+            }
+            return;
+        };
+        if !enabled() || left.reply.mends >= MENDS {
+            return give_up(left);
+        }
+        *MENDING.lock().unwrap() = Some(left);
+        reacting_changed();
+        std::thread::spawn(mend);
+    }
+
+    /// 断了的从各处拿出来；没在回、也没排着的是 None
+    fn broken() -> Option<Mending> {
+        // 接着回的那一轮还没开始就又没了
+        let before = MENDING.lock().unwrap().take();
+        let mut asked = std::mem::take(&mut *ASKED.lock().unwrap());
+        let mut turns: Vec<String> = asked.iter().map(|(turn, _)| turn.clone()).collect();
+        let mut sources = std::mem::take(&mut *SOURCES.lock().unwrap());
+        let mut said = take_unfinished(&mut asked).0;
+        let mut reply = std::mem::take(&mut *REPLY.lock().unwrap());
+        if let Some(before) = before {
+            turns.extend(before.turns);
+            reply = before.reply;
+            // 没交出去的几句还在它手上
+            if before.next.is_empty() {
+                said.splice(0..0, before.said);
+                sources.extend(before.sources);
             }
         }
+        if reply.source.is_empty() {
+            // 还没开始回：大脑收着（ledger）的才算
+            let kept = session_id().is_some_and(|session| under_way(&session));
+            let from = turns.last().and_then(|turn| sources.get(turn)).cloned();
+            let from = from.or_else(|| sources.values().find(|(source, _)| source == "receipt").cloned()).filter(|_| kept)?;
+            reply = Reply { source: from.0, chat: from.1, id: uuid::Uuid::new_v4().to_string(), ..Reply::default() };
+        }
+        if !reply.turn.is_empty() && !turns.contains(&reply.turn) {
+            turns.push(reply.turn.clone());
+        }
+        turns.extend(sources.keys().filter(|turn| !turns.contains(turn)).cloned().collect::<Vec<_>>());
+        sources.retain(|turn, _| *turn != reply.turn);
+        reply.doing = None;
+        reply.calls.clear();
+        Some(Mending { reply, said, turns, sources, next: String::new(), sending: false, alive: false })
+    }
+
+    /// 把大脑起起来、接着回。起不来再试一回
+    fn mend() {
+        let mut why = String::new();
+        for _ in 0..2 {
+            match go_on() {
+                Ok(()) => return,
+                Err(error) => why = error,
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        crate::serve_log("assistant", &format!("断了的那句没接上：{why}"));
+        let left = MENDING.lock().unwrap().take();
+        if let Some(left) = left {
+            give_up(left);
+        }
+    }
+
+    fn go_on() -> Result<(), String> {
+        if !enabled() || MENDING.lock().unwrap().as_ref().is_some_and(|left| left.reply.mends >= MENDS) {
+            return Err("助手关了，或者断了好几回".into());
+        }
+        let (brain, session) = session()?;
+        let all = brain.request("sessions.list", json!({}), Duration::from_secs(30))?;
+        let row = all.as_array().into_iter().flatten().find(|row| text(row, "id") == session).cloned().unwrap_or_default();
+        let (source, words) = {
+            let mut mending = MENDING.lock().unwrap();
+            let Some(left) = mending.as_mut().filter(|left| left.next.is_empty()) else { return Ok(()) };
+            let turn = &left.reply.turn;
+            if row["working"] == json!(true) {
+                // 大脑一直在（只是这边断开过、重起过）：那一轮还在回，它下一件事到了就接上（bring_back）
+                if !turn.is_empty() && row["turn"]["id"] == json!(turn) {
+                    left.alive = true;
+                    return Ok(());
+                }
+            } else if let Some(answer) = answered(&session, left) {
+                // 没连着的这会儿回完了
+                left.reply.late = true;
+                let left = mending.take();
+                drop(mending);
+                left.into_iter().for_each(|left| close(left, &json!({ "answer": answer })));
+                crate::voice::dropped(&session, "");
+                return Ok(());
+            } else if turn.is_empty() && left.said.is_empty() && !under_way(&session) {
+                // 叫醒它的回执，那一轮早就没了
+                *mending = None;
+                drop(mending);
+                keep_reply();
+                reacting_changed();
+                return Ok(());
+            }
+            // 定时任务的那次照旧算定时任务的
+            let source = &left.reply.source;
+            let source = if crate::loops::drives(&left.turns) { format!("loop:{source}") } else { source.clone() };
+            (source, mending_words(&left.reply))
+        };
+        let sent = hand_over(&words, &source, "queue", &[], "", false, true);
+        if let Some(left) = MENDING.lock().unwrap().as_mut() {
+            left.sending = false;
+        }
+        let turn = sent?;
+        if !turn.is_empty() {
+            crate::serve_log("assistant", &format!("回到一半大脑没了，接着回：{turn}"));
+        }
+        Ok(())
+    }
+
+    /// 大脑那里它还有没做完的一轮（正在做的、断了的，或者排着的）
+    fn under_way(session: &str) -> bool {
+        session_file(session).is_some_and(|path| ["ledger", "going"].iter().any(|kind| path.with_extension(kind).exists()))
+    }
+
+    /// 断了的那一轮其实好好回完了（存档里最后一轮就是它）：它的回答
+    fn answered(session: &str, left: &Mending) -> Option<String> {
+        if under_way(session) {
+            return None;
+        }
+        let history = crate::read_session(&session_file(session)?)?.history;
+        let asked = history.iter().rfind(|message| message["role"] == "user")?;
+        let ours = match left.said.last().filter(|one| !one.text.is_empty()) {
+            Some(one) => crate::claims::texts(&asked["content"]).contains(&one.text),
+            // 大脑记的是收下那句的时候，比这边听说开始了早一点
+            None => left.reply.begun > 0 && asked["x_edith_at"].as_i64()? >= left.reply.begun - 5000,
+        };
+        let last = history.last().filter(|last| ours && last["role"] == "assistant" && !broke(&history))?;
+        last["content"].as_str().filter(|text| !text.trim().is_empty()).map(str::to_string)
+    }
+
+    /// 叫它接着回的那句
+    fn mending_words(reply: &Reply) -> String {
+        // 引他看到的最后几个字，写成一行
+        let said = reply.entry.as_ref().map_or("", |entry| text(entry, "text")).split_whitespace().collect::<Vec<_>>().join(" ");
+        let how = if reply.turn.is_empty() {
+            "EDITH 刚才意外退出了，上面的你还没来得及回，现在回。".to_string()
+        } else {
+            let from = if !said.is_empty() {
+                let tail: String = said.chars().skip(said.chars().count().saturating_sub(40)).collect();
+                format!("用户看到你说到「{}{tail}」，从那里往下接着说，前面的别重复。", if tail.len() < said.len() { "…" } else { "" })
+            } else if reply.details.is_empty() && reply.files.is_empty() && reply.voices.is_empty() {
+                "用户还什么都没看到：从头完整地回，要给他看的、要发的文件也重新给。".to_string()
+            } else {
+                "用户还没看到你说的话。".to_string()
+            };
+            format!("你上一条回到一半，EDITH 意外退出了。{from}上面已经做了的别重做；最后那一步可能做了、也可能没做，先看看再说。")
+        };
+        format!("{MENDED}{how}不用提断过这件事。）")
+    }
+
+    /// 大脑收下了，接着回的是 turn 这一轮：记着旧的那几轮的都改认它
+    fn mended(turn: &str) {
+        let (turns, said) = {
+            let mut mending = MENDING.lock().unwrap();
+            let Some(left) = mending.as_mut().filter(|left| left.sending) else { return };
+            left.sending = false;
+            left.next = turn.to_string();
+            left.reply.mends += 1;
+            let turns = left.turns.clone();
+            left.turns.push(turn.to_string());
+            (turns, left.said.clone())
+        };
+        crate::voice::goes_on(&turns, turn);
+        crate::loops::goes_on(&turns, turn);
+        for set in [&LOUD, &SPOKEN_TURNS] {
+            let mut set = set.lock().unwrap();
+            if turns.iter().filter(|old| set.remove(*old)).count() > 0 {
+                set.insert(turn.to_string());
+            }
+        }
+        {
+            let mut reviews = REVIEWS.lock().unwrap();
+            if let Some(review) = turns.iter().filter_map(|old| reviews.remove(old)).last() {
+                reviews.insert(turn.to_string(), review);
+            }
+        }
+        ASKED.lock().unwrap().push((turn.to_string(), Asked { unfinished: said, said: Vec::new(), started: false }));
+        keep_reply();
+    }
+
+    /// 断了的那条，它的下一件事到了：接着写在它上面。turn 是接着回的那一轮，或者它自己（大脑一直在回）
+    fn bring_back(turn: &str, kind: &str, data: &Value) {
+        // 比大脑的回话先到的：看那句话认
+        if kind == "turn.started" && text(data, "text").starts_with(MENDED) {
+            mended(turn);
+        }
+        let ours = |left: &mut Mending| !turn.is_empty() && (left.next == turn || left.reply.turn == turn);
+        let Some(Mending { mut reply, said, sources, next, .. }) = MENDING.lock().unwrap().take_if(ours) else { return };
+        reply.late = next != turn;
+        if reply.late {
+            SOURCES.lock().unwrap().extend(sources);
+            ASKED.lock().unwrap().push((turn.to_string(), Asked { unfinished: Vec::new(), said, started: true }));
+        }
+        reply.turn = turn.to_string();
+        // 断之前派出去的、看过的，接着说起来不算编的
+        let mut sieve = Sieve::new(turn);
+        recent(200)
+            .iter()
+            .filter(|item| item["kind"] == "tool" && item["data"]["reply"] == json!(reply.id))
+            .for_each(|item| sieve.knew(&item["data"]));
+        // 用过工具才断的另起一段；中间漏了的整段换上：都没有接缝
+        if let Some(entry) = reply.entry.as_ref().filter(|_| !reply.late && !reply.paused) {
+            sieve.after(text(entry, "text"));
+        }
+        *SIEVE.lock().unwrap() = sieve;
+        crate::channels::reply_to(channel_of(&reply.source), &reply.chat);
+        *REPLY.lock().unwrap() = reply;
+        keep_reply();
+    }
+
+    /// 接不上的：照出错收尾
+    fn give_up(left: Mending) {
+        close(left, &json!({ "error": GONE }));
         if let Some(session) = session_id() {
             crate::voice::dropped(&session, GONE);
         }
+    }
+
+    /// 没有下文了的那条收尾（这会儿可能已经在回别的）
+    fn close(left: Mending, data: &Value) {
+        let turn = left.reply.turn.clone();
+        let other = std::mem::replace(&mut *REPLY.lock().unwrap(), left.reply);
+        for (kind, data) in sift_own(&turn, "done", data) {
+            on_own_event(&turn, kind, &data);
+        }
+        if !other.source.is_empty() {
+            *REPLY.lock().unwrap() = other;
+        }
+        keep_reply();
+        let Some(session) = session_id() else { return };
+        crate::loops::on_done(&session, &left.turns, data);
+        // 你又说了新的：语音等新的那一轮
+        if !crate::voice::awaiting(&session) {
+            left.turns.iter().for_each(|turn| crate::voice::on_event(&session, turn, "done", data));
+        }
+    }
+
+    fn reply_file() -> PathBuf {
+        dir().join("reply.json")
+    }
+
+    /// 正在回的、排着的记到盘上（都回完了就删）
+    fn keep_reply() {
+        static KEEPING: Mutex<()> = Mutex::new(());
+        let _one = KEEPING.lock().unwrap();
+        let mut asked = ASKED.lock().unwrap().clone();
+        let mut turns: Vec<String> = asked.iter().map(|(turn, _)| turn.clone()).collect();
+        let mut said = take_unfinished(&mut asked).0;
+        let mut sources = SOURCES.lock().unwrap().clone();
+        let head = |reply: &Reply| json!({ "id": reply.id, "turn": reply.turn, "source": reply.source, "chat": reply.chat, "begun": reply.begun, "mends": reply.mends });
+        let mut kept = match &*MENDING.lock().unwrap() {
+            Some(left) => {
+                said.splice(0..0, left.said.iter().filter(|one| !said.contains(one)).cloned().collect::<Vec<_>>());
+                turns.extend(left.turns.iter().cloned());
+                sources.extend(left.sources.clone());
+                head(&left.reply)
+            }
+            None => head(&REPLY.lock().unwrap()),
+        };
+        // 做完了的那条也留着那一轮的编号
+        if text(&kept, "source").is_empty() {
+            kept = json!({});
+        }
+        if kept["turn"].is_null() && turns.is_empty() && !sources.values().any(|(source, _)| source == "receipt") {
+            let _ = std::fs::remove_file(reply_file());
+            return;
+        }
+        let own = kept["turn"].as_str().filter(|own| !own.is_empty() && !turns.iter().any(|turn| turn == own));
+        turns.extend(own.map(str::to_string));
+        let among = |set: &Mutex<HashSet<String>>| turns.iter().any(|turn| set.lock().unwrap().contains(turn));
+        (kept["loud"], kept["spoken"]) = (json!(among(&LOUD)), json!(among(&SPOKEN_TURNS)));
+        kept["at"] = json!(now_ms());
+        kept["said"] = said.iter().map(|one| json!({ "at": one.at.to_rfc3339(), "source": one.source, "text": one.text })).collect();
+        (kept["turns"], kept["sources"]) = (json!(turns), json!(sources));
+        let _ = std::fs::create_dir_all(dir());
+        let _ = crate::write_json_file(&reply_file(), &kept);
+    }
+
+    /// 常驻那份起来时：上一份没了的时候正在回的、排着的。隔了一天的、助手关了的不接
+    fn left_over() -> Option<Mending> {
+        let kept = crate::read_json_file(&reply_file());
+        if !enabled() || now_ms() - kept["at"].as_i64()? > 24 * 3600 * 1000 {
+            let _ = std::fs::remove_file(reply_file());
+            return None;
+        }
+        // 电话、语音早断了：写给他看
+        let land = |source: &str| match channel_of(source) {
+            "voice" => "desktop".to_string(),
+            channel => channel.to_string(),
+        };
+        let place = |one: &Value| (land(one[0].as_str().unwrap_or("")), one[1].as_str().unwrap_or("").to_string());
+        let sources: HashMap<String, (String, String)> =
+            kept["sources"].as_object().into_iter().flatten().map(|(turn, one)| (turn.clone(), place(one))).collect();
+        let turns: Vec<String> = kept["turns"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+        let said = kept["said"].as_array().into_iter().flatten().filter_map(|one| {
+            let at = chrono::DateTime::parse_from_rfc3339(text(one, "at")).ok()?;
+            Some(Said { at, source: land(text(one, "source")), text: text(one, "text").to_string() })
+        });
+        let said: Vec<Said> = said.collect();
+        let mut reply = Reply {
+            turn: text(&kept, "turn").to_string(),
+            source: land(text(&kept, "source")),
+            chat: text(&kept, "chat").to_string(),
+            begun: kept["begun"].as_i64().or(kept["at"].as_i64()).unwrap_or(0),
+            mends: kept["mends"].as_u64().unwrap_or(0) as u32,
+            // 日志里它用的工具跟着这个编号
+            id: kept["id"].as_str().map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_string),
+            ..Reply::default()
+        };
+        if reply.source.is_empty() {
+            let from = turns.last().and_then(|turn| sources.get(turn)).or_else(|| sources.values().next()).cloned();
+            (reply.source, reply.chat) = from.or_else(|| Some((said.last()?.source.clone(), String::new())))?;
+        }
+        for (set, on) in [(&LOUD, &kept["loud"]), (&SPOKEN_TURNS, &kept["spoken"])] {
+            if on == &json!(true) {
+                set.lock().unwrap().extend(turns.first().cloned());
+            }
+        }
+        Some(Mending { reply, said, turns, sources, next: String::new(), sending: false, alive: false })
     }
 
     const CUT_TURN: &str = "EDITH 中途退出了，这一轮没做完；要接着做，对它说一声「接着做」";
@@ -37744,7 +38178,10 @@ mod assistant {
 
     /// 助手自己那段会话的事件：给界面、聊天工具、语音之前先过一遍；别的会话是 None
     pub fn sift<'a>(session: &str, turn: &str, kind: &'a str, data: &Value) -> Option<Vec<(&'a str, Value)>> {
-        (Some(session.to_string()) == session_id()).then(|| sift_own(turn, kind, data))
+        (Some(session.to_string()) == session_id()).then(|| {
+            bring_back(turn, kind, data);
+            sift_own(turn, kind, data)
+        })
     }
 
     fn sift_own<'a>(turn: &str, kind: &'a str, data: &Value) -> Vec<(&'a str, Value)> {
@@ -37752,8 +38189,11 @@ mod assistant {
         if !matches!(kind, "turn.started" | "text" | "stats" | "tool" | "result" | "done") {
             return vec![(kind, data.clone())];
         }
+        if kind == "text" && REPLY.lock().unwrap().late {
+            return Vec::new();
+        }
         sieving(|sieve, facts| {
-            if kind == "turn.started" || sieve.turn != turn {
+            if sieve.turn != turn {
                 *sieve = Sieve::new(turn);
             }
             let mut data = data.clone();
@@ -37808,23 +38248,19 @@ mod assistant {
         match kind {
             "turn.started" => {
                 let mut reply = REPLY.lock().unwrap();
-                let (source, chat) = SOURCES.lock().unwrap().remove(turn).unwrap_or_else(|| ("desktop".into(), String::new()));
-                crate::channels::reply_to(channel_of(&source), &chat);
-                reply.turn = turn.to_string();
-                reply.source = source;
-                reply.entry = None;
-                reply.id = uuid::Uuid::new_v4().to_string();
-                reply.calls.clear();
-                reply.details.clear();
-                reply.question = None;
-                reply.paused = false;
-                reply.files.clear();
-                reply.voices.clear();
+                // 接回来的（bring_back）还写在原来那条上
+                if reply.turn != turn || reply.mends == 0 {
+                    let (source, chat) = SOURCES.lock().unwrap().remove(turn).unwrap_or_else(|| ("desktop".into(), String::new()));
+                    crate::channels::reply_to(channel_of(&source), &chat);
+                    let id = uuid::Uuid::new_v4().to_string();
+                    *reply = Reply { turn: turn.to_string(), source, chat, id, begun: now_ms(), ..Reply::default() };
+                }
                 drop(reply);
                 settle_own_approvals();
                 if let Some((_, asked)) = ASKED.lock().unwrap().iter_mut().find(|(id, _)| id == turn) {
                     asked.started = true;
                 }
+                keep_reply();
                 reacting_changed();
             }
             "text" => {
@@ -37933,12 +38369,14 @@ mod assistant {
                 let loud = LOUD.lock().unwrap().remove(turn);
                 let spoken = SPOKEN_TURNS.lock().unwrap().remove(turn);
                 let elsewhere = finished_asked(turn, &source);
+                keep_reply();
                 let answer = text(data, "answer").to_string();
                 let mut item = finished.unwrap_or(blank);
                 if let Some(object) = item.as_object_mut() {
                     object.remove("streaming");
                 }
-                let words = if text(&item, "text").trim().is_empty() { answer } else { text(&item, "text").to_string() };
+                let whole = left.late && !answer.trim().is_empty();
+                let words = if whole || text(&item, "text").trim().is_empty() { answer } else { text(&item, "text").to_string() };
                 let silent =
                     is_silent(&words) && details.is_empty() && question.is_none() && left.files.is_empty() && left.voices.is_empty();
                 item["text"] = json!(if silent { String::new() } else { words.replace(SILENT, "").trim().to_string() });
@@ -38746,7 +39184,9 @@ mod assistant {
     /// AssistantState
     pub fn state() -> Value {
         let config = config();
-        let reacting = session_id().is_some_and(|session| crate::TURNS.lock().unwrap().iter().any(|(_, id)| *id == session));
+        let left = MENDING.lock().unwrap().as_ref().map(|left| left.reply.entry.as_ref().map(|entry| entry["id"].clone()));
+        let reacting =
+            left.is_some() || session_id().is_some_and(|session| crate::TURNS.lock().unwrap().iter().any(|(_, id)| *id == session));
         let engines: Vec<Value> = crate::engines()
             .into_iter()
             .map(|engine| json!({ "id": engine["id"], "title": engine["title"], "model": engine["model"], "supportsTools": engine["supportsTools"] != json!(false) }))
@@ -38764,6 +39204,8 @@ mod assistant {
             let reply = REPLY.lock().unwrap();
             if let Some(entry) = &reply.entry {
                 state["reactingEntryID"] = entry["id"].clone();
+            } else if let Some(id) = left.flatten() {
+                state["reactingEntryID"] = id;
             }
             if let Some(doing) = &reply.doing {
                 state["doing"] = doing.clone();
@@ -38872,7 +39314,7 @@ mod assistant {
         }
         let (source, once) = (source.to_string(), once.to_string());
         std::thread::spawn(move || {
-            if let Err(error) = hand_over(&message, &source, "auto", &images, &once, again) {
+            if let Err(error) = hand_over(&message, &source, "auto", &images, &once, again, false) {
                 notice(&format!("没交给助手：{error}"));
             }
         });
@@ -39237,12 +39679,18 @@ mod assistant {
                 say_once(words, source, &attachments, once).map(|entry| json!({ "entry": entry }))
             }
             "assistant.stop" => {
+                let left = MENDING.lock().unwrap().take();
+                if let Some(left) = left {
+                    close(left, &json!({ "stopped": true }));
+                }
                 if let Some(id) = session_id()
                     && let Ok((brain, _)) = session()
                 {
                     let _ = brain.request("sessions.stop", json!({ "id": id }), Duration::from_secs(10));
                     // 排着没轮到的大脑也不要了
                     ASKED.lock().unwrap().retain(|(_, asked)| asked.started);
+                    SOURCES.lock().unwrap().clear();
+                    keep_reply();
                     if crate::voice::awaiting(&id) {
                         crate::voice::dropped(&id, "");
                     }
@@ -39287,6 +39735,8 @@ mod assistant {
                 // 新的一段助手会话（旧的留在 EDITH 里，名下照旧不列）
                 let _ = std::fs::remove_file(dir().join("state.json"));
                 *SESSION_CACHE.lock().unwrap() = None;
+                *MENDING.lock().unwrap() = None;
+                let _ = std::fs::remove_file(reply_file());
                 crate::notify_all_clients("assistant.reset", json!({}));
                 Ok(json!({}))
             }
@@ -39351,6 +39801,9 @@ mod assistant {
         drop(approvals());
         crate::channels::apply();
         let before = crate::read_json_file(&working_file());
+        if mending() {
+            std::thread::spawn(mend);
+        }
         std::thread::spawn(move || {
             tell_leftovers(before);
             catch_up(&held_over(), &now_iso());
@@ -39512,7 +39965,7 @@ mod assistant {
             let texts: Vec<&str> = items.iter().map(|item| item.text.as_str()).collect();
             assert_eq!(texts, ["你做那个做那个推期我", "每天12点清理系统磁盘", "说你们两个"]);
             assert_eq!(
-                unfinished_block(&items[1..]),
+                unfinished_block(&items[1..], UNFINISHED_NOTE),
                 format!(
                     "[还没回完的]（{UNFINISHED_NOTE}）\n- 06:35 （no-such-channel 通话）每天12点清理系统磁盘\n- 06:36 （桌面端）说你们两个"
                 )
@@ -39521,9 +39974,9 @@ mod assistant {
                 UNFINISHED_NOTE,
                 "你回这几句时被用户接着说的打断了，还没回完：这次和下面用户新说的一起回。上面已经做了的别重做；用户新说的改了主意、叫你别做了，就按新的"
             );
-            assert!(unfinished_block(&[]).is_empty());
+            assert!(unfinished_block(&[], UNFINISHED_NOTE).is_empty());
             assert!(
-                unfinished_block(&[said(40, "p2ptext:no-such-channel", " ")])
+                unfinished_block(&[said(40, "p2ptext:no-such-channel", " ")], UNFINISHED_NOTE)
                     .ends_with("- 06:40 （no-such-channel P2P 文字）（只发了附件，没说话）")
             );
             // 连着打断很多次：只留最后 6 句
