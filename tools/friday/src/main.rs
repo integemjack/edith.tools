@@ -38952,6 +38952,9 @@ mod assistant {
                     "reply": id, "offset": at });
                 if !ok {
                     said["ok"] = json!(false);
+                } else if crate::DISPATCH.contains(&name) {
+                    // 派出去的那几个记着是哪次调用派的：点这一行就找得到它们
+                    said["call"] = data["id"].clone();
                 }
                 record(&entry("tool", "", &words, said));
             }

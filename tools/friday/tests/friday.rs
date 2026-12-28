@@ -6762,6 +6762,11 @@ fn whoever_looks_sees_what_the_helpers_do() {
     let agent = |id: &str, state: &str| json!({ "id": id, "name": "查磁盘的", "state": state, "started": "2026-12-28T02:00:00Z", "transcript": [] });
     let step = |id: &str, words: &str| json!({ "agent": id, "type": "text", "data": { "text": words } });
     rig.say("看看谁占着磁盘", "a1");
+    // 页上那行记着是哪次调用派的，点它就找得到
+    rig.push("a1", "tool", json!({ "id": "c1", "name": "delegate_task", "arguments": { "name": "查磁盘的", "task": "看看" } }));
+    rig.push("a1", "result", json!({ "id": "c1", "name": "delegate_task", "ok": true, "text": "已在后台派出" }));
+    rig.client
+        .event("assistant.entry", |params| params["entry"]["data"]["call"] == "c1" && params["entry"]["data"]["name"] == "delegate_task");
     rig.push("a1", "agent", agent("k1", "running"));
     rig.push("a1", "agent.event", step("k1", "没人看，不转"));
     rig.push("a1", "agent", agent("k1", "done"));
@@ -7573,6 +7578,7 @@ fn tools_and_topics_of_the_assistant() {
     };
     let first = tool(&mut rig, "run_shell");
     assert_eq!((first["data"]["offset"].as_u64(), first["data"]["ok"].as_bool()), (Some(0), Some(false)), "{first}");
+    assert!(first["data"]["call"].is_null(), "{first}");
     assert!(first["text"].as_str().unwrap().ends_with(" · ls"), "{first}");
     assert!(first["data"]["arguments"]["note"].as_str().unwrap().chars().count() < 2100);
     // 取回工具是它自己的事，不记

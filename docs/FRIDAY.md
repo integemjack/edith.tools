@@ -508,6 +508,8 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
     `assistant.agent {type: "agent" | "agent.event", at, data}`；大脑重新连上、清空后整份再发一次。不看了发 `watch: false`，断开、`assistant.unsubscribe`
     也算；没人看就不发。大脑没在跑时整份从盘上读，没做完的按「EDITH 中途退出了」算。`assistant.agents.stop {id}`、`.send {id, text}`、`.dequeue {id, item}`
     停掉一个、补一句、撤回还没看的，只对没交回的；已经交回的回错误「它已经做完了」。
+    日志里派出去的那条（`delegate_task`、`run_parallel_tasks`、`run_workflow` 做成了的）`data.call` 记着是哪次调用，跟它派的那几个的 `call` 一样，
+    客户端点那一行就找得到它们；有的服务每一轮的调用都从头编号，要连开始的时间一起看。
 
 ## 装上
 
