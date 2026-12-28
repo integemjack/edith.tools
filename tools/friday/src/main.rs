@@ -7419,6 +7419,7 @@ fn serve() -> Result<(), String> {
     let mut retire_free_since: Option<Instant> = None;
     loop {
         std::thread::sleep(Duration::from_secs(1));
+        pty::look();
         pty::sweep();
         if SERVE_EXIT.load(Ordering::Relaxed) {
             serve_log("serve", "网关要搬文件存放位置，退出");
@@ -49093,8 +49094,111 @@ mod pty {
         fn write(&self, data: &[u8]) -> std::io::Result<()>;
         fn resize(&self, cols: u16, rows: u16);
         fn kill(&self);
-        /// shell 里有东西在跑（不是停在提示符上）
-        fn busy(&self) -> bool;
+        /// shell 里在跑的是哪个进程；停在提示符上是 None
+        fn front(&self) -> Option<u32>;
+        fn busy(&self) -> bool {
+            self.front().is_some()
+        }
+    }
+
+    /// 人自己开的里面在跑什么：每秒看一眼
+    #[derive(Default)]
+    struct Job {
+        busy: bool,
+        /// 连着几眼和 busy 不一样、连着几眼是同一个进程
+        turned: u8,
+        front: (Option<u32>, u8),
+        /// 在跑的这条叫什么还没看清
+        vague: bool,
+        /// 最近那条跑得久的命令；这样（在跑、跑完了）是从什么时候起的
+        name: String,
+        since: String,
+    }
+
+    impl Job {
+        /// 看到前台是 front（name：它的命令；shell：shell 自己的命令行）。变了、别的客户端要知道回 true。
+        /// 两眼都一样才算：一下就完的 ls 不提
+        fn look(&mut self, front: Option<u32>, name: impl Fn(u32) -> Option<String>, shell: &str) -> bool {
+            self.front = (front, if front == self.front.0 { self.front.1.saturating_add(1) } else { 1 });
+            self.turned = if front.is_some() == self.busy { 0 } else { self.turned + 1 };
+            let turned = self.turned >= 2;
+            if turned {
+                (self.busy, self.turned, self.since) = (front.is_some(), 0, crate::iso(std::time::SystemTime::now()));
+                if self.busy {
+                    (self.vague, self.name) = (true, String::new());
+                }
+            }
+            // 循环里一条接一条的不跟着换名字；接着跑的下一条站住了才换
+            if !self.busy || !self.vague && self.front.1 != 2 {
+                return turned;
+            }
+            // 刚分出来、还没换成那条命令的，看着和 shell 一样；shell 自己在忙（循环、read）也是：别的都没有才这么叫
+            let named = front.and_then(name).filter(|name| name != shell || self.vague && self.front.1 >= 2);
+            let Some(name) = named else { return turned };
+            self.vague = false;
+            let renamed = name != self.name;
+            self.name = name;
+            turned || renamed
+        }
+    }
+
+    /// 命令行写成一行：程序只留名字，太长的截断。打的是 ./build.sh，系统报的是 sh ./build.sh：照打的写
+    fn one_line(args: &[String]) -> Option<String> {
+        let (program, rest) = args.split_first()?;
+        let program = program.trim_start_matches('-').rsplit(['/', '\\']).next().unwrap_or(program);
+        let script = rest.first().is_some_and(|arg| !arg.starts_with('-')) && ["sh", "bash", "zsh", "dash", "fish"].contains(&program);
+        let (program, rest) = if script { (rest[0].as_str(), &rest[1..]) } else { (program, rest) };
+        let line = std::iter::once(program).chain(rest.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        let short: String = line.chars().take(120).collect();
+        (!short.is_empty()).then_some(if short.len() < line.len() { format!("{short}…") } else { short })
+    }
+
+    /// 这个进程的命令行
+    #[cfg(target_os = "linux")]
+    fn command_of(pid: u32) -> Option<String> {
+        let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        one_line(
+            &raw.split(|byte| *byte == 0)
+                .filter(|arg| !arg.is_empty())
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// 别人的（sudo 起的）看不到参数：只有名字
+    #[cfg(target_os = "macos")]
+    fn command_of(pid: u32) -> Option<String> {
+        let mut size: libc::size_t = 1 << 20;
+        let mut raw = vec![0u8; size];
+        let mut which = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+        let got = unsafe { libc::sysctl(which.as_mut_ptr(), 3, raw.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) };
+        if got == 0 && size > 4 {
+            // 几个参数、程序在哪、几个 0、一个个参数，后面是环境变量
+            let count = i32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]).max(0) as usize;
+            let path = raw[4..size].iter().position(|byte| *byte == 0).map_or(size, |at| 4 + at);
+            let start = raw[path..size].iter().position(|byte| *byte != 0).map_or(size, |at| path + at);
+            let args: Vec<String> =
+                raw[start..size].split(|byte| *byte == 0).take(count).map(|arg| String::from_utf8_lossy(arg).into_owned()).collect();
+            if let Some(line) = one_line(&args) {
+                return Some(line);
+            }
+        }
+        let mut name = [0u8; 64];
+        let count = unsafe { libc::proc_name(pid as libc::c_int, name.as_mut_ptr().cast(), name.len() as u32) };
+        one_line(&[String::from_utf8_lossy(&name[..count.max(0) as usize]).into_owned()])
+    }
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    fn command_of(_pid: u32) -> Option<String> {
+        None
+    }
+
+    /// Windows 上问不到参数，只有程序名
+    #[cfg(windows)]
+    fn command_of(pid: u32) -> Option<String> {
+        let name = conpty::process(|entry| entry.th32ProcessID == pid)?.1.to_lowercase();
+        one_line(&[name.strip_suffix(".exe").unwrap_or(&name).to_string()])
     }
 
     pub struct Terminal {
@@ -49116,6 +49220,9 @@ mod pty {
         needed: Mutex<Instant>,
         /// 没人看着时又打出过字：等人看过再换新版
         unseen: AtomicBool,
+        job: Mutex<Job>,
+        /// 起的 shell 的命令行
+        shell: String,
         pty: Box<dyn Pty>,
         /// 开的时候（智能体的终端跑了多久、列的先后）；began 是给界面看的
         started: Instant,
@@ -49151,11 +49258,19 @@ mod pty {
 
         fn info(&self) -> Value {
             let (cols, rows) = *self.size.lock().unwrap();
-            json!({
+            let mut info = json!({
                 "id": self.id, "conversationID": self.session, "title": self.title, "shell": self.title, "command": self.command,
                 "running": self.running.load(Ordering::Relaxed), "exitCode": *self.exit_code.lock().unwrap(), "cols": cols, "rows": rows,
                 "startedAt": self.began, "directory": self.directory, "watched": !self.watchers.lock().unwrap().is_empty(),
-            })
+            });
+            if self.session.is_empty() {
+                let job = self.job.lock().unwrap();
+                (info["busy"], info["unseen"]) = (json!(job.busy), json!(self.unseen.load(Ordering::Relaxed)));
+                if !job.name.is_empty() {
+                    (info["doing"], info["since"]) = (json!(job.name), json!(job.since));
+                }
+            }
+            info
         }
 
         /// 读到输出：记下（重放用）、推给接着的
@@ -49216,9 +49331,25 @@ mod pty {
         let works = |terminal: &&Arc<Terminal>| {
             let running = terminal.running.load(Ordering::Relaxed);
             let own = terminal.session.is_empty();
-            running && (terminal.command.is_some() || own && terminal.pty.busy()) || own && terminal.unseen.load(Ordering::Relaxed)
+            running && (terminal.command.is_some() || own && (terminal.pty.busy() || terminal.unseen.load(Ordering::Relaxed)))
         };
         TERMINALS.lock().unwrap().values().filter(works).count()
+    }
+
+    /// 人自己开的（没退的）里面在跑什么，每秒看一眼：变了告诉客户端
+    pub fn look() {
+        let mut turned = false;
+        for terminal in own().iter().filter(|terminal| terminal.running.load(Ordering::Relaxed)) {
+            let front = terminal.pty.front();
+            turned |= terminal.job.lock().unwrap().look(front, command_of, &terminal.shell);
+        }
+        if turned {
+            changed();
+        }
+    }
+
+    fn own() -> Vec<Arc<Terminal>> {
+        TERMINALS.lock().unwrap().values().filter(|terminal| terminal.session.is_empty()).cloned().collect()
     }
 
     /// 人自己开的，没人看着、停在提示符上过了一天的收掉（客户端关了、断了都留着，不能一直攒）
@@ -49235,8 +49366,7 @@ mod pty {
             }
             *last = Some(Instant::now());
         }
-        let own: Vec<Arc<Terminal>> = TERMINALS.lock().unwrap().values().filter(|terminal| terminal.session.is_empty()).cloned().collect();
-        for terminal in own {
+        for terminal in own() {
             if !terminal.watchers.lock().unwrap().is_empty() || terminal.running.load(Ordering::Relaxed) && terminal.pty.busy() {
                 *terminal.needed.lock().unwrap() = Instant::now();
             } else if terminal.needed.lock().unwrap().elapsed() >= *LIMIT {
@@ -49382,6 +49512,8 @@ mod pty {
             watchers: Mutex::new(watcher.into_iter().map(str::to_string).collect()),
             needed: Mutex::new(Instant::now()),
             unseen: AtomicBool::new(false),
+            job: Mutex::default(),
+            shell: one_line(&std::iter::once(program.to_string()).chain(args.iter().cloned()).collect::<Vec<_>>()).unwrap_or_default(),
             pty,
             started: Instant::now(),
             began: crate::iso(std::time::SystemTime::now()),
@@ -49566,6 +49698,8 @@ mod pty {
         struct Unix {
             master: Mutex<std::fs::File>,
             pid: libc::pid_t,
+            /// 停在提示符上时自己管每个键（bash、zsh 这些；dash 不管）
+            edits: AtomicBool,
         }
         impl Pty for Unix {
             fn write(&self, data: &[u8]) -> std::io::Result<()> {
@@ -49588,13 +49722,27 @@ mod pty {
                     unsafe { libc::kill(-pid, libc::SIGKILL) };
                 });
             }
-            fn busy(&self) -> bool {
+            fn front(&self) -> Option<u32> {
                 use std::os::fd::AsRawFd;
-                // 前台那组不是 shell 自己
-                unsafe { libc::tcgetpgrp(self.master.lock().unwrap().as_raw_fd()) != self.pid }
+                let master = self.master.lock().unwrap();
+                // 前台那组不是 shell 自己：它的头一个
+                let front = unsafe { libc::tcgetpgrp(master.as_raw_fd()) };
+                if front != self.pid {
+                    return (front > 0).then_some(front as u32);
+                }
+                // 是 shell 自己：停在提示符上，还是循环里正换下一条
+                let mut mode: libc::termios = unsafe { std::mem::zeroed() };
+                if unsafe { libc::tcgetattr(master.as_raw_fd(), &mut mode) } != 0 {
+                    return None;
+                }
+                if mode.c_lflag & libc::ICANON == 0 {
+                    self.edits.store(true, Ordering::Relaxed);
+                    return None;
+                }
+                self.edits.load(Ordering::Relaxed).then_some(front as u32)
             }
         }
-        let pty = Unix { master: Mutex::new(std::fs::File::from(master)), pid };
+        let pty = Unix { master: Mutex::new(std::fs::File::from(master)), pid, edits: AtomicBool::new(false) };
         let waiter = Box::new(move || child.wait().ok().and_then(|status| status.code()));
         Ok((Box::new(pty), Box::new(reader), waiter))
     }
@@ -49716,19 +49864,21 @@ mod pty {
 
         pub const TH32CS_SNAPPROCESS: u32 = 2;
 
-        /// 这个进程起过、还在的有没有
-        pub fn has_children(process: u32) -> bool {
+        /// 头一个对得上的进程：编号、程序名
+        pub fn process(fits: impl Fn(&PROCESSENTRY32W) -> bool) -> Option<(u32, String)> {
             unsafe {
                 let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
                 if snapshot as isize == -1 {
-                    return false;
+                    return None;
                 }
                 let mut entry: PROCESSENTRY32W = std::mem::zeroed();
                 entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
                 let mut more = Process32FirstW(snapshot, &mut entry) != 0;
-                let mut found = false;
-                while more && !found {
-                    found = entry.th32ParentProcessID == process;
+                let mut found = None;
+                while more && found.is_none() {
+                    let name = entry.szExeFile;
+                    let end = name.iter().position(|unit| *unit == 0).unwrap_or(name.len());
+                    found = fits(&entry).then(|| (entry.th32ProcessID, String::from_utf16_lossy(&name[..end])));
                     more = Process32NextW(snapshot, &mut entry) != 0;
                 }
                 CloseHandle(snapshot);
@@ -49836,8 +49986,9 @@ mod pty {
                         ClosePseudoConsole(self.console as HPCON);
                     }
                 }
-                fn busy(&self) -> bool {
-                    has_children(self.pid)
+                fn front(&self) -> Option<u32> {
+                    // shell 起过、还在的
+                    process(|entry| entry.th32ParentProcessID == self.pid).map(|found| found.0)
                 }
             }
             let (process, pid) = (information.hProcess as usize, information.dwProcessId);
@@ -49858,6 +50009,88 @@ mod pty {
     #[cfg(all(test, unix))]
     mod tests {
         use super::*;
+
+        #[test]
+        fn tells_what_is_running() {
+            // 0 是 shell 自己（刚分出来的也像它）
+            let name = |pid: u32| Some(if pid == 0 { "sh".to_string() } else { format!("第{pid}条") });
+            let mut job = Job::default();
+            let mut look = |front: Option<u32>| (job.look(front, name, "sh"), job.busy, job.name.clone());
+            let was = |told: bool, busy: bool, name: &str| (told, busy, name.to_string());
+            // 一下就完的不提
+            assert_eq!([Some(1), None, None].map(&mut look), [was(false, false, ""), was(false, false, ""), was(false, false, "")]);
+            assert_eq!(
+                [Some(2), Some(2), Some(2)].map(&mut look),
+                [was(false, false, ""), was(true, true, "第2条"), was(false, true, "第2条")]
+            );
+            // 接着跑下一条：站住了才换名字；shell 自己忙一阵不换
+            assert_eq!([Some(3), Some(3)].map(&mut look), [was(false, true, "第2条"), was(true, true, "第3条")]);
+            assert_eq!([Some(4), None, Some(5), Some(0), Some(0)].map(&mut look), [(); 5].map(|_| was(false, true, "第3条")));
+            assert_eq!(
+                [None, None, None].map(&mut look),
+                [was(false, true, "第3条"), was(true, false, "第3条"), was(false, false, "第3条")]
+            );
+            // 循环：碰上刚分出来的，等看清了再说
+            assert_eq!(
+                [Some(6), Some(0), Some(7), Some(8)].map(&mut look),
+                [was(false, false, "第3条"), was(true, true, ""), was(true, true, "第7条"), was(false, true, "第7条")]
+            );
+            assert_eq!([None, None].map(&mut look), [was(false, true, "第7条"), was(true, false, "第7条")]);
+            // 一直是 shell 自己：就这么叫
+            assert_eq!([Some(0), Some(0)].map(&mut look), [was(false, false, "第7条"), was(true, true, "sh")]);
+            let args = |all: &[&str]| one_line(&all.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
+            assert_eq!(args(&["/usr/bin/python3", "train.py", "--说明", "两\n行"]).as_deref(), Some("python3 train.py --说明 两 行"));
+            assert_eq!(args(&["/bin/sh", "./build.sh", "22"]).as_deref(), Some("./build.sh 22"));
+            assert_eq!(args(&["/bin/sh", "-c", "a; b"]).as_deref(), Some("sh -c a; b"));
+            assert_eq!((args(&["-zsh"]).as_deref(), args(&[]), args(&[""])), (Some("zsh"), None, None));
+            assert_eq!(args(&["echo", &"长".repeat(300)]).unwrap().chars().count(), 121);
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+                assert!((0..50).any(|_| {
+                    std::thread::sleep(Duration::from_millis(20));
+                    command_of(child.id()).as_deref() == Some("sleep 30")
+                }));
+                child.kill().unwrap();
+                child.wait().unwrap();
+            }
+        }
+
+        /// 停在提示符上的、shell 自己在循环里忙的分得开
+        #[test]
+        fn tells_a_prompt_from_a_busy_shell() {
+            let shell = ["/bin/bash", "/bin/zsh"].into_iter().find(|shell| Path::new(shell).exists());
+            let Some(shell) = shell else { return };
+            let args: Vec<String> =
+                if shell.ends_with("zsh") { vec!["-f".into(), "-i".into()] } else { vec!["--norc".into(), "-i".into()] };
+            let id = format!("prompt-{}", std::process::id());
+            let terminal = create(&id, "", &std::env::temp_dir(), 80, 24, shell, &args, None, None, None, &[]).unwrap();
+            let until = |what: &str, done: &dyn Fn() -> bool| {
+                let began = Instant::now();
+                while !done() {
+                    assert!(began.elapsed() < Duration::from_secs(20), "等不到：{what}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            until("停在提示符上", &|| {
+                terminal.pty.front();
+                terminal.last_output.lock().unwrap().is_some_and(|at| at.elapsed() > Duration::from_millis(500))
+            });
+            assert!(!terminal.pty.busy());
+            // 从头到尾没有别的程序：全是 shell 自己
+            terminal.pty.write(b"n=0; while [ $n -lt 400000 ]; do n=$((n+1)); done; echo over-$((40+2))\n").unwrap();
+            until("在忙", &|| terminal.pty.busy());
+            let over = || String::from_utf8_lossy(&terminal.snapshot().output).contains("over-42");
+            // 最后那行字可能比回到提示符晚一点读到：停下以后没有又忙起来就对
+            let mut stopped = false;
+            while !(stopped && over()) {
+                let busy = terminal.pty.busy();
+                assert!(!(stopped && busy), "循环里当成停了");
+                stopped |= !busy;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            close(&id).unwrap();
+        }
 
         #[test]
         fn runs_a_shell_and_replays() {

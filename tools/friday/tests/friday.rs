@@ -1859,6 +1859,13 @@ fn a_shell_of_ones_own_outlives_its_client() {
     };
     say(&mut first, "甲", &format!("{slow}{enter}"));
     shows(&mut first, "甲", "begin-7");
+    // 说得出里面在跑什么；停在提示符上的不算
+    let one =
+        |params: &Value, id: &str| params["terminals"].as_array().unwrap().iter().find(|one| one["id"] == id).cloned().unwrap_or_default();
+    let command = if cfg!(windows) { "ping" } else { "sh -c echo begin-$((3+4)); sleep 20" };
+    let told = first.event_within(wait, "terminals", |params| one(params, "甲")["busy"] == true)["params"].clone();
+    assert!(one(&told, "甲")["doing"].as_str().is_some_and(|doing| doing.starts_with(command)), "{told}");
+    assert_eq!((&one(&told, "乙")["busy"], &one(&told, "乙")["doing"]), (&json!(false), &Value::Null), "{told}");
     std::thread::sleep(Duration::from_millis(if cfg!(windows) { 1500 } else { 0 }));
     // 请常驻那份换新版：里面有东西在跑，先不换
     let registered: Value = serde_json::from_slice(&std::fs::read(home.join("friday").join("serve.json")).unwrap()).unwrap();
@@ -1884,8 +1891,11 @@ fn a_shell_of_ones_own_outlives_its_client() {
     // 换一个客户端来：闲着的收掉了；在跑的没人看着时跑完了，还没换新版，看得到它打出的
     let (mut second, hello) = client(json!(["shells"]));
     assert_eq!(ids(&hello["state"]["terminals"]), ["甲"], "{hello}");
-    assert_eq!(hello["state"]["terminals"]["terminals"][0]["watched"], false, "{hello}");
+    let left = one(&hello["state"]["terminals"], "甲");
+    assert_eq!((&left["watched"], &left["busy"], &left["unseen"]), (&json!(false), &json!(false), &json!(true)), "{left}");
+    assert!(left["doing"].as_str().is_some_and(|doing| doing.starts_with(command)) && left["since"].is_string(), "{left}");
     shows(&mut second, "甲", "edith-42");
+    second.event_within(wait, "terminals", |params| one(params, "甲")["unseen"] == false);
     // 看过了：换新版（刚才请过），没了就说
     second.event_within(wait, "terminals", |params| params["terminals"].as_array().unwrap().is_empty());
 }

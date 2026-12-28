@@ -75,6 +75,10 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   Windows 看它有没有子进程）。Windows 上经 SSH 来的有管理员权限、常驻那份（起在桌面里）没有时不报这个特性：在它那里开的终端
   做不了要管理员的事，客户端照旧直接 SSH 过去开。经 SSH 转发来的密钥代理（`SSH_AUTH_SOCK`）每次路径不一样，这样开的 shell 认固定的
   `~/.edith/friday/agent.sock`，谁最近连上来就指到谁的。
+  里面在跑什么也写在 `terminals` 里（只有这一种终端有）：`busy`（在跑）、`doing`（最近那条跑得久的命令，写成一行，太长截断）、`since`（在跑的是从
+  什么时候起、跑完的是什么时候完的）、`unseen`（打出过没有客户端看着的字，接上去看就清）。每秒看一眼，连着两眼一样才算——一下就完的 `ls` 不提；
+  变了才发 `terminals`。循环里一条接一条的不跟着换名字；全是 shell 自己在忙的（循环、`read`）写 shell 的名字。Unix 上前台那组是 shell 自己时
+  看终端是不是逐键模式，分得开停在提示符上和正换下一条（dash 不管每个键，分不开，当停着）。Windows 上问不到参数，`doing` 只有程序名。
 - **智能体的终端**（0.12，同 Friday v2.88）：常驻的那份在大脑里开 `run_in_terminal` / `read_terminal` / `close_terminal`（模型那边叫 `friday__*`，
   批准同 run_shell：删除类自动模式也问）。shell 只跑这条命令（Unix `$SHELL -l -i -c`、Windows PowerShell `-EncodedCommand`），屏幕第一行写一行淡色的 `$ 命令`，
   Unix 上环境里另外带 `DISABLE_AUTO_UPDATE=true`（同 Friday 2026-11-24：`-i` 读 rc，装了 oh-my-zsh、它的更新检查到期时会在 shell 开头问
