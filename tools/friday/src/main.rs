@@ -981,7 +981,12 @@ fn text_block(session: &str, key: &str, kind: &str, text: &str) -> Value {
 
 /// 交给模型的提醒（交付检查、写完没验证……）：不当一条用户消息显示，记成上一条回复的提示
 fn is_framework(text: &str) -> bool {
-    text.starts_with("（Friday 检查") || text.starts_with("（Friday 交付检查") || text.starts_with("（Friday 验收")
+    text.starts_with("（Friday 检查") || text.starts_with("（Friday 交付检查") || text.starts_with("（Friday 验收") || is_prompt(text)
+}
+
+/// 大脑追给模型的（接着写、别重复、该收尾了）：不是谁说的话，也不用提。「原来有图」那种是换在用户的话里的，照样是用户说的
+fn is_prompt(text: &str) -> bool {
+    text.starts_with("（系统提示）") && !text.starts_with("（系统提示）这里原来的图片")
 }
 
 /// 用户消息给人看的样子：去掉大脑给模型标的来源（「（…在你工作时补充了下面这段…）」这类第一行）
@@ -1149,7 +1154,7 @@ fn group_in(session: &str, owner: &str, history: &[Value], team: &Team) -> Vec<N
             Some("user") => {
                 let text = user_text(message);
                 if is_framework(&text) {
-                    if let Some(last) = nodes.last_mut().filter(|node| node.role == "assistant") {
+                    if let Some(last) = nodes.last_mut().filter(|node| node.role == "assistant" && !is_prompt(&text)) {
                         last.notice.push("交付检查追了一条提醒".into());
                     }
                     continue;
@@ -13484,6 +13489,7 @@ mod rested {
     //! 现在到点了、或者这家又能用了（别处用成功了、查到充了值），把那个目录的大脑起起来，它自己接着做（edith 的 again.rs、revive.rs）；
     //! 还是没有额度就由它接着等。有这样的等着，常驻那份闲着也不退。大脑停下时记着哪家的、等到几点（草稿最后一行的 `paused.quota`，
     //! edith 第 241 步；没记的是旧的大脑，不叫）。
+    //! 等网的（kind 是 network，edith 第 244 步）没有「几点」：马上叫，由它守着，通了就接着做。
     //! 开着「自动继续」、断在半路的也一样：不用等什么，马上叫（edith 第 242 步，见 assistant::broken_off）
     use super::*;
 
@@ -13541,7 +13547,13 @@ mod rested {
                     continue;
                 }
                 called.insert(key, (tries + 1, Instant::now()));
-                let why = if rests["cut"].is_string() { "断在半路的" } else { "等额度的，到时候了" };
+                let why = if rests["cut"].is_string() {
+                    "断在半路的"
+                } else if rests["kind"] == "network" {
+                    "等网的"
+                } else {
+                    "等额度的，到时候了"
+                };
                 serve_log("rested", &format!("{workspace} 里有{why}：叫它接着做"));
                 if let Err(error) = serve_brain_for(workspace) {
                     serve_log("rested", &format!("没叫起来：{error}"));
@@ -13566,6 +13578,10 @@ mod rested {
             assert!(due(&rests("2026-12-28T10:30:00+00:00"), &late, now), "充了值");
             assert!(!due(&json!({ "key": "https://b|K" }), &late, now), "别家的");
             assert!(due(&json!({ "cut": "t1" }), &Value::Null, now), "断在半路的不用等什么");
+            assert!(
+                due(&json!({ "kind": "network", "resumeAt": "2026-12-28T09:59:00Z", "key": "https://b|K" }), &early, now),
+                "等网的马上叫"
+            );
         }
     }
 }
@@ -34345,6 +34361,26 @@ mod assistant {
 
     // MARK: - 状态板（WorldBoard）
 
+    /// 停在那儿等什么恢复
+    #[derive(Default, Clone, Copy, PartialEq)]
+    enum Wait {
+        #[default]
+        No,
+        Quota,
+        /// 用成过的服务连不上了（edith 第 244 步）：通了它自己接着做。状态也是 quota，只是说法不一样
+        Network,
+    }
+
+    impl Wait {
+        fn of(kind: &Value) -> Wait {
+            if kind == "network" { Wait::Network } else { Wait::Quota }
+        }
+
+        fn what(self) -> &'static str {
+            if self == Wait::Network { "网络" } else { "额度" }
+        }
+    }
+
     #[derive(Default, Clone)]
     struct Track {
         title: String,
@@ -34353,6 +34389,8 @@ mod assistant {
         parent: String,
         /// running / approval / question / error / quota / idle
         status: String,
+        /// quota 的时候：等的是额度还是网络
+        wait: Wait,
         /// 这一轮是谁开始的：user / agent / assistant / loop
         by: String,
         /// 最后那条回答回的那句是助手派 / 转达的（crate::relayed_origin，干活时的补充跟着换）：回答里问的是派活的助手，不判「在问你」
@@ -34375,8 +34413,8 @@ mod assistant {
         commands: i64,
         failed: i64,
         agents: i64,
-        /// 派出去、还没交回的子智能体；true 是在等额度
-        team: HashMap<String, bool>,
+        /// 派出去、还没交回的子智能体；是不是停在那儿等额度、等网络
+        team: HashMap<String, Wait>,
         /// 这一轮做完停下了，派出去的（子智能体、别的会话）还没都回来：接着还有一轮，那一轮做完才算做完（同 Friday 的 deferredBrief）
         held: bool,
         /// 正在跑的工具（标题、摘要、名字；在问用户的没有名字）
@@ -34406,9 +34444,9 @@ mod assistant {
             }
         }
 
-        /// 派出去的有几个在等额度
+        /// 派出去的有几个在等额度、等网络
         fn resting(&self) -> usize {
-            self.team.values().filter(|resting| **resting).count()
+            self.team.values().filter(|wait| **wait != Wait::No).count()
         }
 
         /// 自己停下了，派出去的还有几个没回来
@@ -34557,14 +34595,15 @@ mod assistant {
             "approval" => "等确认".into(),
             "question" => "在问你".into(),
             "error" => "出错".into(),
-            "quota" => "等额度".into(),
+            "quota" => format!("等{}", track.wait.what()),
             // 它自己说完了，派出去的还没回来
             _ if !track.team.is_empty() => {
                 let resting = track.resting();
+                let what = if track.team.values().any(|wait| *wait == Wait::Quota) { Wait::Quota } else { Wait::Network }.what();
                 match (track.team.len() - resting, resting) {
                     (busy, 0) => format!("{busy} 个子智能体在干"),
-                    (0, resting) => format!("{resting} 个子智能体在等额度"),
-                    (busy, resting) => format!("{busy} 个子智能体在干，{resting} 个在等额度"),
+                    (0, resting) => format!("{resting} 个子智能体在等{what}"),
+                    (busy, resting) => format!("{busy} 个子智能体在干，{resting} 个在等{what}"),
                 }
             }
             _ if track.held => "等派出去的回来".into(),
@@ -35519,7 +35558,7 @@ mod assistant {
                 return Some(format!("没发：{label} 是被停下的，不要自己让它接着做；用户说了再发"));
             }
             if finished.status == "quota" {
-                return Some(format!("没发：{label} 在等额度，恢复后它会自己接着做，不用发"));
+                return Some(format!("没发：{label} 在等额度或者等网络，恢复后它会自己接着做，不用发"));
             }
             let last = track.brief.as_ref().map(|brief| text(brief, "finishedAt")).unwrap_or("");
             if track.busy() || last != finished.finished_at {
@@ -36320,12 +36359,14 @@ mod assistant {
             }
             // 派出去的在等额度的（没写的是旧的大脑）。别的还在干的，一动就知道
             if let Some(resting) = one["resting"].as_array().filter(|_| crate::stored_session(session).is_some()) {
-                let now: HashSet<&str> = resting.iter().map(|item| text(item, "agent")).collect();
-                let had = |track: &Track| now == track.team.iter().filter(|(_, resting)| **resting).map(|(id, _)| id.as_str()).collect();
+                let now: HashMap<&str, Wait> = resting.iter().map(|item| (text(item, "agent"), Wait::of(&item["kind"]))).collect();
+                let had = |track: &Track| {
+                    now == track.team.iter().filter(|(_, wait)| **wait != Wait::No).map(|(id, wait)| (id.as_str(), *wait)).collect()
+                };
                 if !BOARD.lock().unwrap().tracks.get(session).map_or(now.is_empty(), had) {
                     with_track(session, |track| {
-                        track.team.values_mut().for_each(|resting| *resting = false);
-                        track.team.extend(now.iter().map(|id| (id.to_string(), true)));
+                        track.team.values_mut().for_each(|wait| *wait = Wait::No);
+                        track.team.extend(now.iter().map(|(id, wait)| (id.to_string(), *wait)));
                     });
                 }
             }
@@ -36337,6 +36378,7 @@ mod assistant {
                 let status = if one["quota"] == json!(true) { "quota" } else { "running" };
                 with_track(session, |track| {
                     track.status = status.into();
+                    track.wait = Wait::of(&one["rests"]["kind"]);
                     track.brief = None;
                     track.by = "user".into();
                     track.started = Some(Instant::now());
@@ -36685,24 +36727,27 @@ mod assistant {
             // 子智能体开始、交回（它每用一个工具也报一次，没变的不动状态板）
             "agent" => {
                 let id = text(data, "id");
-                let now = matches!(text(data, "state"), "running" | "waiting").then(|| data["activity"]["kind"] == "quota");
+                let activity = &data["activity"];
+                let now = matches!(text(data, "state"), "running" | "waiting")
+                    .then(|| if activity["kind"] == "quota" { Wait::of(&activity["of"]) } else { Wait::No });
                 if BOARD.lock().unwrap().tracks.get(session).is_some_and(|track| track.team.get(id).copied() != now) {
                     with_track(session, |track| {
                         match now {
-                            Some(resting) => track.team.insert(id.to_string(), resting),
+                            Some(wait) => track.team.insert(id.to_string(), wait),
                             None => track.team.remove(id),
                         };
                     });
                 }
             }
             // 2026-11-26 额度用完 / 余额不足在等恢复（大脑在 notice 里带 quota）：标「等额度」——不算卡住、不出回执（同 Friday）；
-            // 以前一直当在跑，5 分钟后报「卡住了｜好一阵没动静」
+            // 以前一直当在跑，5 分钟后报「卡住了｜好一阵没动静」。等网络的（kind 是 network）也一样
             "notice" if data["quota"].is_object() => {
                 with_track(session, |track| {
                     track.last_event = Some(Instant::now());
                     track.tool = None;
                     if matches!(track.status.as_str(), "running" | "quota") {
                         track.status = "quota".into();
+                        track.wait = Wait::of(&data["quota"]["kind"]);
                     }
                 });
             }

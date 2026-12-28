@@ -4373,6 +4373,12 @@ fn quota_waits_show_on_the_board() {
     push(&mut resident, SESSION, "t1", "notice", json!({ "text": "上下文太长，压短了重发" }));
     push(&mut resident, SESSION, "t1", "text", json!({ "text": "接着做了" }));
     status(&mut client, "running");
+    // 等网（edith.build 第 244 步）：说法不一样
+    let offline = json!({ "text": "连不上——等连上了自己接着做", "quota": { "kind": "network", "resumeAt": "2026-11-26T09:20:00Z" } });
+    push(&mut resident, SESSION, "t1", "notice", offline);
+    assert_eq!(status(&mut client, "quota"), "等网络");
+    push(&mut resident, SESSION, "t1", "text", json!({ "text": "接着做了" }));
+    status(&mut client, "running");
     // 自己停下了、派出去的还在干（edith.build 第 118 步）：写着几个；都交回了才没有
     let agent = |id: &str, state: &str| json!({ "id": id, "name": "查资料", "state": state });
     push(&mut resident, SESSION, "t1", "agent", agent("a1", "running"));
@@ -4380,11 +4386,14 @@ fn quota_waits_show_on_the_board() {
     push(&mut resident, SESSION, "t1", "done", json!({ "answer": "派好了，等它们回来", "stopped": false, "error": null }));
     assert_eq!(status(&mut client, "idle"), "2 个子智能体在干");
     // 派出去的在等额度（edith.build 第 240 步）：也写着；等到了又是在干
-    let rests = |id: &str| {
+    let rests_for = |id: &str, of: &str| {
         let mut data = agent(id, "running");
-        data["activity"] = json!({ "kind": "quota", "of": "usage", "resumeAt": "2026-11-26T09:14:00Z" });
+        data["activity"] = json!({ "kind": "quota", "of": of, "resumeAt": "2026-11-26T09:14:00Z" });
         data
     };
+    let rests = |id: &str| rests_for(id, "usage");
+    push(&mut resident, SESSION, "t1", "agent", rests_for("a1", "network"));
+    assert_eq!(status(&mut client, "idle"), "1 个子智能体在干，1 个在等网络");
     push(&mut resident, SESSION, "t1", "agent", rests("a1"));
     assert_eq!(status(&mut client, "idle"), "1 个子智能体在干，1 个在等额度");
     push(&mut resident, SESSION, "t1", "agent", rests("a2"));
