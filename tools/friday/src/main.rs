@@ -49135,7 +49135,8 @@ mod pty {
             // 刚分出来、还没换成那条命令的，看着和 shell 一样；shell 自己在忙（循环、read）也是：别的都没有才这么叫
             let named = front.and_then(name).filter(|name| name != shell || self.vague && self.front.1 >= 2);
             let Some(name) = named else { return turned };
-            self.vague = false;
+            // 只看到 shell 自己：先这么叫，看清了再换
+            self.vague = name == shell;
             let renamed = name != self.name;
             self.name = name;
             turned || renamed
@@ -50036,8 +50037,15 @@ mod pty {
                 [was(false, false, "第3条"), was(true, true, ""), was(true, true, "第7条"), was(false, true, "第7条")]
             );
             assert_eq!([None, None].map(&mut look), [was(false, true, "第7条"), was(true, false, "第7条")]);
-            // 一直是 shell 自己：就这么叫
-            assert_eq!([Some(0), Some(0)].map(&mut look), [was(false, false, "第7条"), was(true, true, "sh")]);
+            // 一直是 shell 自己：先这么叫，看清了是哪条就换，换过的不再改回去
+            assert_eq!(
+                [Some(0), Some(0), Some(0)].map(&mut look),
+                [was(false, false, "第7条"), was(true, true, "sh"), was(false, true, "sh")]
+            );
+            assert_eq!(
+                [Some(9), Some(0), Some(0)].map(&mut look),
+                [was(true, true, "第9条"), was(false, true, "第9条"), was(false, true, "第9条")]
+            );
             let args = |all: &[&str]| one_line(&all.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
             assert_eq!(args(&["/usr/bin/python3", "train.py", "--说明", "两\n行"]).as_deref(), Some("python3 train.py --说明 两 行"));
             assert_eq!(args(&["/bin/sh", "./build.sh", "22"]).as_deref(), Some("./build.sh 22"));
