@@ -38339,6 +38339,7 @@ mod assistant {
 
     /// 做完的给看最近几个：助手的那段会话一直用下去，派过的会很多
     const CREW_KEPT: usize = 30;
+    const CREW_CUT: &str = "EDITH 中途退出了，没做完";
 
     fn watch_crew(client: &str, brief: Option<bool>) {
         let mut watchers = WATCHERS.lock().unwrap();
@@ -38420,7 +38421,7 @@ mod assistant {
         files.truncate(CREW_KEPT);
         let mut all: Vec<Value> = files.iter().map(|path| crate::read_json_file(path)).filter(|one| one["id"].is_string()).collect();
         for one in all.iter_mut().filter(|one| helper(one).is_some()) {
-            (one["state"], one["reply"], one["activity"]) = (json!("failed"), json!("EDITH 中途退出了，没做完"), Value::Null);
+            (one["state"], one["reply"], one["activity"]) = (json!("failed"), json!(CREW_CUT), Value::Null);
         }
         all.sort_by(|a, b| text(a, "started").cmp(text(b, "started")));
         all
@@ -38428,8 +38429,13 @@ mod assistant {
 
     /// 停掉一个、给它补一句、补的那句不要了（agents.stop / send / dequeue）。只管助手自己派出去、还没交回的
     fn to_helper(method: &str, params: &Value) -> crate::Reply {
-        if !HELPERS.lock().unwrap().contains_key(text(params, "id")) {
-            return Err((crate::NOT_FOUND, "它已经做完了".into()));
+        let id = text(params, "id");
+        if !HELPERS.lock().unwrap().contains_key(id) {
+            // 大脑刚没了：在等的回来还接着做，不是做完了
+            let cut = |one: &Value| text(one, "id") == id && text(one, "reply") == CREW_CUT;
+            let cut = session_id().is_some_and(|session| stored_crew(&session).iter().any(cut));
+            let why = if cut { "EDITH 刚断开，没交到它手上，等会儿再试" } else { "它已经做完了" };
+            return Err((crate::NOT_FOUND, why.into()));
         }
         let (brain, _) = session().map_err(|error| (-32000, error))?;
         brain.request(method, params.clone(), Duration::from_secs(10)).map_err(|error| (-32000, error))

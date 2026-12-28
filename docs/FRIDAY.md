@@ -510,7 +510,7 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
     先收到一份 `assistant.agents {agents}`（样子同大脑的 `agents.list`，没做完的都在，做完的只给最近 30 个），之后每一步一条
     `assistant.agent {type: "agent" | "agent.event", at, data}`；大脑重新连上、清空后整份再发一次。不看了发 `watch: false`，断开、`assistant.unsubscribe`
     也算；没人看就不发。大脑没在跑时整份从盘上读，没做完的按「EDITH 中途退出了」算。`assistant.agents.stop {id}`、`.send {id, text}`、`.dequeue {id, item}`
-    停掉一个、补一句、撤回还没看的，只对没交回的；已经交回的回错误「它已经做完了」。
+    停掉一个、补一句、撤回还没看的，只对没交回的；已经交回的回错误「它已经做完了」，大脑刚没了、它还没交回的回「EDITH 刚断开，没交到它手上，等会儿再试」。
     只想知道各自怎样了的（助手页开着、卡片没开）发 `{watch: true, brief: true}`：整份和 `agent` 照样来，只有是谁、哪次派的、什么状态、在等什么，
     不带做过什么，`agent.event` 不发。再发一次 `assistant.agents` 就换成那一种（以前的不认 `brief`，当成都要）。
     日志里派出去的那条（`delegate_task`、`run_parallel_tasks`、`run_workflow` 做成了的）`data.call` 记着是哪次调用，跟它派的那几个的 `call` 一样，

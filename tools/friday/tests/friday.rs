@@ -226,6 +226,28 @@ fn kinds(message: &Value) -> Vec<String> {
     message["blocks"].as_array().unwrap().iter().map(|block| block["kind"].as_object().unwrap().keys().next().unwrap().clone()).collect()
 }
 
+/// 界面的网关和常驻那份各连一条（谁先不一定；机器很慢时等握手等过了头，会挂断再连一条）。两边都握上手再等网关说话：
+/// 它要等常驻那份连上才说，先等它的话三家互相等，干等 20 秒。greet：常驻那份的先招呼（它问会话怎样了），断了回 false。返回常驻那份的
+fn both(brain: &FakeBrain, greet: impl Fn(&mut Link) -> bool) -> Link {
+    let (mut gateway, mut resident) = (None, None);
+    loop {
+        let mut link = brain.accept(60).expect("少了一条连接");
+        if link.handshake(json!({ "name": "EDITH", "version": "test" }))["name"] == "friday" {
+            resident = greet(&mut link).then_some(link);
+        } else {
+            gateway = Some(link);
+        }
+        let Some(mut link) = gateway.take_if(|_| resident.is_some()) else { continue };
+        let Some(list) = link.wait_for(60, |message| message["method"] == "sessions.list") else { continue };
+        reply(&mut link, &list, json!([]));
+        let agents = link.wait_for(60, |message| message["method"] == "agents.list").unwrap();
+        reply(&mut link, &agents, json!([]));
+        // 一直连着
+        std::mem::forget(link);
+        return resident.unwrap();
+    }
+}
+
 /// 网关连上大脑：auth → initialize（它说自己能批准、全权）→ initialized
 fn accept(brain: &FakeBrain) -> Link {
     let mut link = brain.accept(60).expect("网关没连大脑");
@@ -4148,24 +4170,10 @@ fn sent_messages_follow_the_outcome(kind: &str) {
             json!({ "id": SESSION, "cwd": work, "working": working, "turn": { "id": "t1", "text": "做个登录页" }, "waiting": waiting });
         reply(link, &asked, json!([one]));
     };
-    // 机器慢时网关会多连一次：两种都来了才算
-    let (mut resident, mut gate) = (None, false);
-    while resident.is_none() || !gate {
-        let mut link = brain.accept(60).expect("少了一条连接");
-        let hello = link.handshake(json!({ "name": "EDITH", "version": "test" }));
-        if hello["name"] == "friday" {
-            resident_link(&mut link, json!([]));
-            resident = Some(link);
-        } else {
-            gate = true;
-            let list = link.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
-            reply(&mut link, &list, json!([]));
-            let agents = link.wait_for(60, |message| message["method"] == "agents.list").unwrap();
-            reply(&mut link, &agents, json!([]));
-            std::mem::forget(link);
-        }
-    }
-    let mut resident = resident.unwrap();
+    let mut resident = both(&brain, |link| {
+        resident_link(link, json!([]));
+        true
+    });
     assert!(client.reply(hello).get("error").is_none());
     let settings = json!({ "enabled": true, "autoWakesPerHour": 0, "approveFromChannels": true, "pushRule": "all" });
     client.request("assistant.settings.update", settings);
@@ -5408,26 +5416,14 @@ impl Rig {
         ];
         let mut client = Client::start_with(&home, &work, &env);
         let hello = client.send("hello", json!({ "protocol": 1 }));
-        let (mut gateway, mut resident) = (false, None);
-        while !gateway || resident.is_none() {
-            let mut link = brain.accept(60).expect("少了一条连接");
-            let name = link.handshake(json!({ "name": "EDITH", "version": "test" }))["name"].clone();
-            // 机器很慢时排在后面的等握手等过了 3 秒，它挂断再连一条：认后来的那条
-            let Some(list) = link.wait_for(60, |message| message["method"] == "sessions.list") else { continue };
-            reply(&mut link, &list, json!([]));
-            if name == "friday" {
-                resident = Some(link);
-            } else {
-                let agents = link.wait_for(60, |message| message["method"] == "agents.list").unwrap();
-                reply(&mut link, &agents, json!([]));
-                std::mem::forget(link);
-                gateway = true;
-            }
-        }
+        let resident = both(&brain, |link| {
+            let list = link.wait_for(60, |message| message["method"] == "sessions.list");
+            list.map(|list| reply(link, &list, json!([]))).is_some()
+        });
         assert!(client.reply(hello).get("error").is_none());
         client.request("assistant.settings.update", json!({ "enabled": true, "autoWakesPerHour": 0 }));
         client.request("assistant.subscribe", json!({ "count": 1 }));
-        Rig { home, work, client, resident: resident.unwrap(), session: String::new(), base, log, updates, brain }
+        Rig { home, work, client, resident, session: String::new(), base, log, updates, brain }
     }
 
     /// SESSION 在状态板上写着什么、动静里的几条回执
@@ -6864,6 +6860,72 @@ fn whoever_looks_sees_what_the_helpers_do() {
     rig.client.request("assistant.clear", json!({}));
     rig.client.event("assistant.agents", |params| states(params).is_empty());
     rig.client.request("assistant.agents", json!({ "watch": false }));
+}
+
+/// 给派出去的补一句、撤回一句：转给大脑，它回什么就是什么；卡片开着，大脑没了又回来，整份重新给，还补得进话
+#[test]
+fn a_word_for_a_helper_goes_through() {
+    let mut rig = Rig::new("friday-word");
+    let agent = |state: &str, said: &[&str]| {
+        let inbox: Vec<Value> = said.iter().map(|text| json!({ "id": format!("m-{text}"), "text": text })).collect();
+        json!({ "id": "k1", "name": "查磁盘的", "state": state, "started": "2026-12-28T02:00:00Z", "transcript": [], "inbox": inbox })
+    };
+    let ask = |rig: &mut Rig, method: &str, params: Value, answer: Result<Value, &str>| {
+        let asking = rig.client.send(&format!("assistant.{method}"), params.clone());
+        let asked = rig.resident.wait_for(20, |message| message["method"] == method).expect("没转给大脑");
+        assert_eq!(asked["params"], params);
+        match answer {
+            Ok(result) => reply(&mut rig.resident, &asked, result),
+            Err(why) => rig.resident.send(json!({ "jsonrpc": "2.0", "id": asked["id"], "error": { "code": -32002, "message": why } })),
+        }
+        rig.client.reply(asking)
+    };
+    let list = |rig: &mut Rig, one: Value| {
+        let asked =
+            rig.resident.wait_for(20, |message| message["method"] == "agents.list" && message["params"]["last"] == 30).expect("没问");
+        reply(&mut rig.resident, &asked, json!([one]));
+        rig.client.event("assistant.agents", |params| params["agents"][0] == one);
+    };
+    rig.say("看看谁占着磁盘", "a1");
+    rig.push("a1", "agent", agent("running", &[]));
+    rig.client.event("assistant.state", |state| state["helpers"][0].is_object());
+    rig.client.request("assistant.agents", json!({ "watch": true }));
+    list(&mut rig, agent("running", &[]));
+
+    let told =
+        ask(&mut rig, "agents.send", json!({ "id": "k1", "text": "先看缓存" }), Ok(json!({ "name": "查磁盘的", "item": "m-先看缓存" })));
+    assert_eq!(told["result"], json!({ "name": "查磁盘的", "item": "m-先看缓存" }));
+    rig.push("a1", "agent", agent("running", &["先看缓存"]));
+    rig.client.event("assistant.agent", |params| params["data"]["inbox"][0]["text"] == "先看缓存");
+    let taken = ask(&mut rig, "agents.dequeue", json!({ "id": "k1", "item": "m-先看缓存" }), Ok(json!({ "removed": true })));
+    assert_eq!(taken["result"]["removed"], true);
+    let late = ask(&mut rig, "agents.send", json!({ "id": "k1", "text": "再看看" }), Err("「查磁盘的」已经交回了"));
+    assert_eq!(late["error"]["message"], "「查磁盘的」已经交回了");
+
+    // 大脑没了：存着的那份给在看的；这时补的没交到，不说成做完了
+    let dir = sessions_dir(&rig.home).with_file_name("agents").join(&rig.session);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("k1.json"), agent("waiting", &["别忘了日志"]).to_string()).unwrap();
+    rig.push("a1", "done", json!({ "answer": "派去看了。", "stopped": false, "error": null, "more": true }));
+    rig.says("没说", |entry| whole(entry, "派去看了。"));
+    rig.gone();
+    rig.client.event("assistant.agents", |params| params["agents"][0]["state"] == "failed");
+    for (method, params) in [("send", json!({ "id": "k1", "text": "再看看" })), ("dequeue", json!({ "id": "k1", "item": "m-别忘了日志" }))]
+    {
+        let asking = rig.client.send(&format!("assistant.agents.{method}"), params);
+        assert!(rig.client.reply(asking)["error"]["message"].as_str().unwrap().contains("刚断开"));
+    }
+
+    // 回来了还在等：卡片一直开着，整份重新给，补得进、撤得掉
+    rig.back(json!({ "id": rig.session, "cwd": common_path(&rig.work), "owner": "#assistant", "working": false, "more": true, "team": 1 }));
+    let still = agent("waiting", &["别忘了日志"]);
+    let own =
+        rig.resident.wait_for(20, |message| message["method"] == "agents.list" && message["params"]["last"] == 0).expect("没问是哪几个");
+    reply(&mut rig.resident, &own, json!([still]));
+    list(&mut rig, still);
+    assert!(wait_until(20, || rig.page().0["helpers"][0].is_object()));
+    ask(&mut rig, "agents.dequeue", json!({ "id": "k1", "item": "m-别忘了日志" }), Ok(json!({ "removed": true })));
+    ask(&mut rig, "agents.send", json!({ "id": "k1", "text": "先看缓存" }), Ok(json!({ "name": "查磁盘的", "item": "m" })));
 }
 
 /// 清空跟它说过的话：正在回的、派出去的叫大脑停下，旧的那段整段删掉；停下时说的不又冒出来，下一句是新的一段。
