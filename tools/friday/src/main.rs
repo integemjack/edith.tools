@@ -38518,15 +38518,28 @@ mod assistant {
         }
     }
 
-    /// 还在等的、还在做的不用管；没连着的时候交回了的，补上；断在半路的，叫它接着派
+    /// 大脑起来时把断了的记进历史的那句
+    const BROKEN: &str = "[EDITH 中途退出过";
+    /// 断了几个、还有几个在等的：叫它接着派时带上这句
+    const OTHERS: &str = "别的还在接着做，做完照样交回，别重新派。";
+
+    /// 派出去的断了，记进历史了、它还没说过话
+    fn untold(session: &str) -> bool {
+        let history = session_file(session).and_then(|path| crate::read_session(&path)).map(|stored| stored.history).unwrap_or_default();
+        let after = history.iter().rev().take_while(|message| message["role"] != "assistant");
+        after.filter(|message| message["role"] == "user").any(|message| crate::claims::texts(&message["content"]).starts_with(BROKEN))
+    }
+
+    /// 还在等的、还在做的不用管；没连着的时候交回了的，补上；断在半路的，叫它接着派，不等还在做的那几个
     fn check_out() -> Result<(), String> {
         let (brain, session) = session()?;
         let all = brain.request("sessions.list", json!({}), Duration::from_secs(30))?;
         let row = all.as_array().into_iter().flatten().find(|row| text(row, "id") == session).cloned().unwrap_or_default();
-        if row["team"].as_u64().is_some_and(|out| out > 0) || row["more"] == json!(true) {
+        let others = row["team"].as_u64().is_some_and(|out| out > 0) || row["more"] == json!(true);
+        if others && (row["working"] == json!(true) || !untold(&session)) {
             return Ok(());
         }
-        let back = |words: &str| crate::report_from(words).is_some() && !words.starts_with("[EDITH 中途退出过");
+        let back = |words: &str| crate::report_from(words).is_some() && !words.starts_with(BROKEN);
         let missed = |reply: Reply, turns: Vec<String>, data: Value| {
             let left =
                 Mending { reply, said: Vec::new(), turns, sources: HashMap::new(), next: String::new(), sending: false, alive: false };
@@ -38561,6 +38574,10 @@ mod assistant {
         let first = OUT.lock().unwrap().iter().map(|one| (one.tries, one.at)).max();
         let Some((tries, at)) = first else { return Ok(()) };
         if tries >= MENDS || now_ms() - at > 24 * 3600 * 1000 {
+            if others {
+                // 剩下的交回时它看得到断了哪几个
+                return Ok(());
+            }
             let (out, turns) = take();
             missed(answers("", out), turns, json!({ "error": CUT_TEAM }));
             return Ok(());
@@ -38572,7 +38589,8 @@ mod assistant {
         let source = if crate::loops::drives(&turns) { format!("loop:{source}") } else { source };
         let words = format!(
             "{RESENDS}你派出去的还没交回，EDITH 就意外退出了，没做完的有哪些见上面。先看看各做到哪了，还没做完的重新派出去；\
-             已经又派出去了的不用管。都不用管就只回「（不说）」。不用跟用户提断过这件事。）"
+             已经又派出去了的不用管。{}都不用管就只回「（不说）」。不用跟用户提断过这件事。）",
+            if others { OTHERS } else { "" }
         );
         let turn = hand_over(&words, &source, "queue", &[], "", false, How::Resends)?;
         crate::serve_log("assistant", &format!("派出去的断在半路，叫它接着派：{turn}"));
@@ -38826,7 +38844,8 @@ mod assistant {
                 let (words, origin) = (text(data, "text"), &data["origin"]);
                 let mut out = Vec::new();
                 if words.starts_with(RESENDS) {
-                    change_out(|all| out = std::mem::take(all));
+                    // 别的还在做：它们的账留着，交回来好回到原处
+                    change_out(|all| out = if words.contains(OTHERS) { all.clone() } else { std::mem::take(all) });
                     let turns: Vec<String> = out.iter().flat_map(|one| one.turns.clone()).collect();
                     crate::loops::goes_on(&turns, turn);
                 } else if origin["kind"] == "agent" {
