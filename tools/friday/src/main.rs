@@ -37206,6 +37206,64 @@ mod assistant {
         }
     }
 
+    /// 日志里最早的一条是什么时候记的。有一行读不懂就不知道
+    fn first_recorded() -> Option<chrono::DateTime<chrono::FixedOffset>> {
+        let mut first = None;
+        for file in journal_files() {
+            for line in std::fs::read_to_string(file).ok()?.lines().filter(|line| !line.trim().is_empty()) {
+                let entry: Value = serde_json::from_str(line).ok()?;
+                let at = chrono::DateTime::parse_from_rfc3339(text(&entry, "at")).ok()?;
+                first = Some(first.map_or(at, |first| at.min(first)));
+            }
+        }
+        first
+    }
+
+    /// 以前的版本清空时只删日志，旧的那段留在盘上，藏着没人看得到：(会话 id, 存档)。日志是那时整个删掉重记的，
+    /// 所以比日志第一条还早开的就是。拿不准的（不知道现在是哪段、日志读不全、后来才开的）都不算
+    fn left_by_clearing() -> Vec<(String, PathBuf)> {
+        let _one = OPENING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(current) = session_id().filter(|id| session_file(id).is_some()) else { return Vec::new() };
+        let opened = |path: &Path| {
+            use std::io::BufRead;
+            let mut line = String::new();
+            std::io::BufReader::new(std::fs::File::open(path).ok()?).read_line(&mut line).ok()?;
+            let meta: Value = serde_json::from_str(&line).ok()?;
+            (meta["type"] == "meta" && meta["owner"] == OWNER)
+                .then(|| chrono::DateTime::parse_from_rfc3339(text(&meta, "created")).ok())
+                .flatten()
+        };
+        let mut left = Vec::new();
+        for project in std::fs::read_dir(crate::edith_home().join("projects")).into_iter().flatten().flatten() {
+            for path in files_in(&project.path().join("sessions")) {
+                let id = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                if !id.eq_ignore_ascii_case(&current)
+                    && let Some(at) = opened(&path)
+                {
+                    left.push((at, id, path));
+                }
+            }
+        }
+        let first = if left.is_empty() { None } else { first_recorded() };
+        // 名下是后来改过的，照最后写的算
+        left.retain(|(at, _, path)| {
+            first.is_some_and(|first| *at < first) && crate::read_session(path).is_some_and(|stored| stored.owner == OWNER)
+        });
+        left.into_iter().map(|(_, id, path)| (id, path)).collect()
+    }
+
+    fn remove_left_by_clearing() {
+        let left = left_by_clearing();
+        if left.is_empty() {
+            return;
+        }
+        crate::serve_log("assistant", &format!("以前清空时留下的 {} 段，删掉", left.len()));
+        for (id, path) in left {
+            remove_left(&id, &path);
+            crate::META.forget(&id);
+        }
+    }
+
     /// 助手会话（没有就在默认工作目录建一段）：(那里的大脑, 会话 id)
     pub fn session() -> Result<(std::sync::Arc<crate::Brain>, String), String> {
         let _one = OPENING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -40479,6 +40537,7 @@ mod assistant {
         drop(approvals());
         crate::channels::apply();
         let before = crate::read_json_file(&working_file());
+        std::thread::spawn(remove_left_by_clearing);
         std::thread::spawn(carry_on);
         std::thread::spawn(move || {
             tell_leftovers(before);

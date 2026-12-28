@@ -505,7 +505,7 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
     （EDITH 已连着的 MCP 服务配置改了，调用时按新配置重连）。通道积压过 4 MB 叫它先别读那头，发完了再接着；桥连着时不让它当闲着停掉。
     客户端都走了 1 分钟后断桥、去掉 MCP 服务；桥断了 3 秒后重连，起不来 30 秒后再试。
   - 日志在 `~/.edith/friday/assistant/journal/<日期>.jsonl`（只追加，同一个 id 后写的算），设置在 `settings.json`；`assistant.history` 按页取，`assistant.clear`
-    清空：正在回的、派出去的先停下，旧的那段连存档整段删掉（大脑没在跑就直接删文件），下一句开新的一段。开着助手时常驻那份不闲退；`activity.subscribe` 的快照报 `assistant: true`（客户端的助手对这台的会话只上状态板）。
+    清空：正在回的、派出去的先停下，旧的那段连存档整段删掉（大脑没在跑就直接删文件），下一句开新的一段。以前的版本清空时只删日志，旧的那段留在盘上：常驻那份起来时收掉（名下是助手、不是现在这段、比日志第一条还早开的；日志有一行读不懂、不知道现在是哪段时一段也不删）。开着助手时常驻那份不闲退；`activity.subscribe` 的快照报 `assistant: true`（客户端的助手对这台的会话只上状态板）。
   - 助手派出去的子智能体：`assistant.subscribe` 的回答带 `crew: true` 就是会说（以前的没有这一项）。要看的客户端发 `assistant.agents {watch: true}`，
     先收到一份 `assistant.agents {agents}`（样子同大脑的 `agents.list`，没做完的都在，做完的只给最近 30 个），之后每一步一条
     `assistant.agent {type: "agent" | "agent.event", at, data}`；大脑重新连上、清空后整份再发一次。不看了发 `watch: false`，断开、`assistant.unsubscribe`

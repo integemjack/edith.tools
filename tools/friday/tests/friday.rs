@@ -247,6 +247,10 @@ fn append(home: &Path, session: &str, messages: &[Value]) {
     }
 }
 
+fn append_line(path: &Path, line: &str) {
+    writeln!(std::fs::OpenOptions::new().append(true).open(path).unwrap(), "{line}").unwrap();
+}
+
 fn push(link: &mut Link, session: &str, turn: &str, kind: &str, data: Value) {
     link.send(json!({ "jsonrpc": "2.0", "method": "event", "params": { "session": session, "turn": turn, "type": kind, "data": data } }));
 }
@@ -6919,6 +6923,84 @@ fn clearing_leaves_nothing_behind() {
         || [session.clone(), session.with_extension("going"), team.clone()].into_iter().filter(|path| path.exists()).collect::<Vec<_>>();
     assert!(wait_until(10, || left().is_empty()), "{:?}", left());
     assert_eq!(entries(&mut rig).1, 0);
+}
+
+/// 以前的版本清空只删日志，旧的那段留在盘上：起来时收掉。后来才开的、不是助手的都不动；日志读不全、不知道现在是哪段时一段也不删
+#[test]
+fn what_old_clearing_left_is_removed() {
+    let mut rig = Rig::new("friday-left-by-clearing");
+    rig.say("在吗", "a1");
+    rig.push("a1", "done", json!({ "answer": "在。", "stopped": false, "error": null }));
+    rig.says("没说", |entry| whole(entry, "在。"));
+    let sessions = sessions_dir(&rig.home);
+    let kept = rig.home.join("friday/assistant");
+    let idle = rig.home.join("idle");
+    std::fs::create_dir_all(&idle).unwrap();
+    let write = |name: &str, cwd: &std::path::Path, owner: &str, created: &str| {
+        let meta = json!({ "type": "meta", "id": name, "cwd": cwd, "owner": owner, "created": created });
+        let said = json!({ "type": "message", "message": { "role": "user", "content": "以前说的" } });
+        std::fs::write(sessions.join(format!("{name}.jsonl")), format!("{meta}\n{said}\n")).unwrap();
+    };
+    let there = |name: &str| sessions.join(format!("{name}.jsonl")).exists();
+    let past = "2026-12-20T10:00:00+08:00";
+    // 常驻那份重新起来、连上大脑
+    let again = |rig: &mut Rig| {
+        rig.restart();
+        std::thread::sleep(Duration::from_secs(1));
+        let asking = rig.client.send("assistant.subscribe", json!({ "count": 1 }));
+        let idle = json!({ "id": rig.session, "working": false });
+        rig.met(idle);
+        rig.client.reply(asking);
+    };
+
+    // 清空剩下的：一段的目录里没有大脑，一段的有
+    write("left-idle", &idle, "#assistant", past);
+    write("left-busy", &rig.work, "#assistant", past);
+    let project = sessions.parent().unwrap().to_path_buf();
+    for (dir, file) in [("agents/left-idle/going", "k1"), ("changes/left-idle", "a.txt"), ("reads", "left-idle.json")] {
+        std::fs::create_dir_all(project.join(dir)).unwrap();
+        std::fs::write(project.join(dir).join(file), "{}").unwrap();
+    }
+    std::fs::write(sessions.join("left-idle.going"), "{}").unwrap();
+    // 不是的：清空以后才开的、用户的、藏起来的另一支、后来改成用户的、读不懂的
+    let mine = ["later", "user", "branch", "given", "broken"];
+    write("later", &idle, "#assistant", "2099-01-01T10:00:00+08:00");
+    write("user", &idle, "", past);
+    write("branch", &idle, "#branch", past);
+    write("given", &idle, "#assistant", past);
+    append_line(&sessions.join("given.jsonl"), &json!({ "type": "meta", "owner": "" }).to_string());
+    std::fs::write(sessions.join("broken.jsonl"), "{\"type\":\"meta\",\"owner\":\"#assis").unwrap();
+    again(&mut rig);
+    let asked = rig.resident.wait_for(20, |message| message["method"] == "sessions.remove").expect("没叫大脑删");
+    assert_eq!(asked["params"], json!({ "id": "left-busy" }));
+    std::fs::remove_file(sessions.join("left-busy.jsonl")).unwrap();
+    reply(&mut rig.resident, &asked, json!({ "removed": true, "kids": [] }));
+    let rest = ["sessions/left-idle.jsonl", "sessions/left-idle.going", "agents/left-idle", "changes/left-idle", "reads/left-idle.json"];
+    let rest = || rest.iter().filter(|path| project.join(path).exists()).collect::<Vec<_>>();
+    assert!(wait_until(10, || rest().is_empty()), "{:?}", rest());
+    let current = rig.session.clone();
+    assert!(mine.iter().chain([&current.as_str(), &SESSION]).all(|name| there(name)));
+    // 说过的还在，接着是这一段
+    assert_eq!(rig.page().1.len(), 1);
+
+    // 日志里有一行读不懂、不知道现在是哪段：不动
+    write("left-again", &idle, "#assistant", past);
+    let day = std::fs::read_dir(kept.join("journal")).unwrap().flatten().next().unwrap().path();
+    let journal = std::fs::read(&day).unwrap();
+    append_line(&day, "{\"at\":\"2026-");
+    again(&mut rig);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(there("left-again"));
+    std::fs::write(&day, &journal).unwrap();
+    let state = std::fs::read(kept.join("state.json")).unwrap();
+    std::fs::write(kept.join("state.json"), "{}").unwrap();
+    again(&mut rig);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(there("left-again") && there(&current));
+    std::fs::write(kept.join("state.json"), &state).unwrap();
+    again(&mut rig);
+    assert!(wait_until(10, || !there("left-again")));
+    assert!(mine.iter().chain([&current.as_str(), &SESSION]).all(|name| there(name)));
 }
 
 /// 它派子智能体去做的：做完交回，说的那句回到叫它做的那个聊天里，不是只写在助手页上
