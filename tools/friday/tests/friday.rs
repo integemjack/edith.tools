@@ -4747,6 +4747,88 @@ fn starts_after_a_reboot() {
     assert_eq!(std::fs::read_to_string(&table).unwrap(), "0 3 * * * backup\n");
 }
 
+/// 问来的整份后面紧跟着说「做完了」「轮到它了」：先用那份再听后面的，不能拿旧的把新的盖掉
+#[test]
+fn what_is_told_right_after_the_list_wins() {
+    let home = scratch("friday-after-list");
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    write_session(&home, &work);
+    let brain = FakeBrain::new();
+    register(&home, &brain, &work);
+    let upper = SESSION.to_uppercase();
+    let done = json!({ "answer": "好了", "stopped": false, "error": null });
+    let queued = |turn: &str| json!([{ "id": SESSION, "cwd": work.to_string_lossy(), "queue": [{ "turn": turn, "text": "排着的" }] }]);
+    // 还有几段很长的也在干：接上时一段段读存档要一会儿
+    let long: Vec<String> = (0..3).map(|n| format!("5e1f0000-0000-4000-8000-00000000000{n}")).collect();
+    for id in &long {
+        let meta = json!({ "type": "meta", "id": id, "cwd": work.to_string_lossy(), "created": "2026-10-24T09:00:00+08:00" });
+        std::fs::write(sessions_dir(&home).join(format!("{id}.jsonl")), format!("{meta}\n")).unwrap();
+        append(
+            &home,
+            id,
+            &[json!({ "role": "user", "content": "读日志" }), json!({ "role": "assistant", "content": "长".repeat(1 << 20) })],
+        );
+    }
+    let mut wrong = Vec::new();
+    // 机器忙时后面的处理得慢：等到对为止，盖反了的等不到
+    let mut check = |client: &mut Client, when: String| {
+        let since = Instant::now();
+        loop {
+            let opened = client.request("conversation.subscribe", json!({ "id": upper }));
+            client.backlog.extend(client.messages.try_iter());
+            let runner =
+                client.backlog.iter().rfind(|message| message["method"] == "runner").map_or(Value::Null, |last| last["params"].clone());
+            let runtime = &opened["runtime"];
+            let state = json!([runtime["generating"], runtime["queue"], runner["generating"], runner["backgroundAgents"]]);
+            if state == json!([false, [], [], []]) {
+                break;
+            }
+            if since.elapsed() > Duration::from_secs(20) {
+                break wrong.push(format!("{when}：{state}"));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    for round in 0..2 {
+        let mut client = Client::start(&home, &work);
+        let hello = client.send("hello", json!({ "protocol": 1 }));
+        let mut link = accept(&brain);
+        let asked = |link: &mut Link, method: &str| link.wait_for(60, |message| message["method"] == method).unwrap();
+        // 刚连上：在干的那一轮、排着的一句、派出去的一个，说完这份就都做完了
+        let list = asked(&mut link, "sessions.list");
+        let mut row = queued("q1");
+        row[0]["working"] = json!(true);
+        row[0]["turn"] = json!({ "id": "t0", "text": "之前发的" });
+        let busy =
+            |id: &String| json!({ "id": id, "cwd": work.to_string_lossy(), "working": true, "turn": { "id": "t9", "text": "读日志" } });
+        reply(&mut link, &list, long.iter().map(busy).chain([row[0].clone()]).collect());
+        push(&mut link, SESSION, "t0", "done", done.clone());
+        push(&mut link, SESSION, "q1", "turn.started", json!({ "text": "排着的", "origin": { "kind": "user" } }));
+        push(&mut link, SESSION, "q1", "done", done.clone());
+        let list = asked(&mut link, "agents.list");
+        let mut agent = json!({ "id": "a1", "name": "查资料", "task": "查", "session": SESSION, "parent": null, "call": "call_0", "slot": 0,
+            "kind": "single", "depth": 1, "state": "running", "steps": 0, "transcript": [] });
+        reply(&mut link, &list, json!([agent]));
+        agent["state"] = json!("done");
+        push(&mut link, SESSION, "t0", "agent", agent);
+        long.iter().for_each(|id| push(&mut link, id, "t9", "done", done.clone()));
+        client.reply(hello);
+        check(&mut client, format!("第 {round} 次，刚连上"));
+        // 连着的时候别的客户端排了一句，问来的整份后面就轮到它了
+        push(&mut link, SESSION, "", "changed", json!({ "what": "list", "by": "desktop" }));
+        let list = asked(&mut link, "sessions.list");
+        reply(&mut link, &list, queued("q2"));
+        push(&mut link, SESSION, "q2", "turn.started", json!({ "text": "排着的", "origin": { "kind": "user" } }));
+        push(&mut link, SESSION, "q2", "done", done.clone());
+        std::thread::sleep(Duration::from_millis(500));
+        check(&mut client, format!("第 {round} 次，别处排的"));
+        // 网关走了再来下一个
+        drop(client);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// 别的客户端（桌面端）改了会话：大脑推 changed，Friday 这边跟着变；Friday 改的（网关自己写进存档、friday.json）说给大脑，别的客户端好跟着变
 #[test]
 fn changes_made_elsewhere_reach_friday_and_back() {

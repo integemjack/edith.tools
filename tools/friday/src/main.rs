@@ -4301,13 +4301,16 @@ fn memory_request(method: &str, params: &Value) -> Reply {
 
 // MARK: - 大脑
 
+/// 回话到了怎么办：在读的那个线程里做
+type Answer = Box<dyn FnOnce(Result<Value, Value>) + Send>;
+
 /// 连着的一个 EDITH 大脑（一个工作目录）
 struct Brain {
     workspace: String,
     /// 什么时候连上的
     since: String,
     writer: Mutex<TcpStream>,
-    pending: Mutex<HashMap<u64, Sender<Result<Value, Value>>>>,
+    pending: Mutex<HashMap<u64, Answer>>,
     next: AtomicU64,
     /// 刚连上、还没拿到各段会话怎样：这当口做完了的（那份说它们还在干活，不作数）
     ended: Mutex<Option<HashSet<String>>>,
@@ -4369,9 +4372,22 @@ impl Brain {
     }
 
     fn ask_once(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, (i64, String)> {
+        self.ask_then(method, params, timeout, |result| result)
+    }
+
+    /// 要的是现在怎样（sessions.list、agents.list）：回话到了当场就用（then），再听它后面说的。
+    /// 拿回来再用，后面那句「做完了」可能先处理了，旧的就盖了新的。then 在读的线程里，不能再问大脑
+    fn ask_then<T: Send + 'static>(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        then: impl FnOnce(Value) -> T + Send + 'static,
+    ) -> Result<T, (i64, String)> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = mpsc::channel();
-        self.pending.lock().unwrap().insert(id, sender);
+        let answer = move |outcome: Result<Value, Value>| drop(sender.send(outcome.map(then)));
+        self.pending.lock().unwrap().insert(id, Box::new(answer));
         if self.gone.load(Ordering::SeqCst) || !self.write(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })) {
             return Err((-32603, "和 EDITH 的连接断了".into()));
         }
@@ -4386,6 +4402,14 @@ impl Brain {
                 Err((-32603, format!("EDITH 等了 {} 秒没回话", timeout.as_secs())))
             }
         }
+    }
+}
+
+/// 一条回话：结果或者错误
+fn outcome(message: &Value) -> Result<Value, Value> {
+    match message.get("error") {
+        Some(error) => Err(error.clone()),
+        None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
     }
 }
 
@@ -4424,13 +4448,9 @@ fn handle_brain_message(brain: &Arc<Brain>, message: Value) {
             brain.write(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("Friday 网关没有 {other}") } }));
         }
         (None, Some(id)) => {
-            let sender = id.as_u64().and_then(|id| brain.pending.lock().unwrap().remove(&id));
-            if let Some(sender) = sender {
-                let outcome = match message.get("error") {
-                    Some(error) => Err(error.clone()),
-                    None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
-                };
-                let _ = sender.send(outcome);
+            let answer = id.as_u64().and_then(|id| brain.pending.lock().unwrap().remove(&id));
+            if let Some(answer) = answer {
+                answer(outcome(&message));
             }
         }
         _ => {}
@@ -4596,10 +4616,11 @@ fn on_changed_elsewhere(brain: &Brain, params: &Value) {
         state.queued.remove(&id);
         state.paused.remove(&id);
         state.agents.retain(|_, agent| agent.session() != id);
-    } else if let Ok(rows) = brain.request("sessions.list", json!({}), Duration::from_secs(10))
-        && let Some(row) = rows.as_array().and_then(|rows| rows.iter().find(|row| row["id"] == json!(id)))
-    {
-        take_queue(row);
+    } else {
+        let ours = id.clone();
+        let _ = brain.ask_then("sessions.list", json!({}), Duration::from_secs(10), move |rows| {
+            rows.as_array().into_iter().flatten().filter(|row| row["id"] == ours.as_str()).for_each(take_queue);
+        });
     }
     changed(&id, true);
 }
@@ -4621,38 +4642,35 @@ fn attach_brain(entry: &Value, wait: Duration) -> Result<Arc<Brain>, String> {
         brain.still_there()?;
         state.brains.entry(brain.workspace.clone()).or_insert(brain).clone()
     };
-    let listed = brain.request("sessions.list", json!({}), Duration::from_secs(10)).unwrap_or_default();
-    let working: Vec<(String, String, String)> = listed
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|session| session["working"] == true && session.get("owner").is_none())
-        .map(|session| {
+    let at_work = |listed: Value| {
+        let rows = || listed.as_array().into_iter().flatten();
+        let mut working = HashSet::new();
+        for row in rows().filter(|row| row["working"] == true && row.get("owner").is_none()) {
             let field = |value: &Value| value.as_str().unwrap_or("").to_string();
-            (field(&session["id"]), field(&session["turn"]["id"]), field(&session["turn"]["text"]))
-        })
-        .collect();
-    for (id, turn, text) in &working {
-        let fresh = Live::start(id, turn, text);
-        let mut state = STATE.lock().unwrap();
-        state.live.entry(id.clone()).or_insert(fresh);
-        state.generating.insert(id.clone());
-    }
-    for session in listed.as_array().into_iter().flatten() {
-        take_queue(session);
-    }
+            let id = field(&row["id"]);
+            let fresh = Live::start(&id, &field(&row["turn"]["id"]), &field(&row["turn"]["text"]));
+            let mut state = STATE.lock().unwrap();
+            state.live.entry(id.clone()).or_insert(fresh);
+            state.generating.insert(id.clone());
+            working.insert(id);
+        }
+        rows().for_each(take_queue);
+        working
+    };
+    let mut touched = brain.ask_then("sessions.list", json!({}), Duration::from_secs(10), at_work).unwrap_or_default();
     // 它的子智能体（在跑的、这个进程里跑过的）：Agent 树、卡片里的运行记录接着显示；旧版的 EDITH 没有 agents.list
-    let agents = brain.request("agents.list", json!({}), Duration::from_secs(10)).unwrap_or_default();
-    let mut touched: HashSet<String> = working.iter().map(|(id, ..)| id.clone()).collect();
-    {
+    let sent_out = |agents: Value| {
         let mut state = STATE.lock().unwrap();
+        let mut owners = HashSet::new();
         for record in agents.as_array().into_iter().flatten() {
             let view = AgentView::from_record(record.clone());
-            touched.insert(view.session().to_string());
+            owners.insert(view.session().to_string());
             state.team_dirty.insert(view.session().to_string());
             state.agents.insert(view.id().to_string(), view);
         }
-    }
+        owners
+    };
+    touched.extend(brain.ask_then("agents.list", json!({}), Duration::from_secs(10), sent_out).unwrap_or_default());
     for id in &touched {
         changed(id, true);
     }
@@ -6969,11 +6987,9 @@ fn serve_brain_message(brain: &Arc<Brain>, message: Value, ready: &mut Option<Se
             brain.write(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("Friday 没有 {other}") } }));
         }
         (None, Some(id)) => {
-            if let Some(sender) = id.as_u64().and_then(|id| brain.pending.lock().unwrap().remove(&id)) {
-                let _ = sender.send(match message.get("error") {
-                    Some(error) => Err(error.clone()),
-                    None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
-                });
+            let answer = id.as_u64().and_then(|id| brain.pending.lock().unwrap().remove(&id));
+            if let Some(answer) = answer {
+                answer(outcome(&message));
             }
         }
         _ => {}
@@ -7670,11 +7686,9 @@ fn on_hub_message(hub: &Arc<Brain>, message: Value) {
         Some(_) => {}
         None => {
             let id = message.get("id").and_then(Value::as_u64);
-            if let Some(sender) = id.and_then(|id| hub.pending.lock().unwrap().remove(&id)) {
-                let _ = sender.send(match message.get("error") {
-                    Some(error) => Err(error.clone()),
-                    None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
-                });
+            let answer = id.and_then(|id| hub.pending.lock().unwrap().remove(&id));
+            if let Some(answer) = answer {
+                answer(outcome(&message));
             }
         }
     }
