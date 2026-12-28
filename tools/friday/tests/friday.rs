@@ -1938,6 +1938,45 @@ fn a_shell_of_ones_own_keeps_the_forwarded_keys() {
     assert_eq!(ask(&mut second), home.join("two"));
 }
 
+/// 没看着的终端里在跑的，发一个 Ctrl+C 就停、终端留着：后台程序是在不理 Ctrl+C 的地方起的（脚本里放到后台的，
+/// Windows 上单独成组的）也一样
+#[test]
+fn a_command_stops_when_told_to() {
+    use base64::Engine;
+    let home = scratch("friday-own-stop");
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    write_session(&home, &work);
+    #[cfg(unix)]
+    let was = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+    let mut client = Client::start_with(&home, &work, &[("EDITH_FRIDAY_HUB", "nobrains"), ("SHELL", "/bin/sh")]);
+    client.request("hello", json!({ "protocol": 1, "features": ["shells"] }));
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGINT, was)
+    };
+    let open = client_open(&mut client, "甲", &work);
+    assert!(open.get("error").is_none(), "{open}");
+    let write = |client: &mut Client, text: &str| {
+        let data = base64::engine::general_purpose::STANDARD.encode(text);
+        client.request("term.write", json!({ "id": "甲", "data": data }));
+    };
+    let (line, name) = if cfg!(windows) { ("ping -n 300 127.0.0.1 > $null\r", "ping") } else { ("sleep 300\n", "sleep 300") };
+    // Windows 上 PowerShell 起得慢
+    let wait = if cfg!(windows) { 60 } else { 20 };
+    let is = |params: &Value, busy: bool| {
+        let one = &params["terminals"][0];
+        one["busy"] == busy && one["doing"].as_str().is_some_and(|doing| doing.starts_with(name))
+    };
+    write(&mut client, line);
+    client.request("term.detach", json!({ "id": "甲" }));
+    client.event_within(wait, "terminals", |params| is(params, true));
+    write(&mut client, "\x03");
+    let stopped = client.event_within(wait, "terminals", |params| is(params, false));
+    let stopped = &stopped["params"]["terminals"][0];
+    assert!(stopped["running"] == true && stopped["watched"] == false, "{stopped}");
+}
+
 fn client_open(client: &mut Client, id: &str, work: &Path) -> Value {
     let open = client.send("term.open", json!({ "id": id, "cols": 80, "rows": 24, "workingDirectory": work.to_string_lossy() }));
     client.reply(open)

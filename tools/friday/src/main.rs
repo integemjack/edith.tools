@@ -18004,6 +18004,30 @@ mod storage {
         write_pointer(&root(), None, None)
     }
 
+    /// 搬过去的这些真写到盘上。不用 sync()：它等这台机器所有的盘，有一个不回应就永远不返回
+    #[cfg(unix)]
+    fn land<'a>(to: &Path, files: impl Iterator<Item = &'a String>) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        for file in files {
+            let path = to.join(file);
+            // 链接没有要写的；打不开的（刚被删了）不管
+            let Some(file) = path.symlink_metadata().ok().filter(|meta| meta.is_file()).and_then(|_| std::fs::File::open(&path).ok())
+            else {
+                continue;
+            };
+            if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
+                let error = std::io::Error::last_os_error();
+                // 有的网络盘没有这个，不算出错
+                if [libc::EIO, libc::ENOSPC, libc::EDQUOT].contains(&error.raw_os_error().unwrap_or(0)) {
+                    return Err(error);
+                }
+            }
+        }
+        // 盘自己的缓存也写完（macOS 的 fsync 不管它）
+        let _ = std::fs::File::open(to.join(HALF)).and_then(|file| file.sync_all());
+        Ok(())
+    }
+
     /// 重启时搬（网关停掉常驻那份和大脑以后调）：复制 → 核对 → 改 storage.json → 删掉旧的。失败回原因（待办取消，已复制的删掉，还用原来的）
     pub fn perform_pending() -> Result<(), String> {
         let Some(target) = pending() else { return Ok(()) };
@@ -18077,9 +18101,9 @@ mod storage {
         }
         // 真写到盘上了再删旧的：刚搬完就拔盘也不丢
         #[cfg(unix)]
-        unsafe {
-            libc::sync()
-        };
+        if let Err(error) = land(&to, copied.keys()) {
+            return fail(&copied, format!("写不到 {} 的盘上：{error}", native(&to)));
+        }
         // 模型跟着位置走（没选模型文件夹）：原来 <旧根>/friday/models 在根里，复制过去了；原来在默认缓存的留着照样认（设置里能「搬过来」）
         if let Err(error) = write_pointer(&target, None, None) {
             return fail(&copied, error);
@@ -49689,6 +49713,10 @@ mod pty {
                 if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
+                // 起后台程序的那边不理会的（脚本里放到后台的不理 Ctrl+C，nohup 的不理挂断）别传下去：里面的命令会停不掉
+                for signal in [libc::SIGINT, libc::SIGQUIT, libc::SIGHUP, libc::SIGTERM, libc::SIGCHLD, libc::SIGALRM] {
+                    libc::signal(signal, libc::SIG_DFL);
+                }
                 Ok(())
             });
         }
@@ -49840,6 +49868,7 @@ mod pty {
                 startup: *mut STARTUPINFOEXW,
                 information: *mut PROCESS_INFORMATION,
             ) -> i32;
+            pub fn SetConsoleCtrlHandler(handler: *const c_void, add: i32) -> i32;
             pub fn CloseHandle(handle: HANDLE) -> i32;
             pub fn WaitForSingleObject(handle: HANDLE, milliseconds: u32) -> u32;
             pub fn GetExitCodeProcess(handle: HANDLE, code: *mut u32) -> i32;
@@ -49946,6 +49975,8 @@ mod pty {
             let mut line = wide(&line);
             let directory = wide(cwd.as_os_str());
             let mut information: PROCESS_INFORMATION = std::mem::zeroed();
+            // 单独成组起的（常驻的那份就是）不理会 Ctrl+C，还会传下去：里面的命令会停不掉
+            SetConsoleCtrlHandler(null(), 0);
             let created = CreateProcessW(
                 null(),
                 line.as_mut_ptr(),
