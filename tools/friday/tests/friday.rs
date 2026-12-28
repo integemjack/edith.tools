@@ -5335,6 +5335,33 @@ fn channel_replies_show_on_the_assistant_page() {
     assert_eq!(kept["data"]["delivery"][&id]["ok"], false, "{kept}");
 }
 
+/// 刚握完手就断的：不能一直当它连着，过一会儿再连
+#[test]
+fn a_brain_dropped_right_after_the_handshake_is_joined_again() {
+    let home = scratch("friday-dropped-early");
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    std::fs::write(home.join("config.json"), "{}").unwrap();
+    let brain = FakeBrain::new();
+    register(&home, &brain, &work);
+    let mut client = Client::start_with(&home, &work, &[("EDITH_FRIDAY_HUB_IDLE", "60")]);
+    client.send("hello", json!({ "protocol": 1 }));
+    let mut dropped = std::collections::BTreeMap::new();
+    let mut joined = Vec::new();
+    while joined.len() < 2 {
+        let mut link = brain.accept(20).unwrap_or_else(|| panic!("没再连：断过 {dropped:?}，连上了 {}", joined.len()));
+        let name = link.handshake(json!({ "name": "EDITH", "version": "test" }))["name"].as_str().unwrap().to_string();
+        let times = dropped.entry(name).or_insert(0);
+        *times += 1;
+        if *times <= 2 {
+            continue;
+        }
+        let list = link.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
+        reply(&mut link, &list, json!([]));
+        joined.push(link);
+    }
+}
+
 /// 助手在一台假的大脑上、接着假的聊天工具
 struct Rig {
     home: PathBuf,
@@ -5377,11 +5404,12 @@ impl Rig {
         ];
         let mut client = Client::start_with(&home, &work, &env);
         let hello = client.send("hello", json!({ "protocol": 1 }));
-        let mut resident = None;
-        for _ in 0..2 {
+        let (mut gateway, mut resident) = (false, None);
+        while !gateway || resident.is_none() {
             let mut link = brain.accept(60).expect("少了一条连接");
             let name = link.handshake(json!({ "name": "EDITH", "version": "test" }))["name"].clone();
-            let list = link.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
+            // 机器很慢时排在后面的等握手等过了 3 秒，它挂断再连一条：认后来的那条
+            let Some(list) = link.wait_for(60, |message| message["method"] == "sessions.list") else { continue };
             reply(&mut link, &list, json!([]));
             if name == "friday" {
                 resident = Some(link);
@@ -5389,6 +5417,7 @@ impl Rig {
                 let agents = link.wait_for(60, |message| message["method"] == "agents.list").unwrap();
                 reply(&mut link, &agents, json!([]));
                 std::mem::forget(link);
+                gateway = true;
             }
         }
         assert!(client.reply(hello).get("error").is_none());
@@ -6670,6 +6699,62 @@ fn what_it_wants_is_dropped_with_the_brain() {
 }
 
 /// 它派子智能体去做的：做完交回，说的那句回到叫它做的那个聊天里，不是只写在助手页上
+#[test]
+fn its_page_says_who_is_still_at_it() {
+    let mut rig = Rig::new("friday-helpers");
+    let agent = |id: &str, state: &str, activity: Value| json!({ "id": id, "name": "查磁盘的", "session": "s", "state": state, "started": "2026-12-28T02:00:00Z", "activity": activity });
+    let left = |state: &Value| state["helpers"].as_array().map_or(0, Vec::len);
+    rig.say("看看谁占着磁盘", "a1");
+    rig.push("a1", "agent", agent("k1", "running", Value::Null));
+    rig.push("a1", "agent", agent("k2", "waiting", json!({ "kind": "queued" })));
+    rig.client.event("assistant.state", |state| left(state) == 2 && state["reacting"] == true);
+    // 它自己停下来等的：下一件事来了就不等了，派出去的说的不算
+    let quota = json!({ "kind": "network", "resumeAt": "2026-12-28T02:00:05Z" });
+    rig.push("a1", "notice", json!({ "text": "连不上模型服务", "quota": quota }));
+    rig.push("a1", "notice", json!({ "text": "看到一半了", "agent": "k1" }));
+    let state = rig.client.event("assistant.state", |state| state["rests"].is_object())["params"].clone();
+    assert_eq!((&state["rests"], &rig.page().0["rests"]), (&quota, &quota));
+    rig.push("a1", "notice", json!({ "text": "通了，接着做" }));
+    rig.client.event("assistant.state", |state| state["rests"].is_null());
+    // 自己说完了，它们还在干
+    rig.push("a1", "done", json!({ "answer": "派去看了。", "stopped": false, "error": null, "more": true }));
+    let state = rig.client.event("assistant.state", |state| state["reacting"] == false)["params"].clone();
+    assert_eq!((left(&state), &state["helpers"][0]["started"]), (2, &json!("2026-12-28T02:00:00Z")), "{state}");
+    // 停在那儿等额度的写着等什么；用了个工具这种不用再说一遍
+    let rests = json!({ "kind": "quota", "of": "usage", "resumeAt": "2026-12-28T06:00:00Z" });
+    rig.push("a1", "agent", agent("k1", "running", rests));
+    let state = rig.client.event("assistant.state", |state| state["helpers"][0]["rests"].is_object())["params"].clone();
+    assert_eq!(state["helpers"][0]["rests"], json!({ "kind": "usage", "resumeAt": "2026-12-28T06:00:00Z" }));
+    let asking = rig.client.send("assistant.retry", json!({}));
+    let retry = rig.resident.wait_for(20, |message| message["method"] == "sessions.retry").expect("没叫它再试");
+    assert_eq!(retry["params"]["id"], json!(rig.session));
+    reply(&mut rig.resident, &retry, json!({ "retrying": true }));
+    assert_eq!(rig.client.reply(asking)["result"]["retrying"], true);
+    rig.push("a1", "agent", agent("k2", "done", Value::Null));
+    rig.client.event("assistant.state", |state| left(state) == 1);
+    assert_eq!(left(&rig.page().0), 1);
+
+    // 大脑没了就不算了；新的说它们还在，问一遍是哪几个
+    rig.gone();
+    assert!(wait_until(20, || left(&rig.page().0) == 0));
+    let row = json!({ "id": rig.session, "cwd": common_path(&rig.work), "owner": "#assistant", "working": false, "more": true, "team": 1 });
+    rig.back(row);
+    let asked = rig.resident.wait_for(20, |message| message["method"] == "agents.list").expect("没问是哪几个");
+    assert_eq!(asked["params"]["session"], json!(rig.session));
+    reply(&mut rig.resident, &asked, json!([agent("k1", "running", Value::Null), agent("k2", "done", Value::Null)]));
+    assert!(wait_until(20, || left(&rig.page().0) == 1));
+
+    // 交回了、说完了：没有了
+    rig.push(
+        "b1",
+        "turn.started",
+        json!({ "text": "子 Agent「查磁盘的」（k1）交回结果：\n缓存", "origin": { "kind": "agent", "turns": ["a1"] } }),
+    );
+    rig.finish("b1", "是缓存占着。");
+    rig.says("没说", |entry| whole(entry, "是缓存占着。"));
+    assert!(wait_until(20, || rig.page().0["helpers"].is_null()));
+}
+
 #[test]
 fn what_it_sends_out_comes_back_to_who_asked() {
     let mut rig = Rig::new("friday-sent-out");

@@ -4323,6 +4323,11 @@ impl Brain {
         self.pending.lock().unwrap().clear();
     }
 
+    /// 刚握完手就断了的不能记成连着（断开那边已经摘过了，记下就再没人摘，这个目录从此不再连）。拿着记它的那把锁问
+    fn still_there(&self) -> Result<(), String> {
+        if self.gone.load(Ordering::SeqCst) { Err("刚连上就断了".into()) } else { Ok(()) }
+    }
+
     /// 不要这条了：真的关掉。不关的话，握手只是慢了的大脑等会儿又握上，它那边连着两条，事件跟着来两份
     fn cut(&self) {
         let _ = self.writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
@@ -4610,6 +4615,7 @@ fn attach_brain(entry: &Value, wait: Duration) -> Result<Arc<Brain>, String> {
     hub_attach(entry);
     let brain = {
         let mut state = STATE.lock().unwrap();
+        brain.still_there()?;
         state.brains.entry(brain.workspace.clone()).or_insert(brain).clone()
     };
     let listed = brain.request("sessions.list", json!({}), Duration::from_secs(10)).unwrap_or_default();
@@ -6755,6 +6761,8 @@ fn rest(workspace: &str, session: &str) {
 
 /// 刚连上时问「会话现在怎样」的那个请求
 const CATCH_UP: &str = "catch-up";
+/// 助手派出去的有哪些还没交回（刚连上时问一次）
+const HELPERS: &str = "helpers";
 
 /// 一段会话的事件交给助手（它自己的记下来、发到聊天工具，别人的看动静）和语音
 fn tell_session(session: &str, turn: &str, kind: &str, data: &Value) {
@@ -6811,7 +6819,11 @@ fn serve_brain_message(brain: &Arc<Brain>, message: Value, ready: &mut Option<Se
             loops::settle(&brain.workspace, Some(&working));
             sessions.extend(assistant::orphans());
             assistant::catch_up(&sessions, &brain.since);
+            if let Some(id) = assistant::left_out(&sessions) {
+                brain.write(&json!({ "jsonrpc": "2.0", "id": HELPERS, "method": "agents.list", "params": { "session": id } }));
+            }
         }
+        (None, Some(id)) if id == HELPERS => assistant::helpers(&message["result"]),
         (Some("act"), Some(id)) => {
             let brain = brain.clone();
             std::thread::spawn(move || {
@@ -7022,7 +7034,10 @@ fn serve_attach(entry: &Value, wait: Duration) -> Result<(), String> {
             brain.cut();
             "大脑没握手".to_string()
         })?;
-        SERVED.lock().unwrap().insert(workspace.clone(), brain);
+        let mut served = SERVED.lock().unwrap();
+        brain.still_there()?;
+        served.insert(workspace.clone(), brain);
+        drop(served);
         serve_log("brain", &format!("连上了 {workspace} 的大脑"));
         Ok(())
     })();
@@ -33779,7 +33794,7 @@ mod assistant {
     //! - 会话做到一半停下来问用户（大脑的 question 事件）：同样一张卡片（data.question 带 call），在哪答都行，经 questions.answer 交回去。
 
     use crate::claims::{Facts, Given, Sieve};
-    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
     use std::path::{Path, PathBuf};
     use std::sync::{LazyLock, Mutex};
     use std::time::{Duration, Instant, SystemTime};
@@ -36365,6 +36380,9 @@ mod assistant {
             }
             // 它自己那段不上状态板。没连着的时候来问的补上
             if own {
+                if let Some(rests) = waiting.iter().find(|item| item["type"] == "quota") {
+                    change_rest(&rests["data"]);
+                }
                 for item in waiting.iter().chain(asking.into_iter().flatten()).filter(|item| item["type"] == "approval") {
                     if !approvals().receipts.contains_key(&approval_event(session, &item["data"])) {
                         on_event(session, text(&one["turn"], "id"), "approval", &item["data"]);
@@ -37725,6 +37743,8 @@ mod assistant {
 
     /// 助手会话所在的大脑断开了：正在回的、排着的接着回；接不了的（关着、断了好几回）照出错收尾
     pub fn brain_gone() {
+        change_helpers(BTreeMap::clear);
+        change_rest(&Value::Null);
         if MENDING.lock().unwrap().as_ref().is_some_and(|left| left.next.is_empty() && !left.alive) {
             return; // 正在接，mend 自己会再试
         }
@@ -38103,6 +38123,74 @@ mod assistant {
     }
 
     static OUT: Mutex<Vec<Away>> = Mutex::new(Vec::new());
+
+    /// 还没交回的几个（子智能体的 id → 给助手页看的）：几时开始的，停在那儿的在等什么
+    static HELPERS: Mutex<BTreeMap<String, Value>> = Mutex::new(BTreeMap::new());
+
+    /// 它自己正在回的这一轮停在那儿等什么（额度、网络、模型服务）
+    static RESTS: Mutex<Option<Value>> = Mutex::new(None);
+
+    /// 停下来等的时候大脑说一声（notice 带 quota），它自己的下一件事来了就不等了。派出去的、命令的进度说明不算
+    fn note_rest(kind: &str, data: &Value) {
+        let own = data["agent"].is_null() && data["call"].is_null();
+        if own && matches!(kind, "turn.started" | "input" | "text" | "tool" | "result" | "stats" | "notice" | "done") {
+            change_rest(&data["quota"]);
+        }
+    }
+
+    fn change_rest(quota: &Value) {
+        let rests = quota.is_object().then(|| json!({ "kind": quota["kind"], "resumeAt": quota["resumeAt"] }));
+        let changed = {
+            let mut now = RESTS.lock().unwrap();
+            let changed = *now != rests;
+            *now = rests;
+            changed
+        };
+        if changed {
+            reacting_changed();
+        }
+    }
+
+    /// 大脑报的一个子智能体，还没交回的
+    fn helper(data: &Value) -> Option<Value> {
+        let activity = &data["activity"];
+        matches!(text(data, "state"), "running" | "waiting").then(|| {
+            let mut one = json!({ "started": data["started"] });
+            if activity["kind"] == "quota" {
+                one["rests"] = json!({ "kind": activity["of"], "resumeAt": activity["resumeAt"] });
+            }
+            one
+        })
+    }
+
+    /// 它们每用一个工具也报一次，没变的不推
+    fn change_helpers(change: impl FnOnce(&mut BTreeMap<String, Value>)) {
+        let changed = {
+            let mut all = HELPERS.lock().unwrap();
+            let before = all.clone();
+            change(&mut all);
+            *all != before
+        };
+        if changed {
+            reacting_changed();
+        }
+    }
+
+    /// 刚连上的大脑说它那段还有派出去的：是哪段（去问一遍是哪几个）。没有的，之前记着的不算了
+    pub fn left_out(sessions: &[Value]) -> Option<String> {
+        let own = session_id()?;
+        let row = sessions.iter().find(|one| text(one, "id") == own)?;
+        if row["team"].as_u64().is_some_and(|out| out > 0) {
+            return Some(own);
+        }
+        change_helpers(BTreeMap::clear);
+        None
+    }
+
+    pub fn helpers(all: &Value) {
+        let all = all.as_array().into_iter().flatten().filter_map(|one| Some((text(one, "id").to_string(), helper(one)?))).collect();
+        change_helpers(|now| *now = all);
+    }
     /// 叫它接着派的那句的开头
     const RESENDS: &str = "（这句不是用户说的，是 EDITH 说的：";
 
@@ -38542,6 +38630,7 @@ mod assistant {
     }
 
     fn on_own_event(turn: &str, kind: &str, data: &Value) {
+        note_rest(kind, data);
         match kind {
             "turn.started" => {
                 let (words, origin) = (text(data, "text"), &data["origin"]);
@@ -38586,6 +38675,11 @@ mod assistant {
                 }
             }
             "agent" => {
+                let id = text(data, "id").to_string();
+                change_helpers(|all| match helper(data) {
+                    Some(one) => drop(all.insert(id, one)),
+                    None => drop(all.remove(&id)),
+                });
                 let sent = {
                     let mut reply = REPLY.lock().unwrap();
                     reply.turn == turn && !reply.source.is_empty() && !std::mem::replace(&mut reply.sent, true)
@@ -38595,7 +38689,10 @@ mod assistant {
                 }
             }
             // 派出去的都停下了
-            "rest" => change_out(Vec::clear),
+            "rest" => {
+                change_out(Vec::clear);
+                change_helpers(BTreeMap::clear);
+            }
             "text" => {
                 let piece = text(data, "text").to_string();
                 let snapshot = {
@@ -38710,6 +38807,7 @@ mod assistant {
                 if data["more"] != json!(true) && data["stopped"] != json!(true) {
                     // 派出去的都交回了、说完了
                     change_out(Vec::clear);
+                    change_helpers(BTreeMap::clear);
                 } else if left.sent && !left.halted {
                     let turns = left.turns.into_iter().chain([turn.to_string()]).collect();
                     let to = [(source.clone(), left.chat)].into_iter().chain(elsewhere.clone()).collect();
@@ -39558,6 +39656,14 @@ mod assistant {
             if let Some(doing) = &reply.doing {
                 state["doing"] = doing.clone();
             }
+            if let Some(rests) = &*RESTS.lock().unwrap() {
+                state["rests"] = rests.clone();
+            }
+        }
+        // 派出去还没交回的：自己说完了，它们还在干
+        let helpers: Vec<Value> = HELPERS.lock().unwrap().values().cloned().collect();
+        if !helpers.is_empty() {
+            state["helpers"] = json!(helpers);
         }
         state
     }
@@ -40046,6 +40152,11 @@ mod assistant {
                 }
                 Ok(json!({}))
             }
+            // 停在那儿等额度、等网的（它自己的、派出去的）现在就再试
+            "assistant.retry" => {
+                let (brain, id) = session().map_err(|error| (-32000, error))?;
+                brain.request("sessions.retry", json!({ "id": id }), Duration::from_secs(10)).map_err(|error| (-32000, error))
+            }
             "assistant.settings.update" => {
                 let Some(changes) = params.as_object() else { return Err(invalid("参数要是对象")) };
                 let was = enabled();
@@ -40087,6 +40198,8 @@ mod assistant {
                 *MENDING.lock().unwrap() = None;
                 let _ = std::fs::remove_file(reply_file());
                 change_out(Vec::clear);
+                change_helpers(BTreeMap::clear);
+                change_rest(&Value::Null);
                 crate::notify_all_clients("assistant.reset", json!({}));
                 Ok(json!({}))
             }
