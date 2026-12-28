@@ -7167,7 +7167,7 @@ fn serve_request(client: &str, method: &str, params: &Value) -> Reply {
                     let bytes = base64::engine::general_purpose::STANDARD
                         .decode(data)
                         .map_err(|error| invalid(format!("data 不是 base64：{error}")))?;
-                    pty::write(id, &bytes)
+                    pty::write(id, &bytes, client)
                 }
                 "terminals.resize" => pty::resize(id, size("cols", 80), size("rows", 24)),
                 _ => pty::close(id),
@@ -49137,6 +49137,8 @@ mod pty {
         /// 最近那条跑得久的命令；这样（在跑、跑完了）是从什么时候起的
         name: String,
         since: String,
+        /// 没打开它的人从外面停的（客户端左边列着的那一行）：完了不用再看
+        stopped: bool,
     }
 
     impl Job {
@@ -49149,7 +49151,7 @@ mod pty {
             if turned {
                 (self.busy, self.turned, self.since) = (front.is_some(), 0, crate::iso(std::time::SystemTime::now()));
                 if self.busy {
-                    (self.vague, self.name) = (true, String::new());
+                    (self.vague, self.stopped, self.name) = (true, false, String::new());
                 }
             }
             // 循环里一条接一条的不跟着换名字；接着跑的下一条站住了才换
@@ -49281,6 +49283,11 @@ mod pty {
             watchers.remove(watcher) && watchers.is_empty() && self.session.is_empty()
         }
 
+        /// 有没看过的
+        fn unseen(&self, job: &Job) -> bool {
+            self.unseen.load(Ordering::Relaxed) && (job.busy || !job.stopped)
+        }
+
         fn info(&self) -> Value {
             let (cols, rows) = *self.size.lock().unwrap();
             let mut info = json!({
@@ -49290,7 +49297,10 @@ mod pty {
             });
             if self.session.is_empty() {
                 let job = self.job.lock().unwrap();
-                (info["busy"], info["unseen"]) = (json!(job.busy), json!(self.unseen.load(Ordering::Relaxed)));
+                (info["busy"], info["unseen"]) = (json!(job.busy), json!(self.unseen(&job)));
+                if job.stopped && !job.busy {
+                    info["stopped"] = json!(true);
+                }
                 if !job.name.is_empty() {
                     (info["doing"], info["since"]) = (json!(job.name), json!(job.since));
                 }
@@ -49356,7 +49366,7 @@ mod pty {
         let works = |terminal: &&Arc<Terminal>| {
             let running = terminal.running.load(Ordering::Relaxed);
             let own = terminal.session.is_empty();
-            running && (terminal.command.is_some() || own && (terminal.pty.busy() || terminal.unseen.load(Ordering::Relaxed)))
+            running && (terminal.command.is_some() || own && (terminal.pty.busy() || terminal.unseen(&terminal.job.lock().unwrap())))
         };
         TERMINALS.lock().unwrap().values().filter(works).count()
     }
@@ -49625,8 +49635,14 @@ mod pty {
         }
     }
 
-    pub fn write(id: &str, data: &[u8]) -> Result<Value, String> {
-        find(id)?.pty.write(data).map_err(|error| format!("写不进终端：{error}"))?;
+    pub fn write(id: &str, data: &[u8], client: &str) -> Result<Value, String> {
+        let terminal = find(id)?;
+        // 看着它的按 Ctrl+C 不算：里面的程序可能拿它做别的（REPL 里是不要这一行）
+        if data == b"\x03" && !terminal.watchers.lock().unwrap().contains(client) {
+            let mut job = terminal.job.lock().unwrap();
+            job.stopped = job.busy;
+        }
+        terminal.pty.write(data).map_err(|error| format!("写不进终端：{error}"))?;
         Ok(json!({}))
     }
 

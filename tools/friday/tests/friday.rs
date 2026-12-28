@@ -1939,7 +1939,7 @@ fn a_shell_of_ones_own_keeps_the_forwarded_keys() {
 }
 
 /// 没看着的终端里在跑的，发一个 Ctrl+C 就停、终端留着：后台程序是在不理 Ctrl+C 的地方起的（脚本里放到后台的，
-/// Windows 上单独成组的）也一样
+/// Windows 上单独成组的）也一样。停掉的不算没看过
 #[test]
 fn a_command_stops_when_told_to() {
     use base64::Engine;
@@ -1973,8 +1973,26 @@ fn a_command_stops_when_told_to() {
     client.event_within(wait, "terminals", |params| is(params, true));
     write(&mut client, "\x03");
     let stopped = client.event_within(wait, "terminals", |params| is(params, false));
-    let stopped = &stopped["params"]["terminals"][0];
+    let stopped = stopped["params"]["terminals"][0].clone();
     assert!(stopped["running"] == true && stopped["watched"] == false, "{stopped}");
+    // 自己停的，不用再看
+    assert_eq!((&stopped["unseen"], &stopped["stopped"]), (&json!(false), &json!(true)), "{stopped}");
+    // 又跑起一条，自己跑完的：没看过
+    write(&mut client, if cfg!(windows) { "ping -n 6 127.0.0.1 > $null\r" } else { "sleep 5\n" });
+    let since = |params: &Value| params["terminals"][0]["since"].clone();
+    let own = |params: &Value| since(params).is_string() && since(params) != stopped["since"];
+    client.event_within(wait, "terminals", |params| own(params) && params["terminals"][0]["busy"] == true);
+    let over = client.event_within(wait, "terminals", |params| own(params) && params["terminals"][0]["busy"] == false);
+    let over = over["params"]["terminals"][0].clone();
+    assert_eq!((&over["unseen"], &over["stopped"]), (&json!(true), &Value::Null), "{over}");
+    // 看着它的时候按 Ctrl+C，不算从外面停的
+    client.request("term.attach", json!({ "id": "甲" }));
+    write(&mut client, line);
+    let again = |params: &Value| own(params) && since(params) != over["since"];
+    client.event_within(wait, "terminals", |params| again(params) && is(params, true));
+    write(&mut client, "\x03");
+    let cut = client.event_within(wait, "terminals", |params| again(params) && is(params, false));
+    assert_eq!(cut["params"]["terminals"][0]["stopped"], Value::Null, "{cut}");
 }
 
 fn client_open(client: &mut Client, id: &str, work: &Path) -> Value {
