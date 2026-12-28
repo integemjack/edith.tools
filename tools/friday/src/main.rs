@@ -40380,10 +40380,14 @@ mod assistant {
                 }
                 Ok(json!({}))
             }
-            // 停在那儿等额度、等网的（它自己的、派出去的）现在就再试
+            // 停在那儿等额度、等网的（它自己的、派出去的）现在就再试；给了 agent 只叫派出去的那一个
             "assistant.retry" => {
                 let (brain, id) = session().map_err(|error| (-32000, error))?;
-                brain.request("sessions.retry", json!({ "id": id }), Duration::from_secs(10)).map_err(|error| (-32000, error))
+                let mut which = json!({ "id": id });
+                if params["agent"].is_string() {
+                    which["agent"] = params["agent"].clone();
+                }
+                brain.request("sessions.retry", which, Duration::from_secs(10)).map_err(|error| (-32000, error))
             }
             "assistant.settings.update" => {
                 let Some(changes) = params.as_object() else { return Err(invalid("参数要是对象")) };

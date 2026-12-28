@@ -6734,9 +6734,15 @@ fn its_page_says_who_is_still_at_it() {
     assert_eq!(state["helpers"][0]["rests"], json!({ "kind": "usage", "resumeAt": "2026-12-28T06:00:00Z" }));
     let asking = rig.client.send("assistant.retry", json!({}));
     let retry = rig.resident.wait_for(20, |message| message["method"] == "sessions.retry").expect("没叫它再试");
-    assert_eq!(retry["params"]["id"], json!(rig.session));
+    assert_eq!(retry["params"], json!({ "id": rig.session }));
     reply(&mut rig.resident, &retry, json!({ "retrying": true }));
     assert_eq!(rig.client.reply(asking)["result"]["retrying"], true);
+    // 只叫一个
+    let asking = rig.client.send("assistant.retry", json!({ "agent": "k1" }));
+    let retry = rig.resident.wait_for(20, |message| message["method"] == "sessions.retry").expect("没叫它再试");
+    assert_eq!(retry["params"], json!({ "id": rig.session, "agent": "k1" }));
+    reply(&mut rig.resident, &retry, json!({ "retrying": false }));
+    assert_eq!(rig.client.reply(asking)["result"]["retrying"], false);
     rig.push("a1", "agent", agent("k2", "done", Value::Null));
     assert!(wait_until(20, || left(&rig.page().0) == 1));
 

@@ -466,7 +466,7 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
     - 只有常驻那份没了：还在做的不动；这会儿交回来、也说完了的，照存档补上。
     - 还没交回的几个写在 `assistant.state` 的 `helpers`（没有就没有这个键）：`[{started, rests?: {kind: usage / balance / network / busy, resumeAt}}]`，`started` 是几时开始的
       （排着还没开始的是空的），`rests` 是停在那儿等什么（同子智能体的 `activity`）。它自己说完了、`reacting` 是 false 时它们可能还在干，助手页据此写「2 个子智能体在干」；
-      `assistant.stop` 把它们一起停，`assistant.retry` 叫停着的现在就再试。它自己那一轮停着等的写在 `rests`（样子同上，下一件事来了就去掉）。变了才推，用了个工具这种不推；和大脑断开就清掉，连上了照 `agents.list` 重新记（edith.build 第 248 步）。
+      `assistant.stop` 把它们一起停，`assistant.retry {agent?}` 叫停着的现在就再试（给了 `agent` 只叫派出去的那一个，edith.build 第 254 步；大脑旧的不认，一起再试）。它自己那一轮停着等的写在 `rests`（样子同上，下一件事来了就去掉）。变了才推，用了个工具这种不推；和大脑断开就清掉，连上了照 `agents.list` 重新记（edith.build 第 248 步）。
   - **被新话打断时没回完的、通话听写**（同 Friday 859287d9，Friday 仓库 qt/docs/ASSISTANT.md §16.3.4）：
     - 以前：用户说话时助手在回，EDITH 停下那一轮、带着新话重来；被停下的那一轮用户的话留在助手会话的历史里，后面却没有回复（多半还没出字），
       前一句就像回过了，大脑只回最后一句（同 .51 那通「每天12点清理系统磁盘」→「说你们两个」）。
