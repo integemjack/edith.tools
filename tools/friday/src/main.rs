@@ -2414,6 +2414,8 @@ struct State {
     scripts: bool,
     /// 订了 assistant.subscribe（助手页看这台）：之后推 assistant.* 事件
     assistant: bool,
+    /// 开着助手的智能体卡片（assistant.agents）：常驻那份重新起来时再跟它说一遍
+    crew: bool,
     /// 常驻那份开着的终端（TerminalInfo 们）、浏览器（BrowserState；还没连上它时是 None）
     terminals: Vec<Value>,
     browser: Option<Value>,
@@ -5941,7 +5943,11 @@ fn handle(method: &str, params: &Value) -> Reply {
         method if method.starts_with("assistant.") => {
             match method {
                 "assistant.subscribe" => STATE.lock().unwrap().assistant = true,
-                "assistant.unsubscribe" => STATE.lock().unwrap().assistant = false,
+                "assistant.unsubscribe" => {
+                    let mut state = STATE.lock().unwrap();
+                    (state.assistant, state.crew) = (false, false);
+                }
+                "assistant.agents" => STATE.lock().unwrap().crew = params["watch"] != json!(false),
                 _ => {}
             }
             hub_forward(method, params)
@@ -6771,6 +6777,8 @@ fn rest(workspace: &str, session: &str) {
 const CATCH_UP: &str = "catch-up";
 /// 助手派出去的有哪些还没交回（刚连上时问一次）
 const HELPERS: &str = "helpers";
+/// 问助手派出去过哪几个、都做了什么（有人在看时）
+const CREW: &str = "crew";
 
 /// 一段会话的事件交给助手（它自己的记下来、发到聊天工具，别人的看动静）和语音
 fn tell_session(session: &str, turn: &str, kind: &str, data: &Value) {
@@ -6828,10 +6836,12 @@ fn serve_brain_message(brain: &Arc<Brain>, message: Value, ready: &mut Option<Se
             sessions.extend(assistant::orphans());
             assistant::catch_up(&sessions, &brain.since);
             if let Some(id) = assistant::left_out(&sessions) {
-                brain.write(&json!({ "jsonrpc": "2.0", "id": HELPERS, "method": "agents.list", "params": { "session": id } }));
+                brain.write(&json!({ "jsonrpc": "2.0", "id": HELPERS, "method": "agents.list", "params": { "session": id, "last": 0 } }));
             }
+            assistant::ask_crew(Some(brain));
         }
         (None, Some(id)) if id == HELPERS => assistant::helpers(&message["result"]),
+        (None, Some(id)) if id == CREW => assistant::show_crew(&message["result"]),
         (Some("act"), Some(id)) => {
             let brain = brain.clone();
             std::thread::spawn(move || {
@@ -6917,6 +6927,7 @@ fn serve_brain_message(brain: &Arc<Brain>, message: Value, ready: &mut Option<Se
                 "done" => drop(TURNS.lock().unwrap().remove(&(brain.workspace.clone(), session.clone()))),
                 _ => {}
             }
+            assistant::show_step(&session, params);
             let turn = params["turn"].as_str().unwrap_or("");
             match assistant::sift(&session, turn, kind, &params["data"]) {
                 Some(events) => events.iter().for_each(|(kind, data)| tell_session(&session, turn, kind, data)),
@@ -7782,7 +7793,11 @@ fn revive_hub() {
         }
         // 等它连上各个大脑、问过会话怎样了
         std::thread::sleep(Duration::from_secs(1));
-        hub.request("assistant.subscribe", json!({ "count": 1 }), Duration::from_secs(10))
+        let seen = hub.request("assistant.subscribe", json!({ "count": 1 }), Duration::from_secs(10))?;
+        if STATE.lock().unwrap().crew {
+            hub.request("assistant.agents", json!({ "watch": true }), Duration::from_secs(10))?;
+        }
+        Ok(seen)
     });
     match revived {
         Ok(seen) if seen["board"].is_object() => event("assistant.board", json!({ "board": seen["board"] })),
@@ -37166,6 +37181,7 @@ mod assistant {
         change_helpers(BTreeMap::clear);
         change_rest(&Value::Null);
         crate::notify_all_clients("assistant.reset", json!({}));
+        ask_crew(None);
         if let (Some(id), Some(path)) = (old, path) {
             std::thread::spawn(move || remove_left(&id, &path));
         }
@@ -37840,6 +37856,8 @@ mod assistant {
             mend();
         }
         look_after();
+        // 接回来了、没接回来，都照现在的样子给在看的
+        ask_crew(None);
     }
 
     /// 断了的从各处拿出来；没在回、也没排着的是 None
@@ -38255,6 +38273,90 @@ mod assistant {
         }
         change_helpers(BTreeMap::clear);
         None
+    }
+
+    /// 哪几个网关的人开着助手的智能体卡片：派出去的做的每一步转给它们
+    static WATCHERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// 做完的给看最近几个：助手的那段会话一直用下去，派过的会很多
+    const CREW_KEPT: usize = 30;
+
+    fn watch_crew(client: &str, on: bool) {
+        let mut watchers = WATCHERS.lock().unwrap();
+        watchers.retain(|one| one != client);
+        if on {
+            watchers.push(client.to_string());
+        }
+    }
+
+    fn tell_watchers(method: &str, params: Value) {
+        let watchers = WATCHERS.lock().unwrap().clone();
+        if !watchers.is_empty() {
+            crate::notify_clients(&watchers, method, params);
+        }
+    }
+
+    /// 派出去的变了、做了一步：原样给在看的
+    pub fn show_step(session: &str, event: &Value) {
+        if matches!(text(event, "type"), "agent" | "agent.event") && session_id().as_deref() == Some(session) {
+            tell_watchers("assistant.agent", json!({ "type": event["type"], "at": event["at"], "data": event["data"] }));
+        }
+    }
+
+    /// 派出去过的整份给在看的
+    pub fn show_crew(all: &Value) {
+        let all = all.as_array().map_or(&[][..], Vec::as_slice);
+        // 旧的大脑不管要几个，全给
+        let over = |one: &&Value| helper(one).is_none();
+        let old = all.iter().filter(over).count().saturating_sub(CREW_KEPT);
+        let old: std::collections::HashSet<&str> = all.iter().filter(over).take(old).map(|one| text(one, "id")).collect();
+        let kept: Vec<&Value> = all.iter().filter(|one| !old.contains(text(one, "id"))).collect();
+        tell_watchers("assistant.agents", json!({ "agents": kept }));
+    }
+
+    /// 有人在看：去问一遍。大脑的回话和它们的每一步走同一条路，先后不会乱；大脑没连着就看存着的。
+    /// only：刚连上的这个，不是助手那段的就不问
+    pub fn ask_crew(only: Option<&crate::Brain>) {
+        if WATCHERS.lock().unwrap().is_empty() {
+            return;
+        }
+        let Some(id) = session_id() else { return show_crew(&Value::Null) };
+        let key = crate::workspace_key(&own_directory(&id));
+        let asks = json!({ "jsonrpc": "2.0", "id": crate::CREW, "method": "agents.list", "params": { "session": id, "last": CREW_KEPT } });
+        if let Some(brain) = only {
+            if brain.workspace == key {
+                brain.write(&asks);
+            }
+            return;
+        }
+        let brain = crate::SERVED.lock().unwrap().get(&key).cloned();
+        if !brain.is_some_and(|brain| brain.write(&asks)) {
+            show_crew(&json!(stored_crew(&id)));
+        }
+    }
+
+    /// 存着的运行记录，最近的几个，先派的在前；大脑没了、还记着在干的是断在半路
+    fn stored_crew(id: &str) -> Vec<Value> {
+        let Some(dir) = session_file(id).and_then(|path| Some(path.ancestors().nth(2)?.join("agents").join(id))) else { return Vec::new() };
+        let files = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|file| file.path());
+        let mut files: Vec<PathBuf> = files.filter(|path| path.extension().is_some_and(|kind| kind == "json")).collect();
+        files.sort_by_cached_key(|path| std::cmp::Reverse(path.metadata().and_then(|file| file.modified()).ok()));
+        files.truncate(CREW_KEPT);
+        let mut all: Vec<Value> = files.iter().map(|path| crate::read_json_file(path)).filter(|one| one["id"].is_string()).collect();
+        for one in all.iter_mut().filter(|one| helper(one).is_some()) {
+            (one["state"], one["reply"], one["activity"]) = (json!("failed"), json!("EDITH 中途退出了，没做完"), Value::Null);
+        }
+        all.sort_by(|a, b| text(a, "started").cmp(text(b, "started")));
+        all
+    }
+
+    /// 停掉一个、给它补一句、补的那句不要了（agents.stop / send / dequeue）。只管助手自己派出去、还没交回的
+    fn to_helper(method: &str, params: &Value) -> crate::Reply {
+        if !HELPERS.lock().unwrap().contains_key(text(params, "id")) {
+            return Err((crate::NOT_FOUND, "它已经做完了".into()));
+        }
+        let (brain, _) = session().map_err(|error| (-32000, error))?;
+        brain.request(method, params.clone(), Duration::from_secs(10)).map_err(|error| (-32000, error))
     }
 
     pub fn helpers(all: &Value) {
@@ -40170,10 +40272,25 @@ mod assistant {
             "assistant.subscribe" => {
                 let count = params["count"].as_u64().unwrap_or(100).clamp(1, 300) as usize;
                 Ok(
-                    json!({ "state": state(), "board": board(), "entries": recent(count), "channels": crate::channels::describe(), "once": true }),
+                    json!({ "state": state(), "board": board(), "entries": recent(count), "channels": crate::channels::describe(), "once": true, "crew": true }),
                 )
             }
-            "assistant.unsubscribe" => Ok(json!({})),
+            "assistant.unsubscribe" => {
+                watch_crew(client, false);
+                Ok(json!({}))
+            }
+            // 开着智能体卡片：派出去过的整份推来（assistant.agents），之后每一步推一次（assistant.agent），到 watch: false 为止
+            "assistant.agents" => {
+                let on = params["watch"] != json!(false);
+                watch_crew(client, on);
+                if on {
+                    ask_crew(None);
+                }
+                Ok(json!({}))
+            }
+            "assistant.agents.stop" | "assistant.agents.send" | "assistant.agents.dequeue" => {
+                to_helper(method.trim_start_matches("assistant."), params)
+            }
             "assistant.history" => {
                 let limit = params["limit"].as_u64().unwrap_or(100).clamp(1, 500) as usize;
                 Ok(history(params["before"].as_str(), limit, params["project"].as_str().unwrap_or("")))
@@ -40308,6 +40425,7 @@ mod assistant {
     /// 网关断了：它看着的会话不算了
     pub fn forget(client: &str) {
         BOARD.lock().unwrap().presence.remove(client);
+        watch_crew(client, false);
     }
 
     /// 常驻那份起来时：状态板变了 80 毫秒合并推一次，每 30 秒看有没有卡住的

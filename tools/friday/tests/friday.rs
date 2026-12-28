@@ -6755,6 +6755,76 @@ fn its_page_says_who_is_still_at_it() {
     assert!(wait_until(20, || rig.page().0["helpers"].is_null()));
 }
 
+/// 助手页上点开看派出去的：开着卡片才转，整份在前、每一步在后，按大脑说的先后；大脑没了看存着的
+#[test]
+fn whoever_looks_sees_what_the_helpers_do() {
+    let mut rig = Rig::new("friday-crew");
+    let agent = |id: &str, state: &str| json!({ "id": id, "name": "查磁盘的", "state": state, "started": "2026-12-28T02:00:00Z", "transcript": [] });
+    let step = |id: &str, words: &str| json!({ "agent": id, "type": "text", "data": { "text": words } });
+    rig.say("看看谁占着磁盘", "a1");
+    rig.push("a1", "agent", agent("k1", "running"));
+    rig.push("a1", "agent.event", step("k1", "没人看，不转"));
+    rig.push("a1", "agent", agent("k1", "done"));
+    rig.push("a1", "agent", agent("k1", "running"));
+    let left = |state: &Value| state["helpers"].as_array().map_or(0, Vec::len);
+    for wanted in [1, 0, 1] {
+        rig.client.event("assistant.state", |state| left(state) == wanted);
+    }
+
+    // 问着的时候它又做了一步：也在整份后面到
+    rig.client.request("assistant.agents", json!({ "watch": true }));
+    let asked = rig.resident.wait_for(20, |message| message["method"] == "agents.list" && message["params"]["last"] == 30).expect("没问");
+    assert_eq!(asked["params"]["session"], json!(rig.session));
+    // 旧的大脑不管要几个，全给
+    let mut all: Vec<Value> = (0..40).map(|i| agent(&format!("d{i}"), "done")).collect();
+    all.insert(0, agent("k1", "running"));
+    reply(&mut rig.resident, &asked, json!(all));
+    rig.push("a1", "agent.event", step("k1", "先看 cache"));
+    let mut next = || {
+        rig.client
+            .wait_for(15, "派出去的", |message| message["method"].as_str().is_some_and(|method| method.starts_with("assistant.agent")))
+    };
+    let (first, then) = (next(), next());
+    let ids: Vec<&str> =
+        first["params"]["agents"].as_array().expect("整份没在前面").iter().map(|one| one["id"].as_str().unwrap()).collect();
+    assert_eq!((ids.len(), ids[0], ids[1], ids[30]), (31, "k1", "d10", "d39"));
+    assert_eq!((&then["params"]["type"], &then["params"]["data"]["data"]["text"]), (&json!("agent.event"), &json!("先看 cache")));
+
+    // 停掉、补一句：只管还没交回的
+    let stopping = rig.client.send("assistant.agents.stop", json!({ "id": "k1" }));
+    let stop = rig.resident.wait_for(20, |message| message["method"] == "agents.stop").expect("没叫它停");
+    assert_eq!(stop["params"], json!({ "id": "k1" }));
+    reply(&mut rig.resident, &stop, json!({ "name": "查磁盘的" }));
+    assert_eq!(rig.client.reply(stopping)["result"]["name"], "查磁盘的");
+    let late = rig.client.send("assistant.agents.send", json!({ "id": "d1", "text": "再看看" }));
+    assert!(rig.client.reply(late)["error"]["message"].as_str().unwrap().contains("做完了"));
+
+    // 大脑没了：给存着的，还记着在干的是断在半路
+    let dir = sessions_dir(&rig.home).with_file_name("agents").join(&rig.session);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("k1.json"), agent("k1", "running").to_string()).unwrap();
+    std::fs::write(dir.join("d1.json"), agent("d1", "done").to_string()).unwrap();
+    rig.push("a1", "agent", agent("k1", "stopped"));
+    rig.finish("a1", "看过了。");
+    rig.gone();
+    let states = |params: &Value| {
+        let all = params["agents"].as_array().unwrap().iter();
+        let mut all: Vec<String> = all.map(|one| format!("{} {}", one["id"].as_str().unwrap(), one["state"].as_str().unwrap())).collect();
+        all.sort();
+        all
+    };
+    rig.client.event("assistant.agents", |params| states(params) == ["d1 done", "k1 failed"]);
+
+    // 常驻的那份没了、重新起来：卡片还开着，接着给
+    rig.restart();
+    rig.client.event_within(30, "assistant.agents", |params| states(params) == ["d1 done", "k1 failed"]);
+
+    // 清空了：没有了；不看了就不再转
+    rig.client.request("assistant.clear", json!({}));
+    rig.client.event("assistant.agents", |params| states(params).is_empty());
+    rig.client.request("assistant.agents", json!({ "watch": false }));
+}
+
 /// 清空跟它说过的话：正在回的、派出去的叫大脑停下，旧的那段整段删掉；停下时说的不又冒出来，下一句是新的一段。
 /// 大脑没在跑时，没做完的也删掉，不然它下回起来又接着做
 #[test]
