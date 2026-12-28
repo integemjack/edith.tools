@@ -34498,8 +34498,8 @@ mod assistant {
         commands: i64,
         failed: i64,
         agents: i64,
-        /// 派出去、还没交回的子智能体；是不是停在那儿等额度、等网络
-        team: HashMap<String, Wait>,
+        /// 派出去、还没交回的子智能体：是不是停在那儿等额度、等网络，谁派的（它自己派的是空的）
+        team: HashMap<String, (Wait, String)>,
         /// 这一轮做完停下了，派出去的（子智能体、别的会话）还没都回来：接着还有一轮，那一轮做完才算做完（同 Friday 的 deferredBrief）
         held: bool,
         /// 正在跑的工具（标题、摘要、名字；在问用户的没有名字）
@@ -34529,14 +34529,20 @@ mod assistant {
             }
         }
 
+        /// 派出去的里面真在做、真在等的：又往下派了、只是等着它们的不算
+        fn hands(&self) -> impl Iterator<Item = Wait> {
+            let leads = |id: &String| self.team.values().any(|(_, by)| by == id);
+            self.team.iter().filter(move |(id, _)| !leads(id)).map(|(_, (wait, _))| *wait)
+        }
+
         /// 派出去的有几个在等额度、等网络
         fn resting(&self) -> usize {
-            self.team.values().filter(|wait| **wait != Wait::No).count()
+            self.hands().filter(|wait| *wait != Wait::No).count()
         }
 
         /// 自己停下了，派出去的还有几个没回来
         fn out(&self) -> usize {
-            self.team.len().max(self.held as usize)
+            self.hands().count().max(self.held as usize)
         }
 
         /// 存着的一段，没在干
@@ -34685,9 +34691,9 @@ mod assistant {
             _ if !track.team.is_empty() => {
                 let resting = track.resting();
                 // 几样都有的先说额度、再说网络
-                let first = [Wait::Quota, Wait::Network].into_iter().find(|one| track.team.values().any(|wait| wait == one));
+                let first = [Wait::Quota, Wait::Network].into_iter().find(|one| track.hands().any(|wait| wait == *one));
                 let what = first.unwrap_or(Wait::Service).what();
-                match (track.team.len() - resting, resting) {
+                match (track.hands().count() - resting, resting) {
                     (busy, 0) => format!("{busy} 个子智能体在干"),
                     (0, resting) => format!("{resting} 个子智能体在等{what}"),
                     (busy, resting) => format!("{busy} 个子智能体在干，{resting} 个在等{what}"),
@@ -36460,12 +36466,13 @@ mod assistant {
             if let Some(resting) = one["resting"].as_array().filter(|_| crate::stored_session(session).is_some()) {
                 let now: HashMap<&str, Wait> = resting.iter().map(|item| (text(item, "agent"), Wait::of(&item["kind"]))).collect();
                 let had = |track: &Track| {
-                    now == track.team.iter().filter(|(_, wait)| **wait != Wait::No).map(|(id, wait)| (id.as_str(), *wait)).collect()
+                    let waits = track.team.iter().map(|(id, (wait, _))| (id.as_str(), *wait));
+                    now == waits.filter(|(_, wait)| *wait != Wait::No).collect()
                 };
                 if !BOARD.lock().unwrap().tracks.get(session).map_or(now.is_empty(), had) {
                     with_track(session, |track| {
-                        track.team.values_mut().for_each(|wait| *wait = Wait::No);
-                        track.team.extend(now.iter().map(|(id, wait)| (id.to_string(), *wait)));
+                        track.team.values_mut().for_each(|one| one.0 = Wait::No);
+                        now.iter().for_each(|(id, wait)| track.team.entry(id.to_string()).or_default().0 = *wait);
                     });
                 }
             }
@@ -36827,12 +36834,12 @@ mod assistant {
             "agent" => {
                 let id = text(data, "id");
                 let activity = &data["activity"];
-                let now = matches!(text(data, "state"), "running" | "waiting")
-                    .then(|| if activity["kind"] == "quota" { Wait::of(&activity["of"]) } else { Wait::No });
-                if BOARD.lock().unwrap().tracks.get(session).is_some_and(|track| track.team.get(id).copied() != now) {
+                let wait = if activity["kind"] == "quota" { Wait::of(&activity["of"]) } else { Wait::No };
+                let now = matches!(text(data, "state"), "running" | "waiting").then(|| (wait, text(data, "parent").to_string()));
+                if BOARD.lock().unwrap().tracks.get(session).is_some_and(|track| track.team.get(id) != now.as_ref()) {
                     with_track(session, |track| {
                         match now {
-                            Some(wait) => track.team.insert(id.to_string(), wait),
+                            Some(now) => track.team.insert(id.to_string(), now),
                             None => track.team.remove(id),
                         };
                     });
@@ -38302,7 +38309,7 @@ mod assistant {
     fn helper(data: &Value) -> Option<Value> {
         let activity = &data["activity"];
         matches!(text(data, "state"), "running" | "waiting").then(|| {
-            let mut one = json!({ "started": data["started"] });
+            let mut one = json!({ "started": data["started"], "parent": data["parent"] });
             if activity["kind"] == "quota" {
                 one["rests"] = json!({ "kind": activity["of"], "resumeAt": activity["resumeAt"] });
             }
@@ -39936,8 +39943,10 @@ mod assistant {
                 state["rests"] = rests.clone();
             }
         }
-        // 派出去还没交回的：自己说完了，它们还在干
-        let helpers: Vec<Value> = HELPERS.lock().unwrap().values().cloned().collect();
+        // 派出去还没交回的：自己说完了，它们还在干。又往下派了、只是等着它们的不算
+        let helpers = HELPERS.lock().unwrap().clone();
+        let leads = |id: &String| helpers.values().any(|one| one["parent"] == *id);
+        let helpers: Vec<&Value> = helpers.iter().filter(|(id, _)| !leads(id)).map(|(_, one)| one).collect();
         if !helpers.is_empty() {
             state["helpers"] = json!(helpers);
         }

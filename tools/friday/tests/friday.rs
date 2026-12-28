@@ -4413,6 +4413,18 @@ fn quota_waits_show_on_the_board() {
     assert_eq!(status(&mut client, "idle"), "1 个子智能体在干，1 个在等额度");
     push(&mut resident, SESSION, "t1", "agent", rests("a2"));
     assert_eq!(status(&mut client, "idle"), "2 个子智能体在等额度");
+    // a2 又派了一个，只是等着它：数下面那个（edith.build 第 257 步）
+    push(&mut resident, SESSION, "t1", "agent", agent("a2", "running"));
+    status(&mut client, "idle");
+    let mut below = rests("b1");
+    below["parent"] = json!("a2");
+    push(&mut resident, SESSION, "t1", "agent", below.clone());
+    assert_eq!(status(&mut client, "idle"), "2 个子智能体在等额度");
+    below["state"] = json!("done");
+    push(&mut resident, SESSION, "t1", "agent", below);
+    assert_eq!(status(&mut client, "idle"), "1 个子智能体在干，1 个在等额度");
+    push(&mut resident, SESSION, "t1", "agent", rests("a2"));
+    status(&mut client, "idle");
     push(&mut resident, SESSION, "t1", "agent", agent("a1", "running"));
     assert_eq!(status(&mut client, "idle"), "1 个子智能体在干，1 个在等额度");
     push(&mut resident, SESSION, "t1", "agent", agent("a1", "done"));
@@ -6743,6 +6755,22 @@ fn its_page_says_who_is_still_at_it() {
     assert_eq!(retry["params"], json!({ "id": rig.session, "agent": "k1" }));
     reply(&mut rig.resident, &retry, json!({ "retrying": false }));
     assert_eq!(rig.client.reply(asking)["result"]["retrying"], false);
+    // k2 又派了一个，只是等着它：数下面那个，它回来了又数 k2；照样补得进话、停得掉
+    let mut below = agent("k3", "running", Value::Null);
+    (below["parent"], below["started"]) = (json!("k2"), json!("2026-12-28T03:00:00Z"));
+    rig.push("a1", "agent", below.clone());
+    let started = |rig: &mut Rig| {
+        let state = rig.page().0;
+        state["helpers"].as_array().unwrap().iter().map(|one| one["started"].as_str().unwrap()[11..13].to_string()).collect::<Vec<_>>()
+    };
+    assert!(wait_until(20, || started(&mut rig) == ["02", "03"]), "{:?}", started(&mut rig));
+    let asking = rig.client.send("assistant.agents.stop", json!({ "id": "k2" }));
+    let stop = rig.resident.wait_for(20, |message| message["method"] == "agents.stop").expect("没叫它停");
+    reply(&mut rig.resident, &stop, json!({ "name": "查磁盘的" }));
+    assert!(rig.client.reply(asking)["error"].is_null());
+    below["state"] = json!("done");
+    rig.push("a1", "agent", below);
+    assert!(wait_until(20, || started(&mut rig) == ["02", "02"]), "{:?}", started(&mut rig));
     rig.push("a1", "agent", agent("k2", "done", Value::Null));
     assert!(wait_until(20, || left(&rig.page().0) == 1));
 

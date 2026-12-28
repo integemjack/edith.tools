@@ -265,6 +265,7 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   - **等额度**（2026-11-26）：会话额度用完 / 余额不足在等恢复时大脑的 notice 带 `quota`，状态板标「等额度」、不算卡住；又有动静回到在跑。
     派出去的在等额度的（它的 `activity.kind` 是 `quota`，重新连上时看 `sessions.list` 的 `resting`），写「N 个子智能体在等额度」，
     `assistant.board` 每行的 `resting` 是几个（`team` 里的；都在等的界面不画成在跑）。
+    又往下派了、只是等着它们的不数，数它下面真在做、真在等的那几个（edith.build 第 257 步；以前一个等额度的写成「1 个在干，1 个在等」）。
     以前一直当在跑，5 分钟后报「卡住了｜好一阵没动静」（239 上智谱套餐到期时实测）。
     **那个目录的大脑没在跑**（电脑重启过、大脑被结束了，2026-12-28 `mod rested`，和开没开助手无关）：常驻那份每 20 秒看一遍停在那儿等额度的
     （草稿最后一行的 `paused.quota`，edith 第 241 步起记；没记的不叫），到了 `resumeAt`、或者 `service-usage.json` 里这家用完之后又成功过，
@@ -464,8 +465,8 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
       断没断照存档认：大脑起来时补的那句 `[EDITH 中途退出过……` 后面它还没说过话。等着的那几个是哪几轮派的留在 `out.json`，交回来照样回到原来的地方；
       叫够两回了不再叫，也不写「没做完」，等剩下的交回时它自己看得到。
     - 只有常驻那份没了：还在做的不动；这会儿交回来、也说完了的，照存档补上。
-    - 还没交回的几个写在 `assistant.state` 的 `helpers`（没有就没有这个键）：`[{started, rests?: {kind: usage / balance / network / busy, resumeAt}}]`，`started` 是几时开始的
-      （排着还没开始的是空的），`rests` 是停在那儿等什么（同子智能体的 `activity`）。它自己说完了、`reacting` 是 false 时它们可能还在干，助手页据此写「2 个子智能体在干」；
+    - 还没交回的几个写在 `assistant.state` 的 `helpers`（没有就没有这个键）：`[{started, parent, rests?: {kind: usage / balance / network / busy, resumeAt}}]`（又往下派了、只是等着它们的不在里面），`started` 是几时开始的
+      （排着还没开始的是空的），`parent` 是谁派的（助手自己派的是 null），`rests` 是停在那儿等什么（同子智能体的 `activity`）。它自己说完了、`reacting` 是 false 时它们可能还在干，助手页据此写「2 个子智能体在干」；
       `assistant.stop` 把它们一起停，`assistant.retry {agent?}` 叫停着的现在就再试（给了 `agent` 只叫派出去的那一个，edith.build 第 254 步；大脑旧的不认，一起再试）。它自己那一轮停着等的写在 `rests`（样子同上，下一件事来了就去掉）。变了才推，用了个工具这种不推；和大脑断开就清掉，连上了照 `agents.list` 重新记（edith.build 第 248 步）。
   - **被新话打断时没回完的、通话听写**（同 Friday 859287d9，Friday 仓库 qt/docs/ASSISTANT.md §16.3.4）：
     - 以前：用户说话时助手在回，EDITH 停下那一轮、带着新话重来；被停下的那一轮用户的话留在助手会话的历史里，后面却没有回复（多半还没出字），
