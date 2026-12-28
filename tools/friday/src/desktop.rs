@@ -9,6 +9,29 @@ use std::process::{Child, Command, Stdio};
 unsafe extern "system" {
     fn ProcessIdToSessionId(process: u32, session: *mut u32) -> i32;
     fn SetHandleInformation(handle: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+    fn GetCurrentProcess() -> *mut std::ffi::c_void;
+    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn OpenProcessToken(process: *mut std::ffi::c_void, access: u32, token: *mut *mut std::ffi::c_void) -> i32;
+    fn GetTokenInformation(token: *mut std::ffi::c_void, class: u32, into: *mut u32, size: u32, needed: *mut u32) -> i32;
+}
+
+/// 这个进程有管理员权限（看不出来的当没有）
+pub fn elevated() -> bool {
+    const TOKEN_QUERY: u32 = 8;
+    const TOKEN_ELEVATION: u32 = 20;
+    let (mut token, mut given, mut needed) = (std::ptr::null_mut(), 0u32, 0u32);
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let known = GetTokenInformation(token, TOKEN_ELEVATION, &mut given, 4, &mut needed) != 0;
+        CloseHandle(token);
+        known && given != 0
+    }
 }
 
 /// 就地起，不挂在这次 SSH 的作业里、不开窗口（DETACHED_PROCESS 不行：没有控制台的，它跑 git 这些时每次冒一个黑窗口）

@@ -68,6 +68,13 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
 - **终端**：常驻的那份开伪终端跑 shell（macOS / Linux 的 posix_openpt，Windows 的 ConPTY），客户端断了照常跑，接上来重放最近 512 KB 的输出。
   `term.open` 不要求这段会话已经有了（同 Friday 的服务端）：客户端的新对话发第一句话前只在客户端，照样开——目录取客户端给的 `workingDirectory`、
   再是会话记着的、再是默认目录，终端记在客户端给的会话 id 下（之后用同一个 id 建出会话还是它的）。
+- **人自己在一个目录开的终端**（特性 `shells`，EDITH 桌面端连远程时用；客户端的 hello 也要带 `shells`）：`term.open` 不给 `conversationID`，
+  `terminals` 里 `conversationID` 是空的，带着 `directory`（在哪开的）、`watched`（有没有客户端看着）。没带 `shells` 的客户端不给它看——
+  Friday 照会话 id 解，解不出会丢掉整份列表。客户端断了、关了里面照跑，再来的照 `directory` 找回自己的，用 `term.attach` 接着看；
+  没人看着、停在提示符上过了一天的收掉（`EDITH_FRIDAY_SHELL_IDLE` 秒），里面有东西在跑的一直留着（Unix 看前台那组是不是 shell 自己，
+  Windows 看它有没有子进程）。Windows 上经 SSH 来的有管理员权限、常驻那份（起在桌面里）没有时不报这个特性：在它那里开的终端
+  做不了要管理员的事，客户端照旧直接 SSH 过去开。经 SSH 转发来的密钥代理（`SSH_AUTH_SOCK`）每次路径不一样，这样开的 shell 认固定的
+  `~/.edith/friday/agent.sock`，谁最近连上来就指到谁的。
 - **智能体的终端**（0.12，同 Friday v2.88）：常驻的那份在大脑里开 `run_in_terminal` / `read_terminal` / `close_terminal`（模型那边叫 `friday__*`，
   批准同 run_shell：删除类自动模式也问）。shell 只跑这条命令（Unix `$SHELL -l -i -c`、Windows PowerShell `-EncodedCommand`），屏幕第一行写一行淡色的 `$ 命令`，
   Unix 上环境里另外带 `DISABLE_AUTO_UPDATE=true`（同 Friday 2026-11-24：`-i` 读 rc，装了 oh-my-zsh、它的更新检查到期时会在 shell 开头问
@@ -78,7 +85,7 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   大脑在干这段会话就塞进下一步，闲着就马上开一轮）送回去；一秒内的几行合成一条（`EDITH_FRIDAY_TERM_BATCH_MS`），一个终端最多 30 次
   （`EDITH_FRIDAY_TERM_MAX_PUSHES`）。大脑已经闲够了自己退了就先拉起来再送。跑完的留 90 秒（`EDITH_FRIDAY_TERM_RETAIN`）再收掉，最后的输出
   `read_terminal` 还读得到。网关把这些消息（「（…能力「friday」（command）…）」下面是「[终端 …」）标成汇报（fromAgent，Friday 里不显示），卡片标题同 Friday。
-  **有后台命令在跑时不换新版**：新网关请常驻的那份退（`serve.retire`）时回 `{busy: N}`，新网关先接着用它；它等后台命令都跑完（再过 2 秒，让「跑完了」先送到）自己退。助手正在回一句时也一样。
+  **有后台命令在跑时不换新版**：新网关请常驻的那份退（`serve.retire`）时回 `{busy: N}`，新网关先接着用它；它等后台命令都跑完（再过 2 秒，让「跑完了」先送到）自己退。助手正在回一句时、人自己开的终端里有东西在跑或者打出过还没人看的字时也一样。
 - **浏览器**：常驻的那份起这台装着的 Chrome / Chromium / Edge 的无头模式（`EDITH_BROWSER` 指定别的），标签按会话开，记在
   `~/.edith/friday/browser/tabs.json`，它重起后按网址重新打开；画面推给看着的客户端。
 - **智能体的浏览器工具**：是常驻那份的动作（`friday__browser_navigate` / `read` / `act` / `screenshot` / `resize` / `tabs` / `hand_over` / `run_js`，
@@ -573,7 +580,7 @@ cp edith ~/.friday-server/bin/                            # 或者 edith 在 PAT
 | 文件卡片的「本次会话改动」、改动视图、撤销 | `fs.changes`、`fs.diff`、`fs.revert`（交给 EDITH 的 `changes.*`） |
 | 设置页（特性 `config`） | `config.subscribe`、`settings.get` / `update`、`tools.setEnabled` / `skill` / `deleteSkill` / `refreshSkills`、`mcp.*` |
 | 记住的事（特性 `memory`、`memorySearch`） | `memory.get` / `search` / `add` / `setText` / `setPinned` / `archive` / `restore` / `remove`、`memory` 事件 |
-| 终端 | `term.open` / `attach` / `detach` / `write` / `resize` / `close`、`terminals`、`term.output` 事件 |
+| 终端（特性 `shells`：不归会话的） | `term.open` / `attach` / `detach` / `write` / `resize` / `close`、`terminals`、`term.output` 事件 |
 | 浏览器 | `browser.open` / `select` / `close` / `navigate` / `watch`（带 `sharp: true` 播两倍清楚的，坐标不变）/ `container` / `fit` / `input`（鼠标、滚轮、键、`text`、输入法正在组的字 `compose`）/ `selection`（选着的字，密码框里的不给）/ `dialog` / `handOverDone`、`browser`、`browser.frame`、`browser.handOver` 事件；网页里下的文件报 `browser.download`（`cancelDownload` 停下），`browser` 状态的 `downloads` 是最近 30 个最后说的，断开过的客户端连上来看它 |
 | 本地能力（特性 `powers`、`userVoices`） | `powers.subscribe` / `unsubscribe` / `refresh` / `install` / `cancel` / `uninstall` / `setEnabled` / `setOption` / `start` / `stop` / `importVoice` / `deleteVoice` / `tryVoice`、`powers` 事件 |
 | 本地模型（特性 `models`） | `models.subscribe` / `unsubscribe` / `refresh` / `search` / `files` / `use` / `download` / `cancel` / `retry` / `dismiss` / `release` / `delete`、`models`、`modelsFailed` 事件 |
@@ -625,7 +632,7 @@ cd tools/friday && cargo test
 一头扮 Friday 客户端，一头扮大脑（登记一个假的大脑）：存档翻译、连上来接着看在干的那一轮、发话、流式、批准、干活时补充另起一段、
 排队、停下、改名、空白会话第一次发话才在 EDITH 里建、选目录、列目录、新建文件夹、附件上传、删；子智能体的卡片和运行记录、Agent 树、
 子智能体要批准的、停掉 / 追加指示、交回的汇报不显示；会话改动、改动视图、撤销；出错重试、改一条重发、切分支、分叉；模型、密钥、
-会话上选的档位交给大脑；设置页、MCP、记忆；会话的动静。常驻的那份：网关拉起它、只一份、闲了自己退；终端真跑 shell（开、输出、重放、关）；
+会话上选的档位交给大脑；设置页、MCP、记忆；会话的动静。常驻的那份：网关拉起它、只一份、闲了自己退；终端真跑 shell（开、输出、重放、关；人自己开的断了照跑、换个客户端接着看、闲着的到时候收掉）；
 浏览器真开标签（这台装着 Chrome 时）；连上大脑报的浏览器工具、钩子、`resident`，PreToolUse 替自己的动作说怎么批准，做动作。
 单元测试另有定时任务的写法（`/loop 每天9:00 …` 这些）、钩子的退出码 / JSON 认法。
 

@@ -3502,11 +3502,16 @@ fn activity_snapshot(state: &State) -> Value {
 
 // MARK: - 终端（term.*：EDITH 大脑开的伪终端，客户端断了照常跑）
 
+/// 客户端认得不归哪段会话的终端（hello 里带 shells：EDITH 桌面端自己开的，按目录认）。别的客户端照会话 id 解，这种不给它
+static SHELLS: AtomicBool = AtomicBool::new(false);
+
 /// TerminalsState：常驻那份的终端（会话 id 换成 Friday 的大写）
 fn terminals_state_of(state: &State) -> Value {
+    let shells = SHELLS.load(Ordering::Relaxed);
     let mut all: Vec<Value> = state
         .terminals
         .iter()
+        .filter(|terminal| shells || terminal["conversationID"] != json!(""))
         .map(|terminal| {
             let mut terminal = terminal.clone();
             terminal["conversationID"] = json!(upper(terminal["conversationID"].as_str().unwrap_or("")));
@@ -3522,6 +3527,23 @@ fn terminals_state() -> Value {
     terminals_state_of(&STATE.lock().unwrap())
 }
 
+/// 经 SSH 转发来的密钥代理（ForwardAgent）：每次连上来路径都不一样，常驻那份里开着的 shell 认一个固定的地方，谁最近连上来就指到谁的。
+/// 回那个固定的地方；这次没转发的是 None
+#[cfg(unix)]
+fn lend_agent() -> Option<PathBuf> {
+    std::env::var_os("SSH_CONNECTION")?;
+    let agent = PathBuf::from(std::env::var_os("SSH_AUTH_SOCK")?);
+    let link = serve_dir().join("agent.sock");
+    let fresh = link.with_extension(std::process::id().to_string());
+    let _ = std::fs::remove_file(&fresh);
+    (agent.exists() && std::os::unix::fs::symlink(&agent, &fresh).and_then(|_| std::fs::rename(&fresh, &link)).is_ok()).then_some(link)
+}
+
+#[cfg(not(unix))]
+fn lend_agent() -> Option<PathBuf> {
+    None
+}
+
 fn terminal_request(method: &str, params: &Value) -> Reply {
     let id = text_param(params, "id")?;
     let hub = hub().map_err(|error| (NOT_ALLOWED, error))?;
@@ -3529,9 +3551,11 @@ fn terminal_request(method: &str, params: &Value) -> Reply {
     if method == "term.open" {
         // 在这段会话的工作目录开（没发过话的空白会话也行：它记着工作目录）。客户端的新对话发第一句话前只在客户端、这里还没有：
         // 照样开（同 Friday 的服务端），目录用客户端给的、再没有用默认的；终端记在客户端给的会话 id 下，之后用同一个 id 建出会话时
-        // 还是它的。以前这里要求会话已经有了，新对话里点终端回「没有这段会话」、开不出来
-        let conversation = lower(&text_param(params, "conversationID")?);
-        let known = find_session(&conversation).map(|session| session.cwd).filter(|cwd| !cwd.is_empty());
+        // 还是它的。以前这里要求会话已经有了，新对话里点终端回「没有这段会话」、开不出来。
+        // 不给会话的：是人自己在这个目录开的，没人看着也留着，闲了一天才收（pty::sweep）
+        let own = params["conversationID"].is_null();
+        let conversation = if own { String::new() } else { lower(&text_param(params, "conversationID")?) };
+        let known = (!own).then(|| find_session(&conversation)).flatten().map(|session| session.cwd).filter(|cwd| !cwd.is_empty());
         let directory = params["workingDirectory"]
             .as_str()
             .filter(|dir| !dir.is_empty())
@@ -3541,6 +3565,9 @@ fn terminal_request(method: &str, params: &Value) -> Reply {
         let mut request = json!({ "id": id, "session": conversation, "cwd": directory, "cols": params["cols"], "rows": params["rows"] });
         if let Some(command) = params["command"].as_str() {
             request["command"] = json!(command);
+        }
+        if own && let Some(agent) = lend_agent() {
+            request["agent"] = json!(agent);
         }
         let info = forward("terminals.open", request)?;
         {
@@ -5000,6 +5027,14 @@ fn server_info() -> Value {
 }
 
 /// 做了的（客户端只用报了的）；本地能力、本地模型、用户音色在常驻的那份里
+/// 有管理员权限（只看 Windows：别处经 SSH 来的和常驻那份是同一个用户，能做的一样）
+fn admin() -> bool {
+    #[cfg(windows)]
+    return desktop::elevated();
+    #[cfg(not(windows))]
+    false
+}
+
 fn features() -> Vec<&'static str> {
     let mut list = vec![
         "mkdir",
@@ -5037,6 +5072,11 @@ fn features() -> Vec<&'static str> {
             // 接得住客户端在 hello 里声明的 clientDevices（device.* 反向请求、工作通道上的 friday-serial / friday-tcp 专用通道）
             "clientDevices",
         ]);
+        // term.open 可以不给会话（人自己在一个目录开的终端），`terminals` 里带 directory；客户端也要带 shells。
+        // Windows 上经 SSH 来的有管理员权限、常驻那份起在桌面里没有：在它那里开的终端做不了要管理员的事，不如直接 SSH 过去开
+        if !admin() || read_json_file(&serve_registry())["admin"] == json!(true) {
+            list.push("shells");
+        }
     }
     list
 }
@@ -5147,8 +5187,12 @@ fn hello(params: &Value) -> Reply {
     }
     // 这几样要问常驻那份、读文件：先问好再上锁。拿着锁问的话，收它回话的线程也等着这把锁，连一次白等 5 秒
     let (server, engines, secrets, directories) = (server_info(), engines_state(), secret_names(), directories_state());
-    let brief = params["features"].as_array().is_some_and(|features| features.iter().any(|feature| feature == "brief"));
-    BRIEF.store(brief, Ordering::Relaxed);
+    let has = |name: &str| params["features"].as_array().is_some_and(|features| features.iter().any(|feature| feature == name));
+    BRIEF.store(has("brief"), Ordering::Relaxed);
+    if has("shells") {
+        SHELLS.store(true, Ordering::Relaxed);
+        lend_agent();
+    }
     let mut state = STATE.lock().unwrap();
     state.greeted = true;
     Ok(json!({
@@ -7088,7 +7132,7 @@ fn serve_request(client: &str, method: &str, params: &Value) -> Reply {
         "ping" => Ok(json!({})),
         // 新版本的网关（升级过 edith-friday）：这份退出，它起新的
         "serve.retire" => {
-            let busy = pty::agent_running() + usize::from(assistant::replying());
+            let busy = pty::working() + usize::from(assistant::replying());
             if busy > 0 {
                 // 后台命令跑完、助手这句说完再退；回 busy，新网关先接着用这份
                 SERVE_RETIRE_WHEN_FREE.store(true, Ordering::Relaxed);
@@ -7114,7 +7158,7 @@ fn serve_request(client: &str, method: &str, params: &Value) -> Reply {
                         .map(PathBuf::from)
                         .unwrap_or_else(user_home);
                     let command = params.get("command").and_then(Value::as_str);
-                    pty::open(id, session, &cwd, size("cols", 80), size("rows", 24), command, client)
+                    pty::open(id, session, &cwd, size("cols", 80), size("rows", 24), command, params["agent"].as_str(), client)
                 }
                 "terminals.attach" => pty::attach(id, client, params["most"].as_u64().map(|most| most as usize)),
                 "terminals.detach" => pty::detach(id, client),
@@ -7321,7 +7365,7 @@ fn serve() -> Result<(), String> {
     let address = listener.local_addr().map_err(|error| error.to_string())?.to_string();
     let token = uuid::Uuid::new_v4().simple().to_string();
     let (exe, build) = own_build();
-    let entry = json!({ "pid": std::process::id(), "version": VERSION, "address": address, "token": token, "exe": exe, "build": build,
+    let entry = json!({ "pid": std::process::id(), "version": VERSION, "address": address, "token": token, "exe": exe, "build": build, "admin": admin(),
         "started": chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false) });
     let registered = serve_registry();
     std::fs::write(&registered, serde_json::to_string_pretty(&entry).unwrap()).map_err(|error| error.to_string())?;
@@ -7375,6 +7419,7 @@ fn serve() -> Result<(), String> {
     let mut retire_free_since: Option<Instant> = None;
     loop {
         std::thread::sleep(Duration::from_secs(1));
+        pty::sweep();
         if SERVE_EXIT.load(Ordering::Relaxed) {
             serve_log("serve", "网关要搬文件存放位置，退出");
             break;
@@ -7385,7 +7430,7 @@ fn serve() -> Result<(), String> {
         }
         // 跑完了再等 2 秒：「跑完了」那条消息先送回大脑
         if SERVE_RETIRE_WHEN_FREE.load(Ordering::Relaxed) {
-            if pty::agent_running() > 0 || assistant::replying() {
+            if pty::working() > 0 || assistant::replying() {
                 retire_free_since = None;
             } else if retire_free_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(2) {
                 serve_log("serve", "新版本的网关来过，后台命令都跑完了，退出换新的");
@@ -49048,11 +49093,15 @@ mod pty {
         fn write(&self, data: &[u8]) -> std::io::Result<()>;
         fn resize(&self, cols: u16, rows: u16);
         fn kill(&self);
+        /// shell 里有东西在跑（不是停在提示符上）
+        fn busy(&self) -> bool;
     }
 
     pub struct Terminal {
         id: String,
+        /// 哪段会话的；空的是人自己在这个目录开的
         session: String,
+        directory: String,
         title: String,
         command: Option<String>,
         size: Mutex<(u16, u16)>,
@@ -49063,6 +49112,10 @@ mod pty {
         exit_code: Mutex<Option<i32>>,
         /// 接着它的连接（能力名）
         watchers: Mutex<HashSet<String>>,
+        /// 上次看见有人看着、有东西在跑是什么时候
+        needed: Mutex<Instant>,
+        /// 没人看着时又打出过字：等人看过再换新版
+        unseen: AtomicBool,
         pty: Box<dyn Pty>,
         /// 开的时候（智能体的终端跑了多久、列的先后）；began 是给界面看的
         started: Instant,
@@ -49090,12 +49143,18 @@ mod pty {
     }
 
     impl Terminal {
+        /// 不看了。回：别的客户端要知道（人自己开的，没人看着了）
+        fn leave(&self, watcher: &str) -> bool {
+            let mut watchers = self.watchers.lock().unwrap();
+            watchers.remove(watcher) && watchers.is_empty() && self.session.is_empty()
+        }
+
         fn info(&self) -> Value {
             let (cols, rows) = *self.size.lock().unwrap();
             json!({
                 "id": self.id, "conversationID": self.session, "title": self.title, "shell": self.title, "command": self.command,
                 "running": self.running.load(Ordering::Relaxed), "exitCode": *self.exit_code.lock().unwrap(), "cols": cols, "rows": rows,
-                "startedAt": self.began,
+                "startedAt": self.began, "directory": self.directory, "watched": !self.watchers.lock().unwrap().is_empty(),
             })
         }
 
@@ -49111,6 +49170,8 @@ mod pty {
             let watchers: Vec<String> = self.watchers.lock().unwrap().iter().cloned().collect();
             if !watchers.is_empty() {
                 crate::notify_clients(&watchers, "terminal.output", json!({ "id": self.id, "data": base64(data) }));
+            } else {
+                self.unseen.store(true, Ordering::Relaxed);
             }
             // 智能体开的：看有没有要主动告诉它的行
             crate::agent_terminals::output(&self.id, data);
@@ -49150,17 +49211,46 @@ mod pty {
         all
     }
 
-    /// 还在跑的智能体开的终端（后台命令）有几个：常驻的那份不换新版（serve.retire）
-    pub fn agent_running() -> usize {
-        TERMINALS.lock().unwrap().values().filter(|terminal| terminal.command.is_some() && terminal.running.load(Ordering::Relaxed)).count()
+    /// 离不开的终端有几个（智能体的后台命令、人自己开的里面有东西在跑或者有没看过的）：常驻的那份不换新版（serve.retire）
+    pub fn working() -> usize {
+        let works = |terminal: &&Arc<Terminal>| {
+            let running = terminal.running.load(Ordering::Relaxed);
+            let own = terminal.session.is_empty();
+            running && (terminal.command.is_some() || own && terminal.pty.busy()) || own && terminal.unseen.load(Ordering::Relaxed)
+        };
+        TERMINALS.lock().unwrap().values().filter(works).count()
     }
 
-    /// 全部终端（TerminalInfo）
+    /// 人自己开的，没人看着、停在提示符上过了一天的收掉（客户端关了、断了都留着，不能一直攒）
+    pub fn sweep() {
+        static LIMIT: LazyLock<Duration> = LazyLock::new(|| {
+            let given = std::env::var("EDITH_FRIDAY_SHELL_IDLE").ok().and_then(|seconds| seconds.parse().ok());
+            Duration::from_secs(given.unwrap_or(24 * 3600))
+        });
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        {
+            let mut last = LAST.lock().unwrap();
+            if last.is_some_and(|last| last.elapsed() < (*LIMIT / 4).min(Duration::from_secs(60))) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let own: Vec<Arc<Terminal>> = TERMINALS.lock().unwrap().values().filter(|terminal| terminal.session.is_empty()).cloned().collect();
+        for terminal in own {
+            if !terminal.watchers.lock().unwrap().is_empty() || terminal.running.load(Ordering::Relaxed) && terminal.pty.busy() {
+                *terminal.needed.lock().unwrap() = Instant::now();
+            } else if terminal.needed.lock().unwrap().elapsed() >= *LIMIT {
+                let _ = close(&terminal.id);
+            }
+        }
+    }
+
     /// 有在跑的终端（常驻的那份闲着不退）
     pub fn any_running() -> bool {
         TERMINALS.lock().unwrap().values().any(|terminal| terminal.running.load(Ordering::Relaxed))
     }
 
+    /// 全部终端（TerminalInfo）
     pub fn list() -> Vec<Value> {
         let mut all: Vec<Arc<Terminal>> = TERMINALS.lock().unwrap().values().cloned().collect();
         all.sort_by(|a, b| (a.started, &a.id).cmp(&(b.started, &b.id)));
@@ -49184,10 +49274,26 @@ mod pty {
         (shell, vec!["-l".into()])
     }
 
-    /// 开一个（id 是客户端给的；watcher：开它的连接，开好就接着它）。command 起好后打进去回车
-    pub fn open(id: &str, session: &str, cwd: &Path, cols: u16, rows: u16, command: Option<&str>, watcher: &str) -> Result<Value, String> {
+    /// 开一个（id 是客户端给的；watcher：开它的连接，开好就接着它）。command 起好后打进去回车；agent：转发来的密钥代理在哪
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
+        id: &str,
+        session: &str,
+        cwd: &Path,
+        cols: u16,
+        rows: u16,
+        command: Option<&str>,
+        agent: Option<&str>,
+        watcher: &str,
+    ) -> Result<Value, String> {
         let (program, args) = shell();
-        let terminal = create(id, session, cwd, cols, rows, &program, &args, command, Some(watcher), None, &[])?;
+        // 开机时起的这份没有语言设置：shell 会把汉字当一个个字节。直接 ssh 过去的有（客户端带过去的），人自己开的照它
+        let speaks = ["LC_ALL", "LC_CTYPE", "LANG"].iter().any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+        let mut environment: Vec<(&str, &str)> = agent.map(|agent| ("SSH_AUTH_SOCK", agent)).into_iter().collect();
+        if cfg!(unix) && session.is_empty() && !speaks {
+            environment.push(("LC_CTYPE", if cfg!(target_os = "macos") { "UTF-8" } else { "C.UTF-8" }));
+        }
+        let terminal = create(id, session, cwd, cols, rows, &program, &args, command, Some(watcher), None, &environment)?;
         if let Some(command) = command.filter(|command| !command.trim().is_empty()) {
             if cfg!(windows) {
                 // PowerShell 起得慢（windows-arm64 上好几秒），起好之前写进去的会被吞掉：等它出过提示符、安静 1.5 秒再写
@@ -49258,12 +49364,14 @@ mod pty {
             return Err(format!("终端 id 不对或已经有了：{id}"));
         }
         let (cols, rows) = (cols.max(2), rows.max(1));
+        let directory = cwd.to_string_lossy().into_owned();
         let title = Path::new(program).file_stem().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| program.to_string());
         let cwd = if cwd.is_dir() { cwd.to_path_buf() } else { crate::user_home() };
         let (pty, reader, waiter) = spawn(program, args, &cwd, cols, rows, environment)?;
         let terminal = Arc::new(Terminal {
             id: id.to_string(),
             session: session.to_string(),
+            directory,
             title,
             command: command.map(str::to_string),
             size: Mutex::new((cols, rows)),
@@ -49272,6 +49380,8 @@ mod pty {
             running: AtomicBool::new(true),
             exit_code: Mutex::new(None),
             watchers: Mutex::new(watcher.into_iter().map(str::to_string).collect()),
+            needed: Mutex::new(Instant::now()),
+            unseen: AtomicBool::new(false),
             pty,
             started: Instant::now(),
             began: crate::iso(std::time::SystemTime::now()),
@@ -49325,7 +49435,15 @@ mod pty {
     /// most：最多回多少（线路慢的客户端给，从一行的开头起）
     pub fn attach(id: &str, watcher: &str, most: Option<usize>) -> Result<Value, String> {
         let terminal = find(id)?;
-        terminal.watchers.lock().unwrap().insert(watcher.to_string());
+        let first = {
+            let mut watchers = terminal.watchers.lock().unwrap();
+            watchers.insert(watcher.to_string()) && watchers.len() == 1
+        };
+        terminal.unseen.store(false, Ordering::Relaxed);
+        // 人自己开的：别的客户端知道有人看着了，不去接
+        if first && terminal.session.is_empty() {
+            changed();
+        }
         let mut data: Vec<u8> = terminal.output.lock().unwrap().iter().copied().collect();
         if let Some(cut) = most.and_then(|most| data.len().checked_sub(most)).filter(|cut| *cut > 0) {
             let line = data[cut..].iter().position(|byte| *byte == b'\n').map_or(0, |at| at + 1);
@@ -49336,14 +49454,17 @@ mod pty {
     }
 
     pub fn detach(id: &str, watcher: &str) -> Result<Value, String> {
-        find(id)?.watchers.lock().unwrap().remove(watcher);
+        if find(id)?.leave(watcher) {
+            changed();
+        }
         Ok(json!({}))
     }
 
     /// 连接断了：不再推给它
     pub fn forget(watcher: &str) {
-        for terminal in TERMINALS.lock().unwrap().values() {
-            terminal.watchers.lock().unwrap().remove(watcher);
+        let left = TERMINALS.lock().unwrap().values().filter(|terminal| terminal.leave(watcher)).count();
+        if left > 0 {
+            changed();
         }
     }
 
@@ -49467,6 +49588,11 @@ mod pty {
                     unsafe { libc::kill(-pid, libc::SIGKILL) };
                 });
             }
+            fn busy(&self) -> bool {
+                use std::os::fd::AsRawFd;
+                // 前台那组不是 shell 自己
+                unsafe { libc::tcgetpgrp(self.master.lock().unwrap().as_raw_fd()) != self.pid }
+            }
         }
         let pty = Unix { master: Mutex::new(std::fs::File::from(master)), pid };
         let waiter = Box::new(move || child.wait().ok().and_then(|status| status.code()));
@@ -49569,6 +49695,45 @@ mod pty {
             pub fn WaitForSingleObject(handle: HANDLE, milliseconds: u32) -> u32;
             pub fn GetExitCodeProcess(handle: HANDLE, code: *mut u32) -> i32;
             pub fn TerminateProcess(handle: HANDLE, code: u32) -> i32;
+            pub fn CreateToolhelp32Snapshot(flags: u32, process: u32) -> HANDLE;
+            pub fn Process32FirstW(snapshot: HANDLE, entry: *mut PROCESSENTRY32W) -> i32;
+            pub fn Process32NextW(snapshot: HANDLE, entry: *mut PROCESSENTRY32W) -> i32;
+        }
+
+        #[repr(C)]
+        pub struct PROCESSENTRY32W {
+            pub dwSize: u32,
+            pub cntUsage: u32,
+            pub th32ProcessID: u32,
+            pub th32DefaultHeapID: usize,
+            pub th32ModuleID: u32,
+            pub cntThreads: u32,
+            pub th32ParentProcessID: u32,
+            pub pcPriClassBase: i32,
+            pub dwFlags: u32,
+            pub szExeFile: [u16; 260],
+        }
+
+        pub const TH32CS_SNAPPROCESS: u32 = 2;
+
+        /// 这个进程起过、还在的有没有
+        pub fn has_children(process: u32) -> bool {
+            unsafe {
+                let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+                if snapshot as isize == -1 {
+                    return false;
+                }
+                let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+                entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+                let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+                let mut found = false;
+                while more && !found {
+                    found = entry.th32ParentProcessID == process;
+                    more = Process32NextW(snapshot, &mut entry) != 0;
+                }
+                CloseHandle(snapshot);
+                found
+            }
         }
     }
 
@@ -49652,6 +49817,7 @@ mod pty {
                 input: Mutex<std::fs::File>,
                 console: usize,
                 process: usize,
+                pid: u32,
             }
             // 句柄只在这个结构里用，几个线程经锁、按值传
             unsafe impl Send for Windows {}
@@ -49670,9 +49836,12 @@ mod pty {
                         ClosePseudoConsole(self.console as HPCON);
                     }
                 }
+                fn busy(&self) -> bool {
+                    has_children(self.pid)
+                }
             }
-            let process = information.hProcess as usize;
-            let pty = Windows { input: Mutex::new(std::fs::File::from_raw_handle(input_write)), console: console as usize, process };
+            let (process, pid) = (information.hProcess as usize, information.dwProcessId);
+            let pty = Windows { input: Mutex::new(std::fs::File::from_raw_handle(input_write)), console: console as usize, process, pid };
             let reader = std::fs::File::from_raw_handle(output_read);
             let waiter = Box::new(move || {
                 let handle = process as HANDLE;
@@ -49694,7 +49863,7 @@ mod pty {
         fn runs_a_shell_and_replays() {
             let id = format!("test-{}", std::process::id());
             let dir = std::env::temp_dir();
-            open(&id, "s1", &dir, 80, 24, Some("echo edith-$((40+2))"), "nobody").unwrap();
+            open(&id, "s1", &dir, 80, 24, Some("echo edith-$((40+2))"), None, "nobody").unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let replay = loop {
                 let replay = attach(&id, "nobody", None).unwrap();

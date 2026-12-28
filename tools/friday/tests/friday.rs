@@ -1800,6 +1800,139 @@ fn terminals_live_in_the_resident_part() {
     assert!(wait_until(15, || !home.join("friday").join("serve.json").exists()), "常驻的那份没退");
 }
 
+/// 人自己在一个目录开的终端（不给会话）：客户端走了照跑，再来的接着看；不认得的客户端不给它看；没人看、停在提示符上的到时候收掉，
+/// 在跑的留着，请常驻那份换新版时也等它
+#[test]
+fn a_shell_of_ones_own_outlives_its_client() {
+    use base64::Engine;
+    let home = scratch("friday-own-shell");
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    write_session(&home, &work);
+    let client = |features: Value| {
+        let mut client = Client::start_with(&home, &work, &[("EDITH_FRIDAY_HUB", "nobrains"), ("EDITH_FRIDAY_SHELL_IDLE", "14")]);
+        let hello = client.send("hello", json!({ "protocol": 1, "features": features }));
+        let hello = client.reply_within(20, hello)["result"].clone();
+        (client, hello)
+    };
+    let ids = |state: &Value| -> Vec<String> {
+        state["terminals"].as_array().unwrap().iter().map(|terminal| terminal["id"].as_str().unwrap().to_string()).collect()
+    };
+    let say = |client: &mut Client, id: &str, text: &str| {
+        let data = base64::engine::general_purpose::STANDARD.encode(text);
+        let write = client.send("term.write", json!({ "id": id, "data": data }));
+        assert!(client.reply(write).get("error").is_none());
+    };
+    let wait = if cfg!(windows) { 60 } else { 20 };
+    // 等到打出 needle：接上时重放的也算
+    let shows = |client: &mut Client, id: &str, needle: &str| {
+        let decode = |data: &Value| base64::engine::general_purpose::STANDARD.decode(data.as_str().unwrap_or("")).unwrap();
+        let attach = client.send("term.attach", json!({ "id": id }));
+        let mut seen = decode(&client.reply(attach)["result"]["data"]);
+        let deadline = Instant::now() + Duration::from_secs(wait);
+        while !String::from_utf8_lossy(&seen).contains(needle) {
+            assert!(Instant::now() < deadline, "没打出 {needle}：{}", String::from_utf8_lossy(&seen));
+            seen.extend(decode(&client.event_within(wait, "term.output", |params| params["id"] == id)["params"]["data"]));
+        }
+    };
+    let (mut first, hello) = client(json!(["shells"]));
+    assert!(hello["server"]["features"].as_array().unwrap().contains(&json!("shells")), "{hello}");
+    for id in ["甲", "乙"] {
+        let open = client_open(&mut first, id, &work);
+        assert!(open.get("error").is_none(), "{open}");
+    }
+    let listed = first.event("terminals", |params| params["terminals"].as_array().unwrap().len() == 2)["params"].clone();
+    assert!(
+        listed["terminals"].as_array().unwrap().iter().all(|one| one["conversationID"] == "" && one["directory"] == json!(work)),
+        "{listed}"
+    );
+    // 起好了再打：Windows 上早了会被吞掉
+    let ready = if cfg!(windows) { "PS " } else { "" };
+    shows(&mut first, "甲", ready);
+    shows(&mut first, "乙", ready);
+    std::thread::sleep(Duration::from_millis(1500));
+    // 看见它跑起来了再往下：shell 起得慢时，打的字先攒着
+    let (slow, enter) = if cfg!(windows) {
+        ("echo begin-$(3+4); ping -n 21 127.0.0.1 > $null; echo edith-$(40+2)", "\r")
+    } else {
+        ("sh -c 'echo begin-$((3+4)); sleep 20; echo edith-$((40+2))'", "\n")
+    };
+    say(&mut first, "甲", &format!("{slow}{enter}"));
+    shows(&mut first, "甲", "begin-7");
+    std::thread::sleep(Duration::from_millis(if cfg!(windows) { 1500 } else { 0 }));
+    // 请常驻那份换新版：里面有东西在跑，先不换
+    let registered: Value = serde_json::from_slice(&std::fs::read(home.join("friday").join("serve.json")).unwrap()).unwrap();
+    let mut stream = TcpStream::connect(registered["address"].as_str().unwrap()).unwrap();
+    writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "method": "auth", "params": { "token": registered["token"] } })).unwrap();
+    writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "id": 1, "method": "serve.retire", "params": {} })).unwrap();
+    let busy = BufReader::new(stream.try_clone().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+        .find(|message| message["id"] == 1)
+        .unwrap();
+    assert_eq!(busy["result"]["busy"], 1, "{busy}");
+    drop(stream);
+    // 客户端走了
+    first.close_gateway();
+    let left = Instant::now();
+    // 不认得这种终端的（Friday 照会话 id 解，解不出整份都丢）：不给它
+    let (mut other, hello) = client(json!([]));
+    assert_eq!(ids(&hello["state"]["terminals"]), Vec::<String>::new(), "{hello}");
+    other.close_gateway();
+    std::thread::sleep(Duration::from_secs(25).saturating_sub(left.elapsed()));
+    // 换一个客户端来：闲着的收掉了；在跑的没人看着时跑完了，还没换新版，看得到它打出的
+    let (mut second, hello) = client(json!(["shells"]));
+    assert_eq!(ids(&hello["state"]["terminals"]), ["甲"], "{hello}");
+    assert_eq!(hello["state"]["terminals"]["terminals"][0]["watched"], false, "{hello}");
+    shows(&mut second, "甲", "edith-42");
+    // 看过了：换新版（刚才请过），没了就说
+    second.event_within(wait, "terminals", |params| params["terminals"].as_array().unwrap().is_empty());
+}
+
+/// 经 SSH 转发来的密钥：在常驻那份里开的终端也用得上，换了一条线再连上来的照样
+#[test]
+#[cfg(unix)]
+fn a_shell_of_ones_own_keeps_the_forwarded_keys() {
+    let home = scratch("friday-own-keys");
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    write_session(&home, &work);
+    let came = work.join("came");
+    let connect = |agent: Option<&str>| {
+        let agent = agent.map(|name| home.join(name));
+        agent.iter().for_each(|agent| std::fs::write(agent, "").unwrap());
+        let agent = agent.map(|agent| agent.to_string_lossy().into_owned()).unwrap_or_default();
+        let env = [("EDITH_FRIDAY_HUB", "nobrains"), ("SHELL", "/bin/sh"), ("SSH_CONNECTION", "1 2 3 4"), ("SSH_AUTH_SOCK", &agent)];
+        let mut client = Client::start_with(&home, &work, &env);
+        client.request("hello", json!({ "protocol": 1, "features": ["shells"] }));
+        client
+    };
+    let ask = |client: &mut Client| {
+        use base64::Engine;
+        let _ = std::fs::remove_file(&came);
+        let data = base64::engine::general_purpose::STANDARD.encode("readlink \"$SSH_AUTH_SOCK\" > came.new; mv came.new came\n");
+        client.request("term.write", json!({ "id": "甲", "data": data }));
+        assert!(wait_until(20, || came.exists()), "没跑");
+        PathBuf::from(std::fs::read_to_string(&came).unwrap().trim())
+    };
+    let mut first = connect(Some("one"));
+    let open = client_open(&mut first, "甲", &work);
+    assert!(open.get("error").is_none(), "{open}");
+    assert_eq!(ask(&mut first), home.join("one"));
+    first.close_gateway();
+    // 没转发的来了：不动它（留着它不丢：丢的时候会把常驻那份也收掉）
+    let mut plain = connect(None);
+    plain.close_gateway();
+    let mut second = connect(Some("two"));
+    assert_eq!(ask(&mut second), home.join("two"));
+}
+
+fn client_open(client: &mut Client, id: &str, work: &Path) -> Value {
+    let open = client.send("term.open", json!({ "id": id, "cols": 80, "rows": 24, "workingDirectory": work.to_string_lossy() }));
+    client.reply(open)
+}
+
 /// 常驻的那份换新的（升级、闲够了退）那几秒里照样有人在用：一句都不白问，换上的是新的一份
 #[test]
 fn nothing_is_lost_while_the_resident_changes_over() {
