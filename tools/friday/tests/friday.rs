@@ -1864,7 +1864,7 @@ fn a_shell_of_ones_own_outlives_its_client() {
         |params: &Value, id: &str| params["terminals"].as_array().unwrap().iter().find(|one| one["id"] == id).cloned().unwrap_or_default();
     let command = if cfg!(windows) { "ping" } else { "sh -c echo begin-$((3+4)); sleep 20" };
     let told = first.event_within(wait, "terminals", |params| one(params, "甲")["busy"] == true)["params"].clone();
-    assert!(one(&told, "甲")["doing"].as_str().is_some_and(|doing| doing.starts_with(command)), "{told}");
+    assert!(one(&told, "甲")["doing"].as_str().is_some_and(|doing| doing.replace('\'', "").contains(command)), "{told}");
     assert_eq!((&one(&told, "乙")["busy"], &one(&told, "乙")["doing"]), (&json!(false), &Value::Null), "{told}");
     std::thread::sleep(Duration::from_millis(if cfg!(windows) { 1500 } else { 0 }));
     // 请常驻那份换新版：里面有东西在跑，先不换
@@ -1893,7 +1893,7 @@ fn a_shell_of_ones_own_outlives_its_client() {
     assert_eq!(ids(&hello["state"]["terminals"]), ["甲"], "{hello}");
     let left = one(&hello["state"]["terminals"], "甲");
     assert_eq!((&left["watched"], &left["busy"], &left["unseen"]), (&json!(false), &json!(false), &json!(true)), "{left}");
-    assert!(left["doing"].as_str().is_some_and(|doing| doing.starts_with(command)) && left["since"].is_string(), "{left}");
+    assert!(left["doing"].as_str().is_some_and(|doing| doing.replace('\'', "").contains(command)) && left["since"].is_string(), "{left}");
     shows(&mut second, "甲", "edith-42");
     second.event_within(wait, "terminals", |params| one(params, "甲")["unseen"] == false);
     // 看过了：换新版（刚才请过），没了就说
@@ -2007,7 +2007,12 @@ fn a_command_says_how_it_went() {
         std::fs::create_dir_all(&temp).unwrap();
         write_session(&home, &work);
         let kept = temp.to_string_lossy();
-        let env = [("EDITH_FRIDAY_HUB", "nobrains"), ("SHELL", shell), ("TMPDIR", &*kept), ("TEMP", &*kept), ("TMP", &*kept)];
+        // 没有自己的配置的，zsh 头一次起来要先问一句，打的头一个字就没了
+        std::fs::write(home.join(".zshenv"), "skip_global_compinit=1\n").unwrap();
+        std::fs::write(home.join(".zshrc"), "").unwrap();
+        let own = home.to_string_lossy();
+        let temps = ["TMPDIR", "TEMP", "TMP"].map(|name| (name, &*kept));
+        let env = [("EDITH_FRIDAY_HUB", "nobrains"), ("SHELL", shell), ("ZDOTDIR", &*own), temps[0], temps[1], temps[2]];
         let mut client = Client::start_with(&home, &work, &env);
         client.request("hello", json!({ "protocol": 1, "features": ["shells"] }));
         let open = client_open(&mut client, "甲", &work);
@@ -2023,10 +2028,12 @@ fn a_command_says_how_it_went() {
             std::thread::sleep(Duration::from_millis(1500));
         }
         let lines = if cfg!(windows) {
-            [("ping -n 6 127.0.0.1 > $null; cmd /c exit 3\r", 3), ("ping -n 6 127.0.0.1 > $null\r", 0)]
+            [("$FOO_TOKEN = 'abc'; ping -n 6 127.0.0.1 > $null; cmd /c exit 3\r", 3), ("ping -n 6 127.0.0.1 > $null\r", 0)]
         } else {
-            [("sleep 4; (exit 3)\n", 3), ("sleep 4\n", 0)]
+            [("FOO_TOKEN=abc sleep 4; (exit 3)\n", 3), ("for i in 1 2 3; do sleep 1.5; done\n", 0)]
         };
+        // 照打的整行写，密钥遮住。认不得的 shell、老的 bash（macOS 自带的）写看到的那条
+        let old = shell == "/bin/sh" || shell == "/bin/bash" && cfg!(target_os = "macos");
         let mut last = Value::Null;
         for (line, code) in lines {
             let data = base64::engine::general_purpose::STANDARD.encode(line);
@@ -2037,6 +2044,12 @@ fn a_command_says_how_it_went() {
             };
             let on = client.event_within(wait, "terminals", |params| is(params, true))["params"]["terminals"][0].clone();
             assert!(on.get("code").is_none(), "{shell} {on}");
+            let doing = match (old, code) {
+                (true, 3) => "sleep 4".to_string(),
+                (true, _) => "sleep 1.5".to_string(),
+                _ => line.trim_end().replace("abc", "••••"),
+            };
+            assert_eq!(on["doing"], doing, "{shell} {on}");
             last = on["since"].clone();
             let over = client.event_within(wait, "terminals", |params| {
                 let one = &params["terminals"][0];
@@ -2044,7 +2057,7 @@ fn a_command_says_how_it_went() {
             })["params"]["terminals"][0]
                 .clone();
             let told = if shell == "/bin/sh" { Value::Null } else { json!(code) };
-            assert_eq!(over["code"], told, "{shell} {line} {over}");
+            assert_eq!((&over["code"], &over["doing"]), (&told, &on["doing"]), "{shell} {line} {over}");
             last = over["since"].clone();
         }
         // 记退出码的临时文件跟着终端走
@@ -2086,6 +2099,8 @@ fn a_command_put_behind_keeps_its_terminal() {
         let one = &params["terminals"][0];
         let mut now = one["background"].clone();
         for back in now.as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
+            // 新的 bash 说得出打的整行
+            back["name"] = json!(back["name"].as_str().unwrap().trim_end_matches(" | cat"));
             assert!(
                 back.remove("group").is_some_and(|group| group.as_u64() > Some(1))
                     && back.remove("since").is_some_and(|since| since.is_string())

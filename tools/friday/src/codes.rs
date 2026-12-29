@@ -1,8 +1,12 @@
-//! 终端里的命令成没成，只有 shell 自己知道：起它的时候带一小段，每条命令完了往临时文件里记一个退出码。
-//! 人自己的配置照常读、一个字不改。不认识的 shell、配置里把提示符钩子整个换掉的没有，照旧只说跑完了。
+//! 终端里的命令成没成、人打的整行是什么，只有 shell 自己知道：起它的时候带一小段，打了一行记下这一行，完了记一个退出码，
+//! 都在临时文件里。人自己的配置照常读、一个字不改。不认识的 shell、配置里把提示符钩子整个换掉的没有，照旧只说跑完了、
+//! 写看到的那个进程；老的 bash（4.4 以前，macOS 自带的）只有退出码。
 //! 同桌面客户端的 codes.rs（本机的它自己记；改了两处一起改，各种配置的测试在那边）。
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+use crate::typed::Typed;
 
 /// 一个终端的：放在自己的临时目录里，关了就删
 pub struct Codes(PathBuf);
@@ -28,6 +32,26 @@ impl Codes {
     pub fn after(&self, at: u64) -> Option<i32> {
         std::fs::read_to_string(self.file()).ok()?.get(at as usize..)?.lines().next()?.trim().parse().ok()
     }
+
+    /// 刚打的那一行：since（Unix 秒）以后打的才算。早就打了的是别的命令：shell 换成别的了，没人再记
+    pub fn line(&self, since: i64) -> Option<Typed> {
+        let path = self.0.join("typed");
+        let at = path.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        // 差一两秒是取整的
+        if (at.as_secs() as i64) < since - 1 {
+            return None;
+        }
+        let mut text = Vec::new();
+        std::fs::File::open(path).ok()?.take(4096).read_to_end(&mut text).ok()?;
+        let text = String::from_utf8_lossy(&text);
+        if !self.0.join("before").exists() {
+            return Typed::of(&text, true);
+        }
+        // bash 说的是历史里最后一条（「  12  make」）。带问号的和打之前一样：是又打了一遍，还是没记上，分不出来
+        let line = text.trim_start_matches('?');
+        let said = line.trim_start().trim_start_matches(|c: char| c.is_ascii_digit());
+        Typed::of(said.get(2..)?, line.len() == text.len())
+    }
 }
 
 impl Drop for Codes {
@@ -47,6 +71,8 @@ fn make(program: &str, login: bool, was: Option<String>) -> Option<Kit> {
     let codes = Codes(std::env::temp_dir().join(format!("edith-shell-{}", uuid::Uuid::new_v4().simple())));
     let dir = codes.0.to_str()?.to_string();
     let file = codes.file().to_str()?.to_string();
+    let typed = codes.0.join("typed").to_str()?.to_string();
+    let before = codes.0.join("before").to_str()?.to_string();
     let quoted = |text: &str| format!("'{}'", text.replace('\'', r"'\''"));
     let own = login.then(|| "-l".to_string());
     let (script, args, env) = match name.as_str() {
@@ -61,16 +87,18 @@ fn make(program: &str, login: bool, was: Option<String>) -> Option<Kit> {
             (Some(("bashrc", BASH.replace("@READ@", read))), vec!["--rcfile".into(), format!("{dir}/bashrc")], None)
         }
         "fish" => {
-            let file = file.replace('\\', r"\\").replace('\'', r"\'");
-            (None, own.into_iter().chain(["-C".into(), FISH.replace("@FILE@", &format!("'{file}'"))]).collect(), None)
+            let quoted = |text: &str| format!("'{}'", text.replace('\\', r"\\").replace('\'', r"\'"));
+            (
+                None,
+                own.into_iter().chain(["-C".into(), FISH.replace("@FILE@", &quoted(&file)).replace("@TYPED@", &quoted(&typed))]).collect(),
+                None,
+            )
         }
         "powershell" | "pwsh" => {
             use base64::Engine;
-            let script: Vec<u8> = POWERSHELL
-                .replace("@FILE@", &format!("'{}'", file.replace('\'', "''")))
-                .encode_utf16()
-                .flat_map(u16::to_le_bytes)
-                .collect();
+            let quoted = |text: &str| format!("'{}'", text.replace('\'', "''"));
+            let script = POWERSHELL.replace("@FILE@", &quoted(&file)).replace("@TYPED@", &quoted(&typed));
+            let script: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
             let script = base64::engine::general_purpose::STANDARD.encode(script);
             (None, ["-NoLogo", "-NoExit", "-EncodedCommand", &script].map(str::to_string).to_vec(), None)
         }
@@ -83,29 +111,44 @@ fn make(program: &str, login: bool, was: Option<String>) -> Option<Kit> {
     maker.create(&codes.0).ok()?;
     std::fs::write(codes.file(), "").ok()?;
     if let Some((name, script)) = script {
-        std::fs::write(codes.0.join(name), script.replace("@FILE@", &quoted(&file))).ok()?;
+        std::fs::write(
+            codes.0.join(name),
+            script.replace("@FILE@", &quoted(&file)).replace("@TYPED@", &quoted(&typed)).replace("@BEFORE@", &quoted(&before)),
+        )
+        .ok()?;
     }
     Some(Kit { args, env, codes })
 }
 
-const ZSH: &str = r#"# EDITH 的终端：每条命令完了记一下退出码，好说它成没成。你自己的配置照常读
+const ZSH: &str = r#"# EDITH 的终端：打了一行记下是什么，完了记下退出码，好说哪条成没成。你自己的配置照常读
 @BACK@
 _edith_said() {
   { builtin print -r -- $? >> @FILE@ } 2>/dev/null
 }
+_edith_typed() {
+  { builtin print -rn -- "${1##[[:space:]]*}" >| @TYPED@ } 2>/dev/null
+}
 precmd_functions=(_edith_said $precmd_functions)
+preexec_functions=(_edith_typed $preexec_functions)
 [[ ! -r ${ZDOTDIR-$HOME}/.zshenv ]] || source ${ZDOTDIR-$HOME}/.zshenv
 "#;
 
-/// 里面再开的 bash 不记（set -a 会把函数也传下去）
-const BASH: &str = r#"# EDITH 的终端：每条命令完了记一下退出码，好说它成没成。你自己的配置照常读
+/// 里面再开的 bash 不记（set -a 会把函数也传下去）。PS0 是打了一行、还没跑的时候
+const BASH: &str = r#"# EDITH 的终端：打了一行记下是什么，完了记下退出码，好说哪条成没成。你自己的配置照常读
 @READ@
 _edith_pid=$$
 _edith_said() {
   local code=$?
-  [ $$ != "$_edith_pid" ] || builtin echo $code >>@FILE@
+  [ $$ != "$_edith_pid" ] || { builtin echo $code >>@FILE@; HISTTIMEFORMAT= builtin history 1 >|@BEFORE@; }
   return $code
 }
+_edith_typed() {
+  [ $$ = "$_edith_pid" ] || return
+  local line=$(HISTTIMEFORMAT= builtin history 1)
+  [ "$line" != "$(<@BEFORE@)" ] || line=?$line
+  builtin printf %s "$line" >|@TYPED@
+}
+{ PS0='$({ _edith_typed; } 2>/dev/null)'${PS0-}; } 2>/dev/null
 { PROMPT_COMMAND="{ _edith_said; } 2>/dev/null"${PROMPT_COMMAND:+$'\n'$PROMPT_COMMAND}; } 2>/dev/null
 "#;
 
@@ -115,7 +158,8 @@ elif [ -r ~/.bash_login ]; then . ~/.bash_login
 elif [ -r ~/.profile ]; then . ~/.profile
 fi"#;
 
-const FISH: &str = "function _edith_said --on-event fish_postexec; set -l code $status; test -w @FILE@; and echo $code >>@FILE@; end";
+const FISH: &str = "function _edith_said --on-event fish_postexec; set -l code $status; test -w @FILE@; and echo $code >>@FILE@; end
+function _edith_typed --on-event fish_preexec; test -w @FILE@; and string match -rv '^\\s' -- \"$argv[1]\" >@TYPED@; end";
 
 /// $? 说没成、退出码又是 0 的说不准：写个问号，当不知道
 const POWERSHELL: &str = r#"$global:_edith_prompt = $function:prompt
@@ -125,4 +169,12 @@ function global:prompt {
   Add-Content -LiteralPath @FILE@ -Value $code -ErrorAction Ignore
   if (!$ok) { Write-Error '-' -ErrorAction Ignore }
   & $global:_edith_prompt
+}
+if ($function:PSConsoleHostReadLine) {
+  $global:_edith_read = $function:PSConsoleHostReadLine
+  function global:PSConsoleHostReadLine {
+    $line = & $global:_edith_read
+    try { [IO.File]::WriteAllText(@TYPED@, $line) } catch {}
+    $line
+  }
 }"#;

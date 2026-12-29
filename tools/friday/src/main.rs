@@ -30,6 +30,7 @@ mod claims;
 mod codes;
 #[cfg(windows)]
 mod desktop;
+mod typed;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Seek, Write};
@@ -49118,6 +49119,7 @@ mod pty {
     use serde_json::{Value, json};
 
     use crate::codes::Codes;
+    use crate::typed::{self, Typed};
 
     /// 重放最多留多少输出
     const KEEP: usize = 512 * 1024;
@@ -49149,6 +49151,8 @@ mod pty {
         /// 哪一组进程
         group: u32,
         name: String,
+        /// 名字是人打的那一行：不跟着里面跑到哪条换
+        whole: bool,
         paused: bool,
         /// 什么时候起的；完了的是什么时候完的（Unix 秒）
         since: i64,
@@ -49171,24 +49175,44 @@ mod pty {
         done: Vec<Back>,
         /// 让它停的那几组：完了不用再提
         told: Vec<u32>,
+        /// 上一眼是什么时候
+        at: i64,
     }
 
     impl Behind {
         /// 看到不在前台的有 now 这些、前台是 front 那组。连着两眼都在的才算：提示符、补全也常起一闪就没的。变了回 true。
-        /// 没有了的就是跑完了；叫回前台的不是；停着时没有的是人结束的，不提。alone：现在没人看着
-        fn look(&mut self, now: Option<(Vec<Back>, u32)>, at: i64, alone: bool) -> bool {
+        /// 没有了的就是跑完了；叫回前台的不是；停着时没有的是人结束的，不提。alone：现在没人看着；
+        /// was：上一眼的前台是哪组、叫什么；line：这个时刻以后打的那一行
+        fn look(
+            &mut self,
+            now: Option<(Vec<Back>, u32)>,
+            at: i64,
+            alone: bool,
+            was: Option<(u32, String)>,
+            line: impl Fn(i64) -> Option<Typed>,
+        ) -> bool {
             let Some((mut now, front)) = now else { return false };
-            // Linux 上什么时候起的是算出来的，每次会差一秒：头一回的为准。循环里正换下一条、问不到名字的：上一眼的为准
+            let has = |all: &[Back], group: u32| all.iter().any(|back| back.group == group);
+            let single = now.iter().filter(|back| !has(&self.last, back.group)).count() == 1;
+            let since = std::mem::replace(&mut self.at, at);
             for back in &mut now {
-                let Some(last) = self.last.iter().find(|last| last.group == back.group) else { continue };
-                back.since = last.since;
-                if back.name == VAGUE {
-                    back.name.clone_from(&last.name);
+                // Linux 上什么时候起的是算出来的，每次会差一秒：头一回的为准。循环里正换下一条、问不到名字的：上一眼的为准
+                if let Some(last) = self.last.iter().find(|last| last.group == back.group) {
+                    (back.since, back.whole) = (last.since, last.whole);
+                    if back.name == VAGUE || back.whole {
+                        back.name.clone_from(&last.name);
+                    }
+                    continue;
+                }
+                // 刚多出来的：按 Ctrl+Z 停下的还叫原来的；刚打的那行是「… &」，多出来的又只有它
+                let typed = || line(since)?.behind().filter(|line| single && line.fits(&back.name)).map(|line| line.short());
+                let stopped = was.as_ref().filter(|was| was.0 == back.group).map(|was| was.1.clone());
+                if let Some(name) = stopped.or_else(typed) {
+                    (back.name, back.whole) = (name, true);
                 }
             }
             // 先起的在前。进程号用到头会从小的重新来，不能照它排
             now.sort_by_key(|back| back.since);
-            let has = |all: &[Back], group: u32| all.iter().any(|back| back.group == group);
             let over = self.said.iter().filter(|back| !back.paused && back.group != front && !has(&now, back.group));
             self.done.extend(over.filter(|back| !self.told.contains(&back.group)).map(|back| Back {
                 since: at,
@@ -49232,12 +49256,26 @@ mod pty {
         /// 起这条的时候退出码记到哪了；它完了记的
         from: u64,
         code: Option<i32>,
+        /// 最近一次看到停在提示符上：这以后打的那一行才是在跑的（Unix 秒）
+        idle: i64,
     }
 
     impl Job {
-        /// 看到前台是 front（name：它的命令；shell：shell 自己的命令行）。变了、别的客户端要知道回 true。
-        /// 两眼都一样才算：一下就完的 ls 不提
-        fn look(&mut self, front: Option<u32>, name: impl Fn(u32) -> Option<String>, shell: &str) -> bool {
+        /// 前台现在是哪组、叫什么
+        fn front(&self) -> Option<(u32, String)> {
+            self.front.0.filter(|_| self.busy && !self.name.is_empty()).map(|front| (front, self.name.clone()))
+        }
+
+        /// at 这时看到前台是 front（name：它的命令；shell：shell 自己的命令行；line：这个时刻以后打的那一行）。
+        /// 变了、别的客户端要知道回 true。两眼都一样才算：一下就完的 ls 不提
+        fn look(
+            &mut self,
+            at: i64,
+            front: Option<u32>,
+            name: impl Fn(u32) -> Option<String>,
+            shell: &str,
+            line: impl Fn(i64) -> Option<Typed>,
+        ) -> bool {
             self.front = (front, if front == self.front.0 { self.front.1.saturating_add(1) } else { 1 });
             self.turned = if front.is_some() == self.busy { 0 } else { self.turned + 1 };
             let turned = self.turned >= 2;
@@ -49247,12 +49285,23 @@ mod pty {
                     (self.vague, self.stopped, self.name) = (true, false, String::new());
                 }
             }
+            // 头一眼看到有东西在跑时不算：那行是在这之前打的
+            if !self.busy && front.is_none() {
+                self.idle = at;
+            }
             // 循环里一条接一条的不跟着换名字；接着跑的下一条站住了才换
             if !self.busy || !self.vague && self.front.1 != 2 {
                 return turned;
             }
+            let seen = front.and_then(name);
+            // 照人打的那一行写：里面跑到哪条都是它，接着又打了一行才换
+            if let Some(line) = line(self.idle).filter(|line| line.fits(seen.as_deref().unwrap_or(VAGUE))) {
+                self.vague = false;
+                let was = std::mem::replace(&mut self.name, line.short());
+                return turned || was != self.name;
+            }
             // 刚分出来、还没换成那条命令的，看着和 shell 一样；shell 自己在忙（循环、read）也是：别的都没有才这么叫
-            let named = front.and_then(name).filter(|name| name != shell || self.vague && self.front.1 >= 2);
+            let named = seen.filter(|name| name != shell || self.vague && self.front.1 >= 2);
             let Some(name) = named else {
                 // 一直问不到：先这么叫，问到了再换
                 let nameless = self.name.is_empty() && self.front.1 > 2;
@@ -49287,8 +49336,7 @@ mod pty {
         let (program, rest) = if script { (rest[0].as_str(), &rest[1..]) } else { (program, rest) };
         let line = std::iter::once(program).chain(rest.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
         let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
-        let short: String = line.chars().take(120).collect();
-        (!short.is_empty()).then_some(if short.len() < line.len() { format!("{short}…") } else { short })
+        (!line.is_empty()).then(|| typed::short(&line))
     }
 
     /// 这个进程的命令行
@@ -49507,26 +49555,34 @@ mod pty {
     pub fn look() {
         let mut turned = false;
         for terminal in own().iter().filter(|terminal| terminal.running.load(Ordering::Relaxed)) {
+            let at = seconds();
             // 先看记到哪了：前台还有东西的话，它的还没记上
             let codes = terminal.codes.as_ref();
             let told = codes.map_or(0, Codes::len);
             let front = terminal.pty.front();
-            {
+            let line = |since| codes?.line(since);
+            let before = {
                 let mut job = terminal.job.lock().unwrap();
+                let before = job.front();
                 let was = std::mem::take(&mut job.due) || job.busy;
-                if job.look(front, command_of, &terminal.shell) {
+                if job.look(at, front, command_of, &terminal.shell, line) {
                     job.hear(told, |at| codes?.after(at));
                     turned = true;
                 }
                 job.due = was && !job.busy && terminal.unseen(&job);
-            }
+                before
+            };
             let alone = terminal.watchers.lock().unwrap().is_empty();
-            let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |since| since.as_secs() as i64);
-            turned |= terminal.behind.lock().unwrap().look(terminal.pty.behind(&terminal.shell), now, alone);
+            let behind = terminal.pty.behind(&terminal.shell);
+            turned |= terminal.behind.lock().unwrap().look(behind, at, alone, before, line);
         }
         if turned {
             changed();
         }
+    }
+
+    fn seconds() -> i64 {
+        std::time::UNIX_EPOCH.elapsed().map_or(0, |since| since.as_secs() as i64)
     }
 
     fn own() -> Vec<Arc<Terminal>> {
@@ -49986,7 +50042,7 @@ mod pty {
                     // 括号里的一串、后台的循环：看着和 shell 一样，说它正在跑的那条
                     let name = |pid: i32| command_of(pid as u32).filter(|name| name != shell);
                     let name = name(pid).or_else(|| children(pid).into_iter().find_map(name)).unwrap_or_else(|| VAGUE.into());
-                    all.push(Back { group: group as u32, name, paused: state.paused, since: state.since, unseen: false });
+                    all.push(Back { group: group as u32, name, whole: false, paused: state.paused, since: state.since, unseen: false });
                 }
                 Some((all, front as u32))
             }
@@ -50366,7 +50422,7 @@ mod pty {
             // 0 是 shell 自己（刚分出来的也像它）
             let name = |pid: u32| Some(if pid == 0 { "sh".to_string() } else { format!("第{pid}条") });
             let mut job = Job::default();
-            let mut look = |front: Option<u32>| (job.look(front, name, "sh"), job.busy, job.name.clone());
+            let mut look = |front: Option<u32>| (job.look(100, front, name, "sh", |_| None), job.busy, job.name.clone());
             let was = |told: bool, busy: bool, name: &str| (told, busy, name.to_string());
             // 一下就完的不提
             assert_eq!([Some(1), None, None].map(&mut look), [was(false, false, ""), was(false, false, ""), was(false, false, "")]);
@@ -50400,7 +50456,7 @@ mod pty {
             let mut job = Job::default();
             let known = |pid: u32| (pid != 9).then(|| "看清了".to_string());
             assert_eq!(
-                [9, 9, 9, 9, 8, 8].map(|pid| (job.look(Some(pid), known, "sh"), job.name.clone())),
+                [9, 9, 9, 9, 8, 8].map(|pid| (job.look(100, Some(pid), known, "sh", |_| None), job.name.clone())),
                 [(false, ""), (true, ""), (true, VAGUE), (false, VAGUE), (true, "看清了"), (false, "看清了")]
                     .map(|(told, name)| (told, name.to_string()))
             );
@@ -50423,12 +50479,99 @@ mod pty {
         }
 
         /// 同客户端 peek.rs 的那一条
+        /// 照人打的那一行写
+        #[test]
+        fn writes_what_was_typed() {
+            let name = |pid: u32| Some(if pid == 0 { "sh".to_string() } else { format!("sleep {pid}") });
+            let typed = |line: &str, sure: bool| Typed::of(line, sure);
+            let mut job = Job::default();
+            let mut look = |front: Option<u32>, line: Option<Typed>| (job.look(100, front, name, "sh", |_| line.clone()), job.name.clone());
+            let was = |told: bool, name: &str| (told, name.to_string());
+            // 一眼的不算；一串里跑到哪条、shell 自己在忙，都不改名
+            let all = typed("sleep 1 && sleep 2; read x", true);
+            assert_eq!(look(Some(1), all.clone()), was(false, ""));
+            assert_eq!(look(Some(1), all.clone()), was(true, "sleep 1 && sleep 2; read x"));
+            assert_eq!(
+                [Some(2), Some(2), Some(2), Some(0), Some(0)].map(|front| look(front, all.clone())),
+                [(); 5].map(|_| was(false, "sleep 1 && sleep 2; read x"))
+            );
+            // 完了马上又打了一行，中间没看到停下来：站住了就换
+            assert_eq!(
+                [Some(3), Some(3)].map(|front| look(front, typed("A=1 sleep 3", true))),
+                [was(false, "sleep 1 && sleep 2; read x"), was(true, "A=1 sleep 3")]
+            );
+            // 没有那一行的（又开了一层、叫回来的）：写看到的
+            assert_eq!([Some(4), Some(4)].map(|front| look(front, None)), [was(false, "A=1 sleep 3"), was(true, "sleep 4")]);
+            look(None, None);
+            look(None, None);
+            // 拿不准的：在跑的得真在里面。先看到 shell 自己的，等看清
+            for (pid, line, want) in [(5, "sleep 5; x", "sleep 5; x"), (6, "sleep 5; x", "sleep 6")] {
+                assert_eq!(
+                    [Some(0), Some(pid), Some(pid)].map(|front| look(front, typed(line, false)).1),
+                    [if pid == 5 { "sleep 4" } else { "sleep 5; x" }, want, want]
+                );
+                look(None, None);
+                look(None, None);
+            }
+            // 只问停下来以后打的
+            let mut job = Job::default();
+            job.look(9, None, name, "sh", |_| None);
+            assert!(job.idle == 9 && job.front().is_none());
+            for _ in 0..2 {
+                job.look(100, Some(7), name, "sh", |since| typed("a; sleep 7", true).filter(|_| since == 9));
+            }
+            assert_eq!(job.front(), Some((7, "a; sleep 7".into())));
+
+            // 还不知道叫什么的、上一条完了又只看到一眼的，不拿来叫停下来的那条
+            let mut job = Job::default();
+            for front in [Some(8), Some(8)] {
+                job.look(100, front, |_| None, "sh", |_| None);
+            }
+            assert!(job.busy && job.front().is_none());
+            for front in [Some(8), Some(8), None, None, Some(9)] {
+                job.look(100, front, name, "sh", |_| None);
+            }
+            assert!(job.name == "sleep 8" && job.front().is_none());
+
+            // 放到后台的
+            let back = |group: u32| Back {
+                group,
+                name: format!("sleep {group}"),
+                whole: false,
+                paused: false,
+                since: group as i64,
+                unseen: false,
+            };
+            let mut all = Behind::default();
+            let mut look = |now: &[u32], was: Option<(u32, String)>, line: Option<Typed>| {
+                for _ in 0..2 {
+                    all.look(Some((now.iter().map(|g| back(*g)).collect(), 90)), 100, false, was.clone(), |_| line.clone());
+                }
+                all.said.iter().map(|b| b.name.clone()).collect::<Vec<_>>()
+            };
+            assert_eq!(look(&[1], None, typed("while :; do sleep 1; done &", true)), ["while :; do sleep 1; done"]);
+            // 之后打的不是说它；停下来的那条还叫原来的
+            assert_eq!(look(&[1, 2], None, typed("make", true)), ["while :; do sleep 1; done", "sleep 2"]);
+            assert_eq!(
+                look(&[1, 2, 3], Some((3, "A=1 make".into())), typed("vim &", true)),
+                ["while :; do sleep 1; done", "sleep 2", "A=1 make"]
+            );
+            // 一下多出两条：分不出是哪条；拿不准的也得真在里面
+            assert_eq!(look(&[1, 4, 5], None, typed("a & b &", true)), ["while :; do sleep 1; done", "sleep 4", "sleep 5"]);
+            assert_eq!(look(&[1, 6], None, typed("sleep 7 &", false)), ["while :; do sleep 1; done", "sleep 6"]);
+            assert_eq!(look(&[1, 7], None, typed("A=1 sleep 7 &", false)), ["while :; do sleep 1; done", "A=1 sleep 7"]);
+            assert_eq!((look(&[], None, None).len(), all.done.last().map(|b| b.name.clone()).as_deref()), (0, Some("A=1 sleep 7")));
+            // 上一眼以前打的不是它
+            all.look(Some((vec![back(8)], 90)), 200, false, None, |since| typed("x &", since != 100));
+            assert_eq!(all.last[0].name, "sleep 8");
+        }
+
         #[test]
         fn hears_how_it_went() {
             let mut job = Job::default();
             // 记到了哪几个；看之前的长度、前台是谁
             let mut look = |codes: &[i32], front: Option<u32>| {
-                if job.look(front, |pid| Some(format!("第{pid}条")), "sh") {
+                if job.look(100, front, |pid| Some(format!("第{pid}条")), "sh", |_| None) {
                     job.hear(codes.len() as u64, |at| codes.get(at as usize).copied());
                 }
                 (job.name.clone(), job.busy, job.code)
@@ -50449,7 +50592,7 @@ mod pty {
             // 看到的是 shell 自己：只写名字，起它带的那些不写
             let mut job = Job::default();
             for _ in 0..2 {
-                job.look(Some(1), |_| Some("bash --rcfile /x".into()), "bash --rcfile /x");
+                job.look(100, Some(1), |_| Some("bash --rcfile /x".into()), "bash --rcfile /x", |_| None);
             }
             assert_eq!(job.name, "bash");
         }
@@ -50457,9 +50600,10 @@ mod pty {
         /// 同客户端 peek.rs 的那一条
         #[test]
         fn tells_what_is_over_behind() {
-            let back = |group: u32, paused: bool| Back { group, name: format!("后{group}"), paused, since: 10, unseen: false };
+            let back =
+                |group: u32, paused: bool| Back { group, name: format!("后{group}"), whole: false, paused, since: 10, unseen: false };
             // 前台是 90 那组
-            let look = |all: &mut Behind, now: &[Back], alone: bool| all.look(Some((now.to_vec(), 90)), 100, alone);
+            let look = |all: &mut Behind, now: &[Back], alone: bool| all.look(Some((now.to_vec(), 90)), 100, alone, None, |_| None);
             let done = |all: &Behind| all.done.iter().map(|back| (back.group, back.since, back.unseen)).collect::<Vec<_>>();
             let mut all = Behind::default();
             // 一闪就没的不算；什么时候起的认头一回的
@@ -50480,13 +50624,13 @@ mod pty {
             look(&mut all, &[back(2, false), back(3, true)], true);
             look(&mut all, &[back(2, false)], true);
             // shell 没了：什么也不说；完了的记着什么时候完的、有没有人看着
-            assert!(!all.look(None, 100, true) && all.said.len() == 1);
+            assert!(!all.look(None, 100, true, None, |_| None) && all.said.len() == 1);
             assert!(look(&mut all, &[], true) && all.said.is_empty());
             assert_eq!(done(&all), [(2, 100, true)]);
             // 叫回前台的、停着时结束的、让它停的：不算跑完
             for (group, paused, told) in [(90, false, false), (4, true, false), (5, false, true)] {
                 for _ in 0..2 {
-                    all.look(Some((vec![back(group, paused)], 0)), 100, false);
+                    all.look(Some((vec![back(group, paused)], 0)), 100, false, None, |_| None);
                 }
                 all.told.extend(told.then_some(group));
                 assert!(look(&mut all, &[], false) && all.told.is_empty() && all.done.len() == 1, "{group}");
