@@ -2017,7 +2017,7 @@ fn a_command_says_how_it_went() {
         if cfg!(windows) {
             let mut seen = Vec::new();
             while !String::from_utf8_lossy(&seen).contains("PS ") {
-                let data = client.event_within(wait, "terminal.output", |params| params["id"] == "甲")["params"]["data"].clone();
+                let data = client.event_within(wait, "term.output", |params| params["id"] == "甲")["params"]["data"].clone();
                 seen.extend(base64::engine::general_purpose::STANDARD.decode(data.as_str().unwrap()).unwrap());
             }
             std::thread::sleep(Duration::from_millis(1500));
