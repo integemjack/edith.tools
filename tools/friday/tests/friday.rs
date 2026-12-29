@@ -1900,6 +1900,33 @@ fn a_shell_of_ones_own_outlives_its_client() {
     second.event_within(wait, "terminals", |params| params["terminals"].as_array().unwrap().is_empty());
 }
 
+/// 开了终端、一行没打就走了，shell 才慢慢起好：打出来的提示符不算没看过的，换新版不用等人来看
+#[test]
+#[cfg(unix)]
+fn a_shell_nobody_used_does_not_hold_the_resident() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = scratch("friday-unused-shell");
+    let (work, shell, up) = (home.join("work"), home.join("slowsh"), home.join("up"));
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    write_session(&home, &work);
+    std::fs::write(&shell, format!("#!/bin/sh\nsleep 1\necho 'ready $'\ntouch '{}'\nexec cat\n", up.display())).unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let shell = shell.to_string_lossy();
+    let mut client = Client::start_with(&home, &work, &[("EDITH_FRIDAY_HUB", "nobrains"), ("SHELL", &*shell)]);
+    client.request("hello", json!({ "protocol": 1, "features": ["shells"] }));
+    let open = client_open(&mut client, "甲", &work);
+    assert!(open.get("error").is_none(), "{open}");
+    client.close_gateway();
+    assert!(wait_until(10, || up.exists()));
+    std::thread::sleep(Duration::from_millis(500));
+    let registry = home.join("friday").join("serve.json");
+    let entry: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+    let mut stream = TcpStream::connect(entry["address"].as_str().unwrap()).unwrap();
+    writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "method": "auth", "params": { "token": entry["token"] } })).unwrap();
+    writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "id": 1, "method": "serve.retire", "params": {} })).unwrap();
+    assert!(wait_until(10, || !registry.exists()), "没跑过东西也不肯退");
+}
+
 /// 经 SSH 转发来的密钥：在常驻那份里开的终端也用得上，换了一条线再连上来的照样
 #[test]
 #[cfg(unix)]
@@ -2034,8 +2061,8 @@ fn a_command_says_how_it_went() {
         client.request("hello", json!({ "protocol": 1, "features": ["shells"] }));
         let open = client_open(&mut client, "甲", &work);
         assert!(open.get("error").is_none(), "{open}");
-        // Windows 上 PowerShell 起得慢，起好之前打的会被吞掉
-        let wait = if cfg!(windows) { 60 } else { 20 };
+        // Windows 上 PowerShell 起得慢（刚开机、机器又忙时头一回要一分多钟），起好之前打的会被吞掉
+        let wait = if cfg!(windows) { 180 } else { 20 };
         if cfg!(windows) {
             let mut seen = Vec::new();
             while !String::from_utf8_lossy(&seen).contains("PS ") {

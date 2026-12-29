@@ -76,7 +76,7 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   做不了要管理员的事，客户端照旧直接 SSH 过去开。经 SSH 转发来的密钥代理（`SSH_AUTH_SOCK`）每次路径不一样，这样开的 shell 认固定的
   `~/.edith/friday/agent.sock`，谁最近连上来就指到谁的。
   里面在跑什么也写在 `terminals` 里（只有这一种终端有）：`busy`（在跑）、`doing`（最近那条跑得久的命令，写成一行，密钥、密码换成 `••••`，太长截断）、`since`（在跑的是从
-  什么时候起、跑完的是什么时候完的）、`unseen`（打出过没有客户端看着的字，接上去看就清；跑完以后后台的又打出来的不算它的）。每秒看一眼，连着两眼一样才算——一下就完的 `ls` 不提；
+  什么时候起、跑完的是什么时候完的）、`unseen`（打过一行以后，打出过没有客户端看着的字，接上去看就清；shell 刚起好时的提示符不算；跑完以后后台的又打出来的不算它的）。每秒看一眼，连着两眼一样才算——一下就完的 `ls` 不提；
   变了才发 `terminals`。zsh、fish、PowerShell、4.4 起的 bash 照人打的那一整行写（`src/typed.rs`；shell 在跑之前记到 `edith-shell-*/typed`），
   循环、一串命令都是；说不出来的（别的 shell、macOS 自带的 bash 3.2、空格开头的、又开了一层 shell 的、`fg` 叫回来的）写看到的那个进程：循环里一条接一条的不跟着换名字，全是 shell 自己在忙的（循环、`read`）写 shell 的名字。Unix 上前台那组是 shell 自己时
   看终端是不是逐键模式，分得开停在提示符上和正换下一条（dash 不管每个键，分不开，当停着）。Windows 上从外面看不出来：PowerShell
@@ -111,7 +111,7 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   大脑在干这段会话就塞进下一步，闲着就马上开一轮）送回去；一秒内的几行合成一条（`EDITH_FRIDAY_TERM_BATCH_MS`），一个终端最多 30 次
   （`EDITH_FRIDAY_TERM_MAX_PUSHES`）。大脑已经闲够了自己退了就先拉起来再送。跑完的留 90 秒（`EDITH_FRIDAY_TERM_RETAIN`）再收掉，最后的输出
   `read_terminal` 还读得到。网关把这些消息（「（…能力「friday」（command）…）」下面是「[终端 …」）标成汇报（fromAgent，Friday 里不显示），卡片标题同 Friday。
-  **有后台命令在跑时不换新版**：新网关请常驻的那份退（`serve.retire`）时回 `{busy: N}`，新网关先接着用它；它等后台命令都跑完（再过 2 秒，让「跑完了」先送到）自己退。助手正在回一句时、人自己开的终端里有东西在跑、打出过还没人看的字、后台的跑完了还没人看时也一样。
+  **有后台命令在跑时不换新版**：新网关请常驻的那份退（`serve.retire`）时回 `{busy: N}`，新网关先接着用它；它等后台命令都跑完（再过 2 秒，让「跑完了」先送到）自己退。助手正在回一句时、人自己开的终端里有东西在跑、打过一行以后打出过还没人看的字、后台的跑完了还没人看时也一样。
 - **浏览器**：常驻的那份起这台装着的 Chrome / Chromium / Edge 的无头模式（`EDITH_BROWSER` 指定别的），标签按会话开，记在
   `~/.edith/friday/browser/tabs.json`，它重起后按网址重新打开；画面推给看着的客户端。
 - **智能体的浏览器工具**：是常驻那份的动作（`friday__browser_navigate` / `read` / `act` / `screenshot` / `resize` / `tabs` / `hand_over` / `run_js`，

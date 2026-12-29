@@ -49581,7 +49581,9 @@ mod pty {
         watchers: Mutex<HashSet<String>>,
         /// 上次看见有人看着、有东西在跑是什么时候
         needed: Mutex<Instant>,
-        /// 没人看着时又打出过字：等人看过再换新版
+        /// 有人打过一行了：没打过的，出来的只是 shell 起好时的那些字
+        used: AtomicBool,
+        /// 用过以后，没人看着时又打出过字：等人看过再换新版
         unseen: AtomicBool,
         job: Mutex<Job>,
         behind: Mutex<Behind>,
@@ -49736,7 +49738,7 @@ mod pty {
             let watchers: Vec<String> = self.watchers.lock().unwrap().iter().cloned().collect();
             if !watchers.is_empty() {
                 crate::notify_clients(&watchers, "terminal.output", json!({ "id": self.id, "data": base64(data) }));
-            } else {
+            } else if self.used.load(Ordering::Relaxed) {
                 self.unseen.store(true, Ordering::Relaxed);
             }
             // 智能体开的：看有没有要主动告诉它的行
@@ -50003,6 +50005,7 @@ mod pty {
             exit_code: Mutex::new(None),
             watchers: Mutex::new(watcher.into_iter().map(str::to_string).collect()),
             needed: Mutex::new(Instant::now()),
+            used: AtomicBool::new(false),
             unseen: AtomicBool::new(false),
             job: Mutex::default(),
             behind: Mutex::default(),
@@ -50106,6 +50109,7 @@ mod pty {
             job.busy
         };
         if data.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
+            terminal.used.store(true, Ordering::Relaxed);
             terminal.pty.typed();
         }
         terminal.pty.write(data).map_err(|error| format!("写不进终端：{error}"))?;
