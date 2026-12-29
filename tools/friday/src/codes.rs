@@ -3,17 +3,21 @@
 //! 写看到的那个进程；老的 bash（4.4 以前，macOS 自带的）只有退出码。
 //! 同桌面客户端的 codes.rs（本机的它自己记；改了两处一起改，各种配置的测试在那边）。
 
+use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::typed::Typed;
 
 /// 停在提示符上是 Some(None)
 pub type On = Option<Option<SystemTime>>;
 
-/// 一个终端的：放在自己的临时目录里，关了就删
-pub struct Codes(PathBuf);
+/// 临时目录叫什么开头
+const NAME: &str = "edith-shell-";
+
+/// 一个终端的：放在自己的临时目录里，关了就删。开着的时候锁着里面的 held：程序怎么没的锁都会松，别的看得出这个目录没人要了
+pub struct Codes(PathBuf, Option<File>);
 
 /// 起这个 shell 要带的
 pub struct Kit {
@@ -23,8 +27,30 @@ pub struct Kit {
 }
 
 impl Codes {
+    /// 先锁好再放 codes：有 codes 又锁得上的才是没人要的
+    fn new(temp: &Path, id: &str) -> Option<Codes> {
+        let mut codes = Codes(temp.join(format!("{NAME}{id}")), None);
+        #[cfg_attr(windows, allow(unused_mut))]
+        let mut maker = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut maker, 0o700);
+        maker.create(&codes.0).ok()?;
+        let held = codes.0.join("held");
+        // 有的网络盘不会锁：当没有
+        match File::create(&held).and_then(|f| f.lock().map(|()| f)) {
+            Ok(f) => codes.1 = Some(f),
+            Err(_) => _ = std::fs::remove_file(held),
+        }
+        std::fs::write(codes.file(), "").ok()?;
+        Some(codes)
+    }
+
     fn file(&self) -> PathBuf {
         self.0.join("codes")
+    }
+
+    pub fn clear(&self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 
     /// 记到哪了
@@ -66,7 +92,46 @@ impl Codes {
 
 impl Drop for Codes {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        self.1 = None;
+        self.clear();
+    }
+}
+
+/// 上次闪退、被强行结束、关机时没来得及删的：里面有终端里最后打的那一行原文
+pub fn sweep() {
+    std::thread::spawn(|| sweep_in(&std::env::temp_dir()));
+}
+
+fn sweep_in(temp: &Path) {
+    let ours = |e: &std::fs::DirEntry| e.file_name().to_str().is_some_and(|n| n.starts_with(NAME));
+    for dir in std::fs::read_dir(temp).into_iter().flatten().flatten().filter(ours).map(|e| e.path()) {
+        if own(&dir) && left(&dir) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// 是目录（不是指到别处的），是自己的：Linux 上 /tmp 大家一起用
+fn own(dir: &Path) -> bool {
+    dir.symlink_metadata().is_ok_and(|m| {
+        #[cfg(unix)]
+        let mine = std::os::unix::fs::MetadataExt::uid(&m) == unsafe { libc::geteuid() };
+        #[cfg(windows)]
+        let mine = true;
+        mine && m.is_dir()
+    })
+}
+
+/// 没人要了：锁得上。老版本的没有锁，刚建的还没锁上，说不准：一星期没动过才算
+fn left(dir: &Path) -> bool {
+    match File::options().write(true).open(dir.join("held")) {
+        Ok(held) if dir.join("codes").exists() => held.try_lock().is_ok(),
+        _ => {
+            let old = |m: std::io::Result<std::fs::Metadata>| {
+                m.and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|t| t > Duration::from_secs(7 * 86400)))
+            };
+            old(dir.metadata()) && std::fs::read_dir(dir).is_ok_and(|mut all| all.all(|e| old(e.and_then(|e| e.metadata()))))
+        }
     }
 }
 
@@ -78,12 +143,9 @@ pub fn kit(program: &str, login: bool) -> Option<Kit> {
 /// was：原来就有的 ZDOTDIR
 fn make(program: &str, login: bool, was: Option<String>) -> Option<Kit> {
     let name = Path::new(program).file_stem()?.to_str()?.to_lowercase();
-    let codes = Codes(std::env::temp_dir().join(format!("edith-shell-{}", uuid::Uuid::new_v4().simple())));
-    let dir = codes.0.to_str()?.to_string();
-    let file = codes.file().to_str()?.to_string();
-    let typed = codes.0.join("typed").to_str()?.to_string();
-    let before = codes.0.join("before").to_str()?.to_string();
-    let on = codes.0.join("on").to_str()?.to_string();
+    let (temp, id) = (std::env::temp_dir(), uuid::Uuid::new_v4().simple().to_string());
+    let dir = temp.join(format!("{NAME}{id}")).to_str()?.to_string();
+    let [file, typed, before, on] = ["codes", "typed", "before", "on"].map(|name| format!("{dir}{}{name}", std::path::MAIN_SEPARATOR));
     let quoted = |text: &str| format!("'{}'", text.replace('\'', r"'\''"));
     let own = login.then(|| "-l".to_string());
     let (script, args, env) = match name.as_str() {
@@ -115,12 +177,7 @@ fn make(program: &str, login: bool, was: Option<String>) -> Option<Kit> {
         }
         _ => return None,
     };
-    #[cfg_attr(windows, allow(unused_mut))]
-    let mut maker = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut maker, 0o700);
-    maker.create(&codes.0).ok()?;
-    std::fs::write(codes.file(), "").ok()?;
+    let codes = Codes::new(&temp, &id)?;
     if let Some((name, script)) = script {
         std::fs::write(
             codes.0.join(name),

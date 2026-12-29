@@ -3596,7 +3596,7 @@ fn terminal_request(method: &str, params: &Value) -> Reply {
         other => return Err((-32601, format!("这一版的 EDITH 网关没有 {other}"))),
     };
     let mut request = json!({ "id": id });
-    for key in ["data", "cols", "rows", "most", "group"] {
+    for key in ["data", "cols", "rows", "most", "group", "halt"] {
         if !params[key].is_null() {
             request[key] = params[key].clone();
         }
@@ -7176,7 +7176,7 @@ fn serve_request(client: &str, method: &str, params: &Value) -> Reply {
                     let bytes = base64::engine::general_purpose::STANDARD
                         .decode(data)
                         .map_err(|error| invalid(format!("data 不是 base64：{error}")))?;
-                    pty::write(id, &bytes, client)
+                    pty::write(id, &bytes, client, params["halt"] == true)
                 }
                 "terminals.resize" => pty::resize(id, size("cols", 80), size("rows", 24)),
                 "terminals.stop" => pty::stop(id, params["group"].as_u64().unwrap_or(0) as u32),
@@ -7385,6 +7385,7 @@ fn serve() -> Result<(), String> {
         let _ = std::fs::set_permissions(&registered, std::fs::Permissions::from_mode(0o600));
     }
     serve_log("serve", &format!("起来了：{address}（{VERSION}）"));
+    codes::sweep();
     powers::start();
     models::start();
     // Claude Code 的引擎跟着能力开关（启动时对一次）；去掉了的 Claude Code 的引擎删掉
@@ -49173,8 +49174,8 @@ mod pty {
         said: Vec<Back>,
         /// 最近跑完的几条
         done: Vec<Back>,
-        /// 让它停的那几组：完了不用再提
-        told: Vec<u32>,
+        /// 让它停的那几组、什么时候让的：完了不用再提
+        told: Vec<(u32, String)>,
         /// 上一眼是什么时候
         at: i64,
     }
@@ -49216,7 +49217,7 @@ mod pty {
             // 先起的在前。进程号用到头会从小的重新来，不能照它排
             now.sort_by_key(|back| back.since);
             let over = self.said.iter().filter(|back| !back.paused && back.group != front && !has(&now, back.group));
-            self.done.extend(over.filter(|back| !self.told.contains(&back.group)).map(|back| Back {
+            self.done.extend(over.filter(|back| !self.told.iter().any(|told| told.0 == back.group)).map(|back| Back {
                 since: at,
                 unseen: alone,
                 ..back.clone()
@@ -49224,13 +49225,18 @@ mod pty {
             self.done.drain(..self.done.len().saturating_sub(DONE));
             let both: Vec<Back> = now.iter().filter(|back| has(&self.last, back.group)).cloned().collect();
             self.last = now;
-            self.told.retain(|group| has(&self.last, *group));
+            self.told.retain(|(group, _)| has(&self.last, *group));
             let named = |(back, said): (&Back, &Back)| said.name == VAGUE && back.name != VAGUE;
             let turned = both != self.said || both.iter().zip(&self.said).any(named);
             if turned {
                 self.said = both;
             }
             turned
+        }
+
+        /// 什么时候让它停的；没有是 None
+        fn asked(&self, group: u32) -> Option<&str> {
+            self.told.iter().rfind(|told| told.0 == group).map(|told| told.1.as_str())
         }
 
         /// 前台那行完了，可它是把一条放到后台（Start-Job 自己就要一两秒）、或者按 Ctrl+Z 停下的：还在这儿，不说它跑完了。
@@ -49262,8 +49268,8 @@ mod pty {
         /// 最近那条跑得久的命令；这样（在跑、跑完了）是从什么时候起的
         name: String,
         since: String,
-        /// 没打开它的人从外面停的（客户端左边列着的那一行）：完了不用再看
-        stopped: bool,
+        /// 从外面让它停的（客户端左边列着的那一行）、什么时候：完了不用再看
+        stopped: Option<String>,
         /// 完了的时候没人看着、打出过字，之后也没人接上来看过
         due: bool,
         /// 起这条的时候退出码记到哪了；它完了记的
@@ -49296,7 +49302,7 @@ mod pty {
             if turned {
                 (self.busy, self.turned, self.since) = (front.is_some(), 0, crate::iso(std::time::SystemTime::now()));
                 if self.busy {
-                    (self.vague, self.stopped, self.name) = (true, false, String::new());
+                    (self.vague, self.stopped, self.name) = (true, None, String::new());
                 }
             }
             // 头一眼看到有东西在跑时不算：那行是在这之前打的
@@ -49306,7 +49312,7 @@ mod pty {
             // 又记了一个，还有东西在跑、站住了：是接着打的下一条（粘进来的几行，中间没看到停下来）
             let next = self.busy && !turned && self.front.1 == 2 && told > self.from;
             if next {
-                (self.vague, self.stopped, self.since) = (true, false, crate::iso(std::time::SystemTime::now()));
+                (self.vague, self.stopped, self.since) = (true, None, crate::iso(std::time::SystemTime::now()));
             }
             let turned = turned || next;
             // 循环里一条接一条的不跟着换名字；接着跑的下一条站住了才换
@@ -49477,7 +49483,7 @@ mod pty {
 
         /// 有没看过的
         fn unseen(&self, job: &Job) -> bool {
-            self.unseen.load(Ordering::Relaxed) && (job.busy || !job.stopped)
+            self.unseen.load(Ordering::Relaxed) && (job.busy || job.stopped.is_none())
         }
 
         fn info(&self) -> Value {
@@ -49491,8 +49497,11 @@ mod pty {
                 let job = self.job.lock().unwrap();
                 // 完了以后后台的又打出字来不算这一件的
                 (info["busy"], info["unseen"]) = (json!(job.busy), json!(if job.busy { self.unseen(&job) } else { job.due }));
-                if job.stopped && !job.busy {
-                    info["stopped"] = json!(true);
+                // 还没停下的说什么时候让的：别的电脑上也看得到正在停
+                match &job.stopped {
+                    Some(at) if job.busy => info["stopping"] = json!(at),
+                    Some(_) => info["stopped"] = json!(true),
+                    None => {}
                 }
                 if let Some(code) = job.code {
                     info["code"] = json!(code);
@@ -49503,7 +49512,13 @@ mod pty {
                 let behind = self.behind.lock().unwrap();
                 let since = |back: &Back| crate::iso(std::time::UNIX_EPOCH + Duration::from_secs(back.since.max(0) as u64));
                 if !behind.said.is_empty() {
-                    let one = |back: &Back| json!({ "group": back.group, "name": back.name, "paused": back.paused, "since": since(back) });
+                    let one = |back: &Back| {
+                        let mut one = json!({ "group": back.group, "name": back.name, "paused": back.paused, "since": since(back) });
+                        if let Some(at) = behind.asked(back.group) {
+                            one["stopping"] = json!(at);
+                        }
+                        one
+                    };
                     info["background"] = behind.said.iter().map(one).collect();
                 }
                 if !behind.done.is_empty() {
@@ -49884,17 +49899,22 @@ mod pty {
         }
     }
 
-    pub fn write(id: &str, data: &[u8], client: &str) -> Result<Value, String> {
+    /// halt：客户端说这是让它停（左边那一行上点的）
+    pub fn write(id: &str, data: &[u8], client: &str, halt: bool) -> Result<Value, String> {
         let terminal = find(id)?;
-        // 看着它的按 Ctrl+C 不算：里面的程序可能拿它做别的（REPL 里是不要这一行）
-        if data == b"\x03" && !terminal.watchers.lock().unwrap().contains(client) {
+        // 看着它的自己按 Ctrl+C 不算：里面的程序可能拿它做别的（REPL 里是不要这一行）
+        let halt = data == b"\x03" && (halt || !terminal.watchers.lock().unwrap().contains(client)) && {
             let mut job = terminal.job.lock().unwrap();
-            job.stopped = job.busy;
-        }
+            job.stopped = job.busy.then(|| crate::iso(std::time::SystemTime::now()));
+            job.busy
+        };
         if data.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
             terminal.pty.typed();
         }
         terminal.pty.write(data).map_err(|error| format!("写不进终端：{error}"))?;
+        if halt {
+            changed();
+        }
         Ok(json!({}))
     }
 
@@ -49904,8 +49924,9 @@ mod pty {
         if !terminal.pty.behind(terminal.on(), "").is_some_and(|(all, _)| all.iter().any(|back| back.group == group)) {
             return Err("它已经不在跑了".into());
         }
-        terminal.behind.lock().unwrap().told.push(group);
+        terminal.behind.lock().unwrap().told.push((group, crate::iso(std::time::SystemTime::now())));
         terminal.pty.stop(group);
+        changed();
         Ok(json!({}))
     }
 
@@ -49933,6 +49954,8 @@ mod pty {
         let all: Vec<Arc<Terminal>> = TERMINALS.lock().unwrap().drain().map(|(_, terminal)| terminal).collect();
         for terminal in all {
             terminal.pty.kill();
+            // 读输出的线程还拿着它，等不到它自己删
+            terminal.codes.iter().for_each(Codes::clear);
         }
     }
 
@@ -50695,7 +50718,7 @@ mod pty {
                 for _ in 0..2 {
                     all.look(Some((vec![back(group, paused)], 0)), 100, false, None, |_| None);
                 }
-                all.told.extend(told.then_some(group));
+                all.told.extend(told.then(|| (group, String::new())));
                 assert!(look(&mut all, &[], false) && all.told.is_empty() && all.done.len() == 1, "{group}");
             }
             // 只记最近几条

@@ -1972,11 +1972,14 @@ fn a_command_stops_when_told_to() {
     client.request("term.detach", json!({ "id": "甲" }));
     client.event_within(wait, "terminals", |params| is(params, true));
     write(&mut client, "\x03");
+    // 还没停下时说什么时候让的
+    client.event_within(wait, "terminals", |params| is(params, true) && params["terminals"][0]["stopping"].is_string());
     let stopped = client.event_within(wait, "terminals", |params| is(params, false));
     let stopped = stopped["params"]["terminals"][0].clone();
     assert!(stopped["running"] == true && stopped["watched"] == false, "{stopped}");
     // 自己停的，不用再看
     assert_eq!((&stopped["unseen"], &stopped["stopped"]), (&json!(false), &json!(true)), "{stopped}");
+    assert_eq!(stopped["stopping"], Value::Null, "{stopped}");
     // 又跑起一条，自己跑完的：没看过
     write(&mut client, if cfg!(windows) { "ping -n 6 127.0.0.1 > $null\r" } else { "sleep 5\n" });
     let since = |params: &Value| params["terminals"][0]["since"].clone();
@@ -1993,6 +1996,16 @@ fn a_command_stops_when_told_to() {
     write(&mut client, "\x03");
     let cut = client.event_within(wait, "terminals", |params| again(params) && is(params, false));
     assert_eq!(cut["params"]["terminals"][0]["stopped"], Value::Null, "{cut}");
+    // 接着它、可说了是让它停：算
+    let cut = since(&cut["params"]);
+    write(&mut client, line);
+    let third = |params: &Value| own(params) && since(params) != over["since"] && since(params) != cut;
+    client.event_within(wait, "terminals", |params| third(params) && is(params, true));
+    let data = base64::engine::general_purpose::STANDARD.encode("\x03");
+    client.request("term.write", json!({ "id": "甲", "data": data, "halt": true }));
+    client.event_within(wait, "terminals", |params| third(params) && params["terminals"][0]["stopping"].is_string());
+    let halted = client.event_within(wait, "terminals", |params| third(params) && is(params, false));
+    assert_eq!(halted["params"]["terminals"][0]["stopped"], true, "{halted}");
 }
 
 /// 跑完的说得出成没成（shell 自己报的退出码）；不认识的 shell 没有
@@ -2006,6 +2019,10 @@ fn a_command_says_how_it_went() {
         std::fs::create_dir_all(work.join(".git")).unwrap();
         std::fs::create_dir_all(&temp).unwrap();
         write_session(&home, &work);
+        // 上回被强行结束、没来得及删的
+        let left = temp.join("edith-shell-left");
+        std::fs::create_dir(&left).unwrap();
+        ["held", "codes", "typed"].iter().for_each(|name| std::fs::write(left.join(name), "").unwrap());
         let kept = temp.to_string_lossy();
         // 没有自己的配置的，zsh 头一次起来要先问一句，打的头一个字就没了
         std::fs::write(home.join(".zshenv"), "skip_global_compinit=1\n").unwrap();
@@ -2067,6 +2084,15 @@ fn a_command_says_how_it_went() {
         assert_eq!(kept(), usize::from(shell != "/bin/sh"), "{shell}");
         client.request("term.close", json!({ "id": "甲" }));
         assert!(wait_until(wait, || kept() == 0), "{shell} 的临时文件还在");
+        // 常驻的那份自己退的时候也收
+        client_open(&mut client, "乙", &work);
+        assert_eq!(kept(), usize::from(shell != "/bin/sh"), "{shell}");
+        client.close_gateway();
+        let registered: Value = serde_json::from_slice(&std::fs::read(home.join("friday").join("serve.json")).unwrap()).unwrap();
+        let mut stream = TcpStream::connect(registered["address"].as_str().unwrap()).unwrap();
+        writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "method": "auth", "params": { "token": registered["token"] } })).unwrap();
+        writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "id": 1, "method": "serve.retire", "params": {} })).unwrap();
+        assert!(wait_until(wait, || kept() == 0), "常驻的退了，{shell} 的临时文件还在");
     };
     std::thread::scope(|all| {
         for shell in shells.iter().filter(|shell| cfg!(windows) || Path::new(shell).exists()) {
@@ -2192,6 +2218,11 @@ fn a_command_put_behind_keeps_its_terminal() {
         assert_eq!(stop(&mut first, other).as_deref(), Some("它已经不在跑了"));
     }
     assert_eq!(stop(&mut first, group(&now["params"], "sleep 304")), None);
+    // 只有它在停
+    first.event_within(20, "terminals", |params| {
+        let all = params["terminals"][0]["background"].as_array().map_or(&[][..], |all| all);
+        all.len() == 2 && all.iter().all(|back| back["stopping"].is_string() == (back["name"] == "sleep 304"))
+    });
     let now = first.event_within(20, "terminals", |params| is(params, json!([one("sleep 302", false)])));
     assert!(finished(&now["params"]).is_empty(), "{now}");
     // 自己跑完的：看着的时候完的不算没看过
