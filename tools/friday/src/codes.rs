@@ -49,8 +49,9 @@ impl Codes {
         self.0.join("codes")
     }
 
-    pub fn clear(&self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+    /// 删掉。Windows 上 shell 还没走干净时，它开着的文件删不掉、也还会往里写：过一会儿再删
+    pub fn clear(&self, times: u32) -> bool {
+        gone(&self.0, times)
     }
 
     /// 记到哪了
@@ -93,8 +94,21 @@ impl Codes {
 impl Drop for Codes {
     fn drop(&mut self) {
         self.1 = None;
-        self.clear();
+        if !self.clear(1) {
+            let dir = self.0.clone();
+            std::thread::spawn(move || gone(&dir, 100));
+        }
     }
+}
+
+/// 最多试几回，每回隔 50 毫秒
+fn gone(dir: &Path, times: u32) -> bool {
+    (0..times).any(|n| {
+        if n > 0 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::fs::remove_dir_all(dir).is_ok() || !dir.exists()
+    })
 }
 
 /// 上次闪退、被强行结束、关机时没来得及删的：里面有终端里最后打的那一行原文

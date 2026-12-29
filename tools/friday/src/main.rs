@@ -49952,11 +49952,9 @@ mod pty {
     /// 大脑退出时：都结束
     pub fn close_all() {
         let all: Vec<Arc<Terminal>> = TERMINALS.lock().unwrap().drain().map(|(_, terminal)| terminal).collect();
-        for terminal in all {
-            terminal.pty.kill();
-            // 读输出的线程还拿着它，等不到它自己删
-            terminal.codes.iter().for_each(Codes::clear);
-        }
+        all.iter().for_each(|terminal| terminal.pty.kill());
+        // 读输出的线程还拿着它们，等不到它们自己删
+        all.iter().filter_map(|terminal| terminal.codes.as_ref()).for_each(|codes| _ = codes.clear(40));
     }
 
     type Spawned = (Box<dyn Pty>, Box<dyn Read + Send>, Box<dyn FnOnce() -> Option<i32> + Send>);
