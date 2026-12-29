@@ -32,6 +32,18 @@ impl Drop for Client {
     }
 }
 
+/// 新版本的网关来了，请常驻的那份退：回它说的（有东西没完是 `{busy: N}`）
+fn ask_to_retire(home: &Path) -> Value {
+    let entry: Value = serde_json::from_slice(&std::fs::read(home.join("friday").join("serve.json")).unwrap()).unwrap();
+    let mut stream = TcpStream::connect(entry["address"].as_str().unwrap()).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "method": "auth", "params": { "token": entry["token"] } })).unwrap();
+    writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "id": 1, "method": "serve.retire", "params": {} })).unwrap();
+    let lines = BufReader::new(stream).lines().map_while(Result::ok);
+    let reply = lines.filter_map(|line| serde_json::from_str::<Value>(&line).ok()).find(|message| message["id"] == 1);
+    reply.expect("常驻的那份断了")["result"].clone()
+}
+
 /// 请这个测试的常驻那份退（serve.retire：照常收尾、删 serve.json）；10 秒还没退（有后台命令在跑会等它跑完）就强杀
 fn stop_resident(home: &Path) {
     let registry = home.join("friday").join("serve.json");
@@ -1868,18 +1880,7 @@ fn a_shell_of_ones_own_outlives_its_client() {
     assert_eq!((&one(&told, "乙")["busy"], &one(&told, "乙")["doing"]), (&json!(false), &Value::Null), "{told}");
     std::thread::sleep(Duration::from_millis(if cfg!(windows) { 1500 } else { 0 }));
     // 请常驻那份换新版：里面有东西在跑，先不换
-    let registered: Value = serde_json::from_slice(&std::fs::read(home.join("friday").join("serve.json")).unwrap()).unwrap();
-    let mut stream = TcpStream::connect(registered["address"].as_str().unwrap()).unwrap();
-    writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "method": "auth", "params": { "token": registered["token"] } })).unwrap();
-    writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "id": 1, "method": "serve.retire", "params": {} })).unwrap();
-    let busy = BufReader::new(stream.try_clone().unwrap())
-        .lines()
-        .map_while(Result::ok)
-        .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
-        .find(|message| message["id"] == 1)
-        .unwrap();
-    assert_eq!(busy["result"]["busy"], 1, "{busy}");
-    drop(stream);
+    assert_eq!(ask_to_retire(&home), json!({ "busy": 1 }));
     // 客户端走了
     first.close_gateway();
     let left = Instant::now();
@@ -1920,11 +1921,54 @@ fn a_shell_nobody_used_does_not_hold_the_resident() {
     assert!(wait_until(10, || up.exists()));
     std::thread::sleep(Duration::from_millis(500));
     let registry = home.join("friday").join("serve.json");
-    let entry: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
-    let mut stream = TcpStream::connect(entry["address"].as_str().unwrap()).unwrap();
-    writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "method": "auth", "params": { "token": entry["token"] } })).unwrap();
-    writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "id": 1, "method": "serve.retire", "params": {} })).unwrap();
-    assert!(wait_until(10, || !registry.exists()), "没跑过东西也不肯退");
+    assert_eq!(ask_to_retire(&home), json!({}));
+    assert!(wait_until(10, || !registry.exists()));
+}
+
+/// 看过结果走开的，提示符自己又打出字来不算没看过，换新版不用等；走开以后才跑完的，一声没响也等人看
+#[test]
+#[cfg(unix)]
+fn a_prompt_that_redraws_is_not_news() {
+    use base64::Engine;
+    let watch = |shell: &str, redraws: bool| {
+        let home = scratch(&format!("friday-redraw-{}-{redraws}", shell.rsplit('/').next().unwrap()));
+        let (work, own, ticks) = (home.join("work"), home.join("own"), home.join("ticks"));
+        [&work.join(".git"), &own].iter().for_each(|dir| std::fs::create_dir_all(dir).unwrap());
+        write_session(&home, &work);
+        // 配置里自己起的，隔一会儿往提示符上打一个字；终端关了写不进去就完
+        let tick = format!("(while sleep 0.3 && printf . && echo >> '{}'; do :; done) &\n", ticks.display());
+        std::fs::write(own.join(".zshenv"), "skip_global_compinit=1\n").unwrap();
+        for rc in [".zshrc", ".bash_profile", ".profile"] {
+            std::fs::write(own.join(rc), if redraws { &tick } else { "" }).unwrap();
+        }
+        let own = own.to_string_lossy();
+        let env = [("EDITH_FRIDAY_HUB", "nobrains"), ("SHELL", shell), ("ZDOTDIR", &*own), ("HOME", &*own)];
+        let mut client = Client::start_with(&home, &work, &env);
+        client.request("hello", json!({ "protocol": 1, "features": ["shells"] }));
+        let open = client_open(&mut client, "甲", &work);
+        assert!(open.get("error").is_none(), "{open}");
+        // 头一行打进去的时候有的，才认作配置里起的：等它起来再打
+        let count = || std::fs::read(&ticks).map_or(0, |all| all.len());
+        assert!(!redraws || wait_until(20, || count() > 1), "{shell}");
+        let line = if redraws { "echo done-$((40+2))\n" } else { "echo done-$((40+2)); sleep 5\n" };
+        client.request("term.write", json!({ "id": "甲", "data": base64::engine::general_purpose::STANDARD.encode(line) }));
+        let mut seen = Vec::new();
+        while !String::from_utf8_lossy(&seen).contains("done-42") {
+            let data = client.event_within(20, "term.output", |params| params["id"] == "甲")["params"]["data"].clone();
+            seen.extend(base64::engine::general_purpose::STANDARD.decode(data.as_str().unwrap()).unwrap());
+        }
+        std::thread::sleep(Duration::from_secs(if redraws { 2 } else { 0 }));
+        client.close_gateway();
+        let before = count();
+        std::thread::sleep(Duration::from_secs(7));
+        assert_eq!(count() > before + 5, redraws, "{shell}");
+        assert_eq!(ask_to_retire(&home), if redraws { json!({}) } else { json!({ "busy": 1 }) }, "{shell}");
+    };
+    std::thread::scope(|all| {
+        for shell in ["/bin/bash", "/bin/zsh", "/bin/sh"].into_iter().filter(|shell| Path::new(shell).exists()) {
+            [true, false].into_iter().for_each(|redraws| _ = all.spawn(move || watch(shell, redraws)));
+        }
+    });
 }
 
 /// 经 SSH 转发来的密钥：在常驻那份里开的终端也用得上，换了一条线再连上来的照样
@@ -2128,10 +2172,7 @@ fn a_command_says_how_it_went() {
         client_open(&mut client, "乙", &work);
         assert_eq!(kept(), usize::from(shell != "/bin/sh"), "{shell}");
         client.close_gateway();
-        let registered: Value = serde_json::from_slice(&std::fs::read(home.join("friday").join("serve.json")).unwrap()).unwrap();
-        let mut stream = TcpStream::connect(registered["address"].as_str().unwrap()).unwrap();
-        writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "method": "auth", "params": { "token": registered["token"] } })).unwrap();
-        writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "id": 1, "method": "serve.retire", "params": {} })).unwrap();
+        assert_eq!(ask_to_retire(&home), json!({}), "{shell}");
         assert!(wait_until(wait, || kept() == 0), "常驻的退了，{shell} 的临时文件还在");
     };
     std::thread::scope(|all| {
@@ -2277,14 +2318,7 @@ fn a_command_put_behind_keeps_its_terminal() {
     // 只是停着，不说它跑完了
     first.event_within(20, "terminals", |params| is(params, both.clone()) && params["terminals"][0]["doing"].is_null());
     // 换新版：等它
-    let registered: Value = serde_json::from_slice(&std::fs::read(home.join("friday").join("serve.json")).unwrap()).unwrap();
-    let mut stream = TcpStream::connect(registered["address"].as_str().unwrap()).unwrap();
-    writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "method": "auth", "params": { "token": registered["token"] } })).unwrap();
-    writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "id": 1, "method": "serve.retire", "params": {} })).unwrap();
-    let lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
-    let busy = lines.filter_map(|line| serde_json::from_str::<Value>(&line).ok()).find(|message| message["id"] == 1).unwrap();
-    assert_eq!(busy["result"]["busy"], 1, "{busy}");
-    drop(stream);
+    assert_eq!(ask_to_retire(&home), json!({ "busy": 1 }));
     // 没人看着、停在提示符上，过了闲着的时限：还在；这会儿跑完的算没看过，接上来看了就不算
     write(&mut first, "sleep 5 &\n");
     first.event_within(20, "terminals", |params| params["terminals"][0]["background"].as_array().is_some_and(|all| all.len() == 3));
@@ -2322,9 +2356,7 @@ fn nothing_is_lost_while_the_resident_changes_over() {
     client.request("hello", json!({ "protocol": 1 }));
     client.request("plugins.list", json!({}));
     let old = entry();
-    let mut stream = TcpStream::connect(old["address"].as_str().unwrap()).unwrap();
-    writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "method": "auth", "params": { "token": old["token"] } })).unwrap();
-    writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "id": 1, "method": "serve.retire", "params": {} })).unwrap();
+    ask_to_retire(&home);
     let asked = Instant::now();
     while asked.elapsed() < Duration::from_secs(4) {
         let id = client.send("plugins.list", json!({}));

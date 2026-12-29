@@ -49669,9 +49669,14 @@ mod pty {
             self.behind.lock().unwrap().publish() || heard
         }
 
-        /// 有没看过的
+        /// 没人看着时打出过字
         fn unseen(&self, job: &Job) -> bool {
             self.unseen.load(Ordering::Relaxed) && (job.busy || job.stopped.is_none())
+        }
+
+        /// 有没看过的：在跑的打出过字，跑完了没人来看。完了以后又打出来的（后台的、提示符自己重画的）不算这一件的
+        fn news(&self, job: &Job) -> bool {
+            if job.busy { self.unseen(job) } else { job.due }
         }
 
         fn info(&self) -> Value {
@@ -49683,8 +49688,7 @@ mod pty {
             });
             if self.session.is_empty() {
                 let job = self.job.lock().unwrap();
-                // 完了以后后台的又打出字来不算这一件的
-                (info["busy"], info["unseen"]) = (json!(job.busy), json!(if job.busy { self.unseen(&job) } else { job.due }));
+                (info["busy"], info["unseen"]) = (json!(job.busy), json!(self.news(&job)));
                 // 还没停下的说什么时候让的：别的电脑上也看得到正在停
                 match &job.stopped {
                     Some(at) if job.busy => info["stopping"] = json!(at),
@@ -49784,9 +49788,9 @@ mod pty {
         let works = |terminal: &&Arc<Terminal>| {
             let running = terminal.running.load(Ordering::Relaxed);
             let own = terminal.session.is_empty();
-            let unseen =
-                || terminal.unseen(&terminal.job.lock().unwrap()) || terminal.behind.lock().unwrap().done.iter().any(|back| back.unseen);
-            running && (terminal.command.is_some() || own && (terminal.busy() || unseen()))
+            let news =
+                || terminal.news(&terminal.job.lock().unwrap()) || terminal.behind.lock().unwrap().done.iter().any(|back| back.unseen);
+            running && (terminal.command.is_some() || own && (terminal.busy() || news()))
         };
         TERMINALS.lock().unwrap().values().filter(works).count()
     }
