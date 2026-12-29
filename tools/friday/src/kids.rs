@@ -1,6 +1,7 @@
 //! Windows 上 shell 起的那些进程：在跑的是哪个，放到后台的是哪些。
 //! 同桌面客户端的 kids.rs（本机的它自己看；改了两处一起改，测试在那边）。
 
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 pub struct Kid {
@@ -9,7 +10,14 @@ pub struct Kid {
     pub began: SystemTime,
     /// 开窗口的程序、另开了一个控制台的：shell 不等它，终端关了也照跑
     pub apart: bool,
+    /// Start-Job 起的
+    pub job: bool,
+    /// 一直开着，完了还问得到退出码
+    pub held: Option<Arc<Open>>,
 }
+
+#[cfg(not(windows))]
+pub struct Open;
 
 /// 文件是什么时候写的、进程是什么时候起的，记得没那么准
 const LAG: Duration = Duration::from_millis(20);
@@ -30,12 +38,13 @@ fn windowed(exe: &[u8]) -> Option<bool> {
 }
 
 #[cfg(windows)]
-pub use system::{all, name, stop};
+pub use system::{Open, all, name, stop};
 
 #[cfg(windows)]
 mod system {
     use std::ffi::c_void;
     use std::io::Read;
+    use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use super::{Kid, windowed};
@@ -66,6 +75,7 @@ mod system {
         fn GetProcessTimes(process: Handle, began: *mut u64, ended: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
         fn QueryFullProcessImageNameW(process: Handle, flags: u32, name: *mut u16, size: *mut u32) -> i32;
         fn TerminateProcess(process: Handle, code: u32) -> i32;
+        fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
     }
 
     #[link(name = "ntdll")]
@@ -73,7 +83,21 @@ mod system {
         fn NtQueryInformationProcess(process: Handle, class: i32, data: *mut c_void, size: u32, got: *mut u32) -> i32;
     }
 
-    struct Open(Handle);
+    #[derive(Debug)]
+    pub struct Open(Handle);
+
+    // 把手哪个线程用都行
+    unsafe impl Send for Open {}
+    unsafe impl Sync for Open {}
+
+    impl Open {
+        /// 完了的才有
+        pub fn code(&self) -> Option<i32> {
+            let mut code = 0;
+            // 259：还在跑（STILL_ACTIVE）
+            (unsafe { GetExitCodeProcess(self.0, &mut code) } != 0 && code != 259).then_some(code as i32)
+        }
+    }
 
     impl Drop for Open {
         fn drop(&mut self) {
@@ -133,13 +157,13 @@ mod system {
         Some(String::from_utf16_lossy(bytes.get(head..head + bytes[0] as usize / 2)?))
     }
 
+    /// Start-Job 起的：藏着自己的控制台，可 shell 没了它也没了
+    fn job(process: &Open, name: &str) -> bool {
+        ["powershell.exe", "pwsh.exe"].contains(&name) && line(process).is_some_and(|l| l.split_whitespace().any(|w| w == "-s"))
+    }
+
     /// 看不到程序的（别的用户的、商店里的）也算：不在这个终端里
-    fn apart(process: &Open, name: &str, own: bool) -> bool {
-        // Start-Job 起的那个藏着自己的控制台，可 shell 没了它也没了
-        if own {
-            return !(["powershell.exe", "pwsh.exe"].contains(&name)
-                && line(process).is_some_and(|l| l.split_whitespace().any(|w| w == "-s")));
-        }
+    fn apart(process: &Open) -> bool {
         let (mut path, mut size) = ([0u16; 1024], 1024);
         if unsafe { QueryFullProcessImageNameW(process.0, 0, path.as_mut_ptr(), &mut size) } == 0 {
             return true;
@@ -158,11 +182,15 @@ mod system {
         let kid = |(pid, _, name): &(u32, u32, String)| {
             let process = open(*pid, ASK)?;
             let own = table.iter().any(|(_, parent, name)| parent == pid && ["conhost.exe", "openconsole.exe"].contains(&name.as_str()));
+            let job = own && job(&process, name);
+            let apart = if own { !job } else { apart(&process) };
             Some(Kid {
                 pid: *pid,
                 name: name.strip_suffix(".exe").unwrap_or(name).into(),
                 began: began(&process)?,
-                apart: apart(&process, name, own),
+                apart,
+                job,
+                held: Some(Arc::new(process)),
             })
         };
         table.iter().filter(|(pid, parent, _)| *parent == shell && *pid != shell).filter_map(kid).filter(|k| k.began >= first).collect()

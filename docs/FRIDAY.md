@@ -84,7 +84,7 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   shell 不等它们、终端关了也照跑（`src/kids.rs`）。没有这个文件的（cmd、没有 PSReadLine 的 PowerShell）看 shell 有没有还在的子进程，不分前台后台。那里写进程时只有程序名。
   没接着它的客户端用 `term.write` 单发一个 Ctrl+C（`\x03`）是从外面停它：停下以后 `unseen` 是 false，另外带 `stopped: true`，别的客户端也不用再提；还没停下时带 `stopping`（什么时候让的，时刻换了就是又让停了一回），别的客户端也写得出「正在停」。接着它的客户端也能从外面停：另带 `halt: true`；
   下一条跑起来就清。
-  跑完的另带 `code`（退出码），前台那条才有：起 shell 时带一小段（`src/codes.rs`），每条命令完了 shell 自己往临时目录 `edith-shell-*/codes` 里记一个，终端关了就删（开着时锁着里面的 `held`；闪退、被强行结束没来得及删的，常驻的那份下次起来时看哪个锁得上就删，桌面客户端起来时也一样；老版本留下的没有 `held`，一星期没动过才删）；
+  跑完的另带 `code`（退出码）：起 shell 时带一小段（`src/codes.rs`），每条命令完了 shell 自己往临时目录 `edith-shell-*/codes` 里记一个，终端关了就删（开着时锁着里面的 `held`；闪退、被强行结束没来得及删的，常驻的那份下次起来时看哪个锁得上就删，桌面客户端起来时也一样；老版本留下的没有 `held`，一星期没动过才删）；
   人自己的配置照常读、一个字不改。zsh 换一下 `ZDOTDIR`、在那里的 `.zshenv` 里换回来；bash 用 `--rcfile`（登录的照登录的顺序自己读，`shopt login_shell` 因此是关的）；
   fish 用 `-C`；PowerShell 用 `-NoExit -EncodedCommand` 给 `prompt`、`PSConsoleHostReadLine` 各起一个别名接在前面（重读一遍 `$PROFILE` 冲不掉；`$?` 说没成、`$LASTEXITCODE` 又是 0 的说不准，不写）。别的 shell、
   配置里把 zsh 的 `precmd_functions` 整个换掉的、又 `exec` 成别的 shell 的，没有 `code`：只知道跑完了。
@@ -93,8 +93,12 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   不算（终端关了照跑），`disown` 过的分不出来、照算。Windows 上是停在提示符上还没完的、或者在跑的那行之前就起了的子进程
   （`Start-Job`、`Start-Process -NoNewWindow`），`group` 是进程号，名字写起它的那一行；没有暂停这回事。
   前台那行只是把一条放到后台、或者按 Ctrl+Z 停下的，不另写 `doing` 说它跑完了。有 `background` 的终端也不收、不为它换新版。
-  跑完的后台命令写在 `finished`（`[{group, name, since, unseen}]`，最近 4 条，没有就不写）：`since` 是什么时候完的，`unseen` 是完的时候没有客户端看着、
-  之后也没人接上去看过。叫回前台的（`fg`）、停着时结束的不写。**`term.stop {id, group}`** 让 `background` 里的一条停下（那一组发 SIGTERM，停着的跟着发
+  跑完的后台命令写在 `finished`（`[{group, name, since, unseen, code?}]`，最近 4 条，没有就不写）：`since` 是什么时候完的，`unseen` 是完的时候没有客户端看着、
+  之后也没人接上去看过，`code` 是退出码（管道是最后那个的）。放到后台的成没成只有 shell 知道，它停在提示符上又不会自己来说：每停一回它把手上的各有哪些进程写到
+  `edith-shell-*/jobs`；看到哪组没了，把最后那个进程写到 `ask`，给 shell 发一个 SIGURG（没人接就什么也不发生），它在里面一层 `wait` 一下，写到 `apart`（不占掉人自己的 `wait $!`，
+  它自己那句「[1]+ Exit 5」也照出；4.3 起的 bash 停在提示符上时光收到这个不理，再补一个 SIGWINCH）。问的这零点几秒还写在 `background` 里，问到了再挪过来；
+  前台正跑着东西时不问（bash 的 `wait` 会被吵醒、提早回来），先写 `finished`、不带 `code`，停下来再补上。fish 不用问，完了它自己写。Windows 上 `Start-Process -NoNewWindow` 起的问系统；
+  `Start-Job` 的只有没做成（`Failed`，写 1）说得准，做完了的里头那条命令成没成 PowerShell 也不知道，不带 `code`。叫回前台的（`fg`）、停着时结束的不写。**`term.stop {id, group}`** 让 `background` 里的一条停下（那一组发 SIGTERM，停着的跟着发
   SIGCONT；Windows 上结束那个进程和它起的），别的照跑；还没停下时它那一条也带 `stopping`；这样停的不进 `finished`。不在 `background` 里的组不停，回错误「它已经不在跑了」。收请求的网关认得这个方法时，
   有 `background` 的终端另带 `stops: true`——常驻的那份先换了新的、这个连接的网关还是旧的时，`group` 有、停不了，客户端就别给「停掉」。
 - **智能体的终端**（0.12，同 Friday v2.88）：常驻的那份在大脑里开 `run_in_terminal` / `read_terminal` / `close_terminal`（模型那边叫 `friday__*`，
@@ -111,7 +115,7 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
 - **浏览器**：常驻的那份起这台装着的 Chrome / Chromium / Edge 的无头模式（`EDITH_BROWSER` 指定别的），标签按会话开，记在
   `~/.edith/friday/browser/tabs.json`，它重起后按网址重新打开；画面推给看着的客户端。
 - **智能体的浏览器工具**：是常驻那份的动作（`friday__browser_navigate` / `read` / `act` / `screenshot` / `resize` / `tabs` / `hand_over` / `run_js`，
-  照 Friday 的 BrowserTools），操作的就是这段会话在卡片里的那些标签。批准用 PreToolUse 钩子告诉大脑（`need`）：打开新网站按网站问、本机 / 内网另说、
+  照 Friday 的 BrowserTools），操作的就是这段会话在卡片里的那些标签。批准用 PreToolUse 钩子告诉大脑（`need`）：打开新网站按网站问、本机 / 内网另说（选了「完全」的都不问）、
   点输入跑脚本问一声、自动模式下点付款登录和往密码框卡号输入也问；截图随动作的 `media` 交给能看图的模型；智能体开的标签一轮结束（`done`）关掉，
   `keep` 的留给用户；`hand_over` 推 `browser.handOver`，用户点「好了」时网关照这段会话选的档位替用户说一句。
 - **本地能力**（Friday.Powers，`powers.*`）：常驻的那份取 Friday.Powers 的 index-v2.json（`FRIDAY_POWERS_INDEX` 可以换），这台能用的平台包

@@ -2077,6 +2077,19 @@ fn a_command_says_how_it_went() {
             assert_eq!((&over["code"], &over["doing"]), (&told, &on["doing"]), "{shell} {line} {over}");
             last = over["since"].clone();
         }
+        // 放到后台的：管道看最后一个，一说跑完就带着
+        let (line, code) = if cfg!(windows) {
+            ("$j = Start-Job { Start-Sleep 8; throw 'no' }\r", 1)
+        } else {
+            ("sleep 1 | sh -c 'sleep 4; exit 5' &\n", 5)
+        };
+        let data = base64::engine::general_purpose::STANDARD.encode(line);
+        client.request("term.write", json!({ "id": "甲", "data": data }));
+        client.event_within(wait, "terminals", |params| params["terminals"][0]["background"].as_array().is_some_and(|all| all.len() == 1));
+        let over = client.event_within(wait, "terminals", |params| !params["terminals"][0]["finished"].is_null());
+        let over = &over["params"]["terminals"][0];
+        let told = if shell == "/bin/sh" { Value::Null } else { json!(code) };
+        assert!(over["finished"][0]["code"] == told && over["background"].is_null(), "{shell} {over}");
         // 记退出码的临时文件跟着终端走
         let kept = || {
             std::fs::read_dir(&temp).unwrap().flatten().filter(|one| one.file_name().to_string_lossy().starts_with("edith-shell-")).count()
