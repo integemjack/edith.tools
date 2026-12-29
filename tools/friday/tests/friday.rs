@@ -3971,7 +3971,9 @@ fn receipt_replies_follow_the_push_rule() {
             let session = assistant.borrow().clone();
             assert_eq!(message["params"]["kind"], "receipt");
             reply(resident, &message, json!({ "session": session, "disposition": "started", "turn": turn }));
-            push(resident, &session, turn, "turn.started", json!({ "text": "", "origin": { "kind": "receipt" } }));
+            // 大脑在前面加一行说是哪来的
+            let text = format!("（下面这段由能力「friday」（receipt）传来）\n{}", message["params"]["text"].as_str().unwrap());
+            push(resident, &session, turn, "turn.started", json!({ "text": text, "origin": { "kind": "receipt" } }));
             std::thread::sleep(Duration::from_millis(300));
             return;
         }
@@ -4007,7 +4009,10 @@ fn receipt_replies_follow_the_push_rule() {
     client.drain();
     finished_turn(&mut resident, "t1", "整理好了。");
     woken(&mut resident, "a1");
+    // 助手页上写着它在看什么，说完就没了
+    client.event("assistant.state", |state| state["reacting"] == true && state["about"] == "「写个文件」的结果");
     let pushed = said(&mut client, &mut resident, "a1", "笔记整理好了");
+    client.event("assistant.state", |state| state["reacting"] == false && state["about"].is_null());
     assert!(pushed.is_empty(), "只推要紧的：没人等的核对那句不推：{pushed:?}");
 
     // 全部推：回执、说的都推
@@ -7366,6 +7371,12 @@ fn its_page_says_who_is_still_at_it() {
         "turn.started",
         json!({ "text": "子 Agent「查磁盘的」（k1）交回结果：\n缓存", "origin": { "kind": "agent", "turns": ["a1"] } }),
     );
+    // 没人跟它说话：写着在看什么；这时候人说话了，回的就是他了
+    rig.client.event("assistant.state", |state| state["about"] == "「查磁盘的」交回的结果");
+    rig.push("b1", "input", json!({ "text": "又交回一个", "origin": { "kind": "agent", "turns": ["a1"] } }));
+    assert_eq!(rig.page().0["about"], "「查磁盘的」交回的结果");
+    rig.push("b1", "input", json!({ "text": "怎么样了", "origin": { "kind": "user" } }));
+    assert!(wait_until(20, || rig.page().0["about"].is_null()) && rig.page().0["reacting"] == true);
     rig.finish("b1", "是缓存占着。");
     rig.says("没说", |entry| whole(entry, "是缓存占着。"));
     assert!(wait_until(20, || rig.page().0["helpers"].is_null()));
