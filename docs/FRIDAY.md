@@ -72,26 +72,30 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   `terminals` 里 `conversationID` 是空的，带着 `directory`（在哪开的）、`watched`（有没有客户端看着）。没带 `shells` 的客户端不给它看——
   Friday 照会话 id 解，解不出会丢掉整份列表。客户端断了、关了里面照跑，再来的照 `directory` 找回自己的，用 `term.attach` 接着看；
   没人看着、停在提示符上过了一天的收掉（`EDITH_FRIDAY_SHELL_IDLE` 秒），里面有东西在跑的一直留着（Unix 看前台那组是不是 shell 自己，
-  Windows 看它有没有子进程）。Windows 上经 SSH 来的有管理员权限、常驻那份（起在桌面里）没有时不报这个特性：在它那里开的终端
+  Windows 听 PowerShell 自己说，见下面）。Windows 上经 SSH 来的有管理员权限、常驻那份（起在桌面里）没有时不报这个特性：在它那里开的终端
   做不了要管理员的事，客户端照旧直接 SSH 过去开。经 SSH 转发来的密钥代理（`SSH_AUTH_SOCK`）每次路径不一样，这样开的 shell 认固定的
   `~/.edith/friday/agent.sock`，谁最近连上来就指到谁的。
   里面在跑什么也写在 `terminals` 里（只有这一种终端有）：`busy`（在跑）、`doing`（最近那条跑得久的命令，写成一行，密钥、密码换成 `••••`，太长截断）、`since`（在跑的是从
   什么时候起、跑完的是什么时候完的）、`unseen`（打出过没有客户端看着的字，接上去看就清；跑完以后后台的又打出来的不算它的）。每秒看一眼，连着两眼一样才算——一下就完的 `ls` 不提；
   变了才发 `terminals`。zsh、fish、PowerShell、4.4 起的 bash 照人打的那一整行写（`src/typed.rs`；shell 在跑之前记到 `edith-shell-*/typed`），
   循环、一串命令都是；说不出来的（别的 shell、macOS 自带的 bash 3.2、空格开头的、又开了一层 shell 的、`fg` 叫回来的）写看到的那个进程：循环里一条接一条的不跟着换名字，全是 shell 自己在忙的（循环、`read`）写 shell 的名字。Unix 上前台那组是 shell 自己时
-  看终端是不是逐键模式，分得开停在提示符上和正换下一条（dash 不管每个键，分不开，当停着）。Windows 上问不到参数，这时只有程序名。
+  看终端是不是逐键模式，分得开停在提示符上和正换下一条（dash 不管每个键，分不开，当停着）。Windows 上从外面看不出来：PowerShell
+  等人打字时把 `edith-shell-*/on` 写空、打完一行写上字，有字就是在跑——它自己的 `Start-Sleep`、循环也算；从里面打开的窗口（记事本）、`Start-Process` 另开的控制台不算，
+  shell 不等它们、终端关了也照跑（`src/kids.rs`）。没有这个文件的（cmd、没有 PSReadLine 的 PowerShell）看 shell 有没有还在的子进程，不分前台后台。那里写进程时只有程序名。
   没接着它的客户端用 `term.write` 单发一个 Ctrl+C（`\x03`）是从外面停它：停下以后 `unseen` 是 false，另外带 `stopped: true`，别的客户端也不用再提；
   下一条跑起来就清。
   跑完的另带 `code`（退出码），前台那条才有：起 shell 时带一小段（`src/codes.rs`），每条命令完了 shell 自己往临时目录 `edith-shell-*/codes` 里记一个，终端关了就删；
   人自己的配置照常读、一个字不改。zsh 换一下 `ZDOTDIR`、在那里的 `.zshenv` 里换回来；bash 用 `--rcfile`（登录的照登录的顺序自己读，`shopt login_shell` 因此是关的）；
-  fish 用 `-C`；PowerShell 用 `-NoExit -EncodedCommand` 包一层 `prompt`（`$?` 说没成、`$LASTEXITCODE` 又是 0 的说不准，不写）。别的 shell、
+  fish 用 `-C`；PowerShell 用 `-NoExit -EncodedCommand` 给 `prompt`、`PSConsoleHostReadLine` 各起一个别名接在前面（重读一遍 `$PROFILE` 冲不掉；`$?` 说没成、`$LASTEXITCODE` 又是 0 的说不准，不写）。别的 shell、
   配置里把 zsh 的 `precmd_functions` 整个换掉的、又 `exec` 成别的 shell 的，没有 `code`：只知道跑完了。
   不在前台、终端关了就跟着停的另写在 `background`（`[{group, name, paused, since}]`，没有就不写）：`命令 &` 放到后台的，`paused` 是按 Ctrl+Z 停着的，`group` 是哪一组进程；一组管道算一条，
   名字同样照打的那行写（只多出这一条、那行又是 `… &` 时；停着的还叫原来的），说不出来的写它正在跑的那条。看的是 shell 自己的子进程（Unix）：头一回打回车之前就有的不算（配置文件自己起的，提示符的小帮手），不理挂断的（`nohup`）
-  不算（终端关了照跑），`disown` 过的分不出来、照算。Windows 上放到后台的本来就算在 `busy` 里。有 `background` 的终端也不收、不为它换新版。
+  不算（终端关了照跑），`disown` 过的分不出来、照算。Windows 上是停在提示符上还没完的、或者在跑的那行之前就起了的子进程
+  （`Start-Job`、`Start-Process -NoNewWindow`），`group` 是进程号，名字写起它的那一行；没有暂停这回事。
+  前台那行只是把一条放到后台、或者按 Ctrl+Z 停下的，不另写 `doing` 说它跑完了。有 `background` 的终端也不收、不为它换新版。
   跑完的后台命令写在 `finished`（`[{group, name, since, unseen}]`，最近 4 条，没有就不写）：`since` 是什么时候完的，`unseen` 是完的时候没有客户端看着、
   之后也没人接上去看过。叫回前台的（`fg`）、停着时结束的不写。**`term.stop {id, group}`** 让 `background` 里的一条停下（那一组发 SIGTERM，停着的跟着发
-  SIGCONT），别的照跑；这样停的不进 `finished`。不在 `background` 里的组不停，回错误「它已经不在跑了」。收请求的网关认得这个方法时，
+  SIGCONT；Windows 上结束那个进程和它起的），别的照跑；这样停的不进 `finished`。不在 `background` 里的组不停，回错误「它已经不在跑了」。收请求的网关认得这个方法时，
   有 `background` 的终端另带 `stops: true`——常驻的那份先换了新的、这个连接的网关还是旧的时，`group` 有、停不了，客户端就别给「停掉」。
 - **智能体的终端**（0.12，同 Friday v2.88）：常驻的那份在大脑里开 `run_in_terminal` / `read_terminal` / `close_terminal`（模型那边叫 `friday__*`，
   批准同 run_shell：删除类自动模式也问）。shell 只跑这条命令（Unix `$SHELL -l -i -c`、Windows PowerShell `-EncodedCommand`），屏幕第一行写一行淡色的 `$ 命令`，

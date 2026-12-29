@@ -5,8 +5,12 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::typed::Typed;
+
+/// 停在提示符上是 Some(None)
+pub type On = Option<Option<SystemTime>>;
 
 /// 一个终端的：放在自己的临时目录里，关了就删
 pub struct Codes(PathBuf);
@@ -31,6 +35,12 @@ impl Codes {
     /// 从 at 往后头一个
     pub fn after(&self, at: u64) -> Option<i32> {
         std::fs::read_to_string(self.file()).ok()?.get(at as usize..)?.lines().next()?.trim().parse().ok()
+    }
+
+    /// 停没停在提示符上：打了还没跑完的，是什么时候打的。外面看得出来的 shell 不说（None）
+    pub fn on(&self) -> On {
+        let on = std::fs::read(self.0.join("on")).ok()?;
+        Some((!on.is_empty()).then(|| self.0.join("typed").metadata().ok()?.modified().ok()).flatten())
     }
 
     /// 刚打的那一行：since（Unix 秒）以后打的才算。早就打了的是别的命令：shell 换成别的了，没人再记
@@ -73,6 +83,7 @@ fn make(program: &str, login: bool, was: Option<String>) -> Option<Kit> {
     let file = codes.file().to_str()?.to_string();
     let typed = codes.0.join("typed").to_str()?.to_string();
     let before = codes.0.join("before").to_str()?.to_string();
+    let on = codes.0.join("on").to_str()?.to_string();
     let quoted = |text: &str| format!("'{}'", text.replace('\'', r"'\''"));
     let own = login.then(|| "-l".to_string());
     let (script, args, env) = match name.as_str() {
@@ -97,7 +108,7 @@ fn make(program: &str, login: bool, was: Option<String>) -> Option<Kit> {
         "powershell" | "pwsh" => {
             use base64::Engine;
             let quoted = |text: &str| format!("'{}'", text.replace('\'', "''"));
-            let script = POWERSHELL.replace("@FILE@", &quoted(&file)).replace("@TYPED@", &quoted(&typed));
+            let script = POWERSHELL.replace("@FILE@", &quoted(&file)).replace("@TYPED@", &quoted(&typed)).replace("@ON@", &quoted(&on));
             let script: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
             let script = base64::engine::general_purpose::STANDARD.encode(script);
             (None, ["-NoLogo", "-NoExit", "-EncodedCommand", &script].map(str::to_string).to_vec(), None)
@@ -161,20 +172,27 @@ fi"#;
 const FISH: &str = "function _edith_said --on-event fish_postexec; set -l code $status; test -w @FILE@; and echo $code >>@FILE@; end
 function _edith_typed --on-event fish_preexec; test -w @FILE@; and string match -rv '^\\s' -- \"$argv[1]\" >@TYPED@; end";
 
-/// $? 说没成、退出码又是 0 的说不准：写个问号，当不知道
-const POWERSHELL: &str = r#"$global:_edith_prompt = $function:prompt
-function global:prompt {
+/// $? 说没成、退出码又是 0 的说不准：写个问号，当不知道。用别名接在 prompt、读一行的那个函数前面：配置重读一遍、
+/// PSReadLine 重新载入会把同名的函数换掉，换不掉别名。Windows 上从外面看不出停没停在提示符上，它自己说：on 是空的在等人打字，
+/// 有字在跑；没有这个文件（没有 PSReadLine）说不出来，照旧看它有没有子进程
+const POWERSHELL: &str = r#"function global:_edith_prompt {
   $ok = $global:?
   $code = if ($ok) { 0 } elseif ($global:LASTEXITCODE) { $global:LASTEXITCODE } else { '?' }
+  try { [IO.File]::Delete(@ON@) } catch {}
   Add-Content -LiteralPath @FILE@ -Value $code -ErrorAction Ignore
   if (!$ok) { Write-Error '-' -ErrorAction Ignore }
-  & $global:_edith_prompt
+  & $function:prompt
 }
+Set-Alias prompt _edith_prompt -Scope Global
 if ($function:PSConsoleHostReadLine) {
-  $global:_edith_read = $function:PSConsoleHostReadLine
-  function global:PSConsoleHostReadLine {
-    $line = & $global:_edith_read
-    try { [IO.File]::WriteAllText(@TYPED@, $line) } catch {}
+  function global:_edith_read {
+    $ok = $global:?
+    if (!$function:PSConsoleHostReadLine) { return }
+    try { [IO.File]::WriteAllText(@ON@, '') } catch {}
+    if (!$ok) { Write-Error '-' -ErrorAction Ignore }
+    $line = & $function:PSConsoleHostReadLine
+    try { [IO.File]::WriteAllText(@TYPED@, $line); [IO.File]::WriteAllText(@ON@, '1') } catch {}
     $line
   }
+  Set-Alias PSConsoleHostReadLine _edith_read -Scope Global
 }"#;

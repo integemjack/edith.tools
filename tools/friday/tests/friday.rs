@@ -2075,6 +2075,60 @@ fn a_command_says_how_it_went() {
     });
 }
 
+/// PowerShell 自己的命令也看得到、停得下来；从里面打开的窗口不算在跑；放到后台的单独列，停得下来
+#[test]
+#[cfg(windows)]
+fn powershell_says_when_it_is_busy() {
+    use base64::Engine;
+    let home = scratch("friday-own-powershell");
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    write_session(&home, &work);
+    let mut client = Client::start_with(&home, &work, &[("EDITH_FRIDAY_HUB", "nobrains")]);
+    client.request("hello", json!({ "protocol": 1, "features": ["shells"] }));
+    let open = client_open(&mut client, "甲", &work);
+    assert!(open.get("error").is_none(), "{open}");
+    let mut seen = Vec::new();
+    while !String::from_utf8_lossy(&seen).contains("PS ") {
+        let data = client.event_within(60, "term.output", |params| params["id"] == "甲")["params"]["data"].clone();
+        seen.extend(base64::engine::general_purpose::STANDARD.decode(data.as_str().unwrap()).unwrap());
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    let write = |client: &mut Client, text: &str| {
+        let data = base64::engine::general_purpose::STANDARD.encode(text);
+        client.request("term.write", json!({ "id": "甲", "data": data }));
+    };
+    // 在不在跑、叫什么、后台的有哪些
+    let is = |params: &Value, busy: bool, doing: &str, behind: &[&str]| {
+        let one = &params["terminals"][0];
+        let names = one["background"].as_array().into_iter().flatten().map(|back| back["name"].as_str().unwrap());
+        one["busy"] == busy && one["doing"] == doing && names.eq(behind.iter().copied())
+    };
+    let line = "while (1) { Start-Sleep -Milliseconds 200 }";
+    write(&mut client, &format!("{line}\r"));
+    client.event_within(60, "terminals", |params| is(params, true, line, &[]));
+    write(&mut client, "\x03");
+    client.event_within(60, "terminals", |params| is(params, false, line, &[]));
+    // 打开窗口的那行一下就完了，窗口还开着：后面打的才是在跑的，它不跟着列
+    write(&mut client, "charmap\r");
+    std::thread::sleep(Duration::from_secs(5));
+    let there = Command::new("tasklist").args(["/fi", "imagename eq charmap.exe"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&there.stdout).contains("charmap.exe"));
+    let early: Vec<Value> = client.messages.try_iter().filter(|message| message["method"] == "terminals").collect();
+    assert!(early.iter().all(|message| !is(&message["params"], true, "charmap", &[])), "{early:?}");
+    let job = "$j = Start-Job { Start-Sleep 300 }";
+    write(&mut client, &format!("{job}\r"));
+    let now = client
+        .event_within(60, "terminals", |params| params["terminals"][0]["busy"] == false && !params["terminals"][0]["background"].is_null());
+    let back = &now["params"]["terminals"][0]["background"];
+    assert!(back.as_array().unwrap().len() == 1 && back[0]["name"] == job, "{now}");
+    let stop = client.send("term.stop", json!({ "id": "甲", "group": back[0]["group"] }));
+    assert!(client.reply(stop).get("error").is_none());
+    client
+        .event_within(60, "terminals", |params| params["terminals"][0]["busy"] == false && params["terminals"][0]["background"].is_null());
+    let _ = Command::new("taskkill").args(["/f", "/im", "charmap.exe"]).output();
+}
+
 /// 放到后台的（`命令 &`）、Ctrl+Z 停着的：说得出来，闲着的时候不收这个终端，也不换新版；nohup 的不算（终端关了它照跑）
 #[test]
 #[cfg(unix)]
@@ -2149,7 +2203,8 @@ fn a_command_put_behind_keeps_its_terminal() {
     first.event_within(20, "terminals", |params| params["terminals"][0]["doing"] == "sleep 303");
     write(&mut first, "\x1a");
     let both = json!([one("sleep 302", false), one("sleep 303", true)]);
-    first.event_within(20, "terminals", |params| is(params, both.clone()));
+    // 只是停着，不说它跑完了
+    first.event_within(20, "terminals", |params| is(params, both.clone()) && params["terminals"][0]["doing"].is_null());
     // 换新版：等它
     let registered: Value = serde_json::from_slice(&std::fs::read(home.join("friday").join("serve.json")).unwrap()).unwrap();
     let mut stream = TcpStream::connect(registered["address"].as_str().unwrap()).unwrap();
