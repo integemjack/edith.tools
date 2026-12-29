@@ -27,6 +27,7 @@
 
 mod bring;
 mod claims;
+mod codes;
 #[cfg(windows)]
 mod desktop;
 
@@ -49116,6 +49117,8 @@ mod pty {
 
     use serde_json::{Value, json};
 
+    use crate::codes::Codes;
+
     /// 重放最多留多少输出
     const KEEP: usize = 512 * 1024;
     /// 输出最快多久发一次
@@ -49226,6 +49229,9 @@ mod pty {
         stopped: bool,
         /// 完了的时候没人看着、打出过字，之后也没人接上来看过
         due: bool,
+        /// 起这条的时候退出码记到哪了；它完了记的
+        from: u64,
+        code: Option<i32>,
     }
 
     impl Job {
@@ -49255,11 +49261,21 @@ mod pty {
                 }
                 return turned || nameless;
             };
-            // 只看到 shell 自己：先这么叫，看清了再换
+            // 只看到 shell 自己：先这么叫，看清了再换。起它带的那些不写
             self.vague = name == shell;
+            let name = if self.vague { name.split(' ').next().unwrap_or_default().to_string() } else { name };
             let renamed = name != self.name;
             self.name = name;
             turned || renamed
+        }
+
+        /// 变了：起了一条的，从这儿往后头一个是它的；完了的去拿来
+        fn hear(&mut self, told: u64, code: impl Fn(u64) -> Option<i32>) {
+            if self.busy {
+                (self.from, self.code) = (told, None);
+            } else {
+                self.code = code(self.from);
+            }
         }
     }
 
@@ -49348,6 +49364,8 @@ mod pty {
         behind: Mutex<Behind>,
         /// 起的 shell 的命令行
         shell: String,
+        /// 记着每条命令退出码的：人自己开的、认识的 shell 才有
+        codes: Option<Codes>,
         pty: Box<dyn Pty>,
         /// 开的时候（智能体的终端跑了多久、列的先后）；began 是给界面看的
         started: Instant,
@@ -49399,6 +49417,9 @@ mod pty {
                 (info["busy"], info["unseen"]) = (json!(job.busy), json!(if job.busy { self.unseen(&job) } else { job.due }));
                 if job.stopped && !job.busy {
                     info["stopped"] = json!(true);
+                }
+                if let Some(code) = job.code {
+                    info["code"] = json!(code);
                 }
                 if !job.name.is_empty() {
                     (info["doing"], info["since"]) = (json!(job.name), json!(job.since));
@@ -49486,11 +49507,17 @@ mod pty {
     pub fn look() {
         let mut turned = false;
         for terminal in own().iter().filter(|terminal| terminal.running.load(Ordering::Relaxed)) {
+            // 先看记到哪了：前台还有东西的话，它的还没记上
+            let codes = terminal.codes.as_ref();
+            let told = codes.map_or(0, Codes::len);
             let front = terminal.pty.front();
             {
                 let mut job = terminal.job.lock().unwrap();
                 let was = std::mem::take(&mut job.due) || job.busy;
-                turned |= job.look(front, command_of, &terminal.shell);
+                if job.look(front, command_of, &terminal.shell) {
+                    job.hear(told, |at| codes?.after(at));
+                    turned = true;
+                }
                 job.due = was && !job.busy && terminal.unseen(&job);
             }
             let alone = terminal.watchers.lock().unwrap().is_empty();
@@ -49571,13 +49598,18 @@ mod pty {
         watcher: &str,
     ) -> Result<Value, String> {
         let (program, args) = shell();
+        let (args, given, codes) = match session.is_empty().then(|| crate::codes::kit(&program, true)).flatten() {
+            Some(kit) => (kit.args, kit.env, Some(kit.codes)),
+            None => (args, None, None),
+        };
         // 开机时起的这份没有语言设置：shell 会把汉字当一个个字节。直接 ssh 过去的有（客户端带过去的），人自己开的照它
         let speaks = ["LC_ALL", "LC_CTYPE", "LANG"].iter().any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
         let mut environment: Vec<(&str, &str)> = agent.map(|agent| ("SSH_AUTH_SOCK", agent)).into_iter().collect();
         if cfg!(unix) && session.is_empty() && !speaks {
             environment.push(("LC_CTYPE", if cfg!(target_os = "macos") { "UTF-8" } else { "C.UTF-8" }));
         }
-        let terminal = create(id, session, cwd, cols, rows, &program, &args, command, Some(watcher), None, &environment)?;
+        environment.extend(given.iter().map(|(name, value)| (name.as_str(), value.as_str())));
+        let terminal = create(id, session, cwd, cols, rows, &program, &args, command, Some(watcher), None, &environment, codes)?;
         if let Some(command) = command.filter(|command| !command.trim().is_empty()) {
             if cfg!(windows) {
                 // PowerShell 起得慢（windows-arm64 上好几秒），起好之前写进去的会被吞掉：等它出过提示符、安静 1.5 秒再写
@@ -49616,7 +49648,8 @@ mod pty {
             vec!["-l".into(), "-i".into(), "-c".into(), command.to_string()]
         };
         let echo = format!("\x1b[2m$\x1b[0m {command}\r\n");
-        let terminal = create(id, session, cwd, 120, 30, &program, &args, Some(command), None, Some(echo.as_bytes()), AGENT_ENVIRONMENT)?;
+        let terminal =
+            create(id, session, cwd, 120, 30, &program, &args, Some(command), None, Some(echo.as_bytes()), AGENT_ENVIRONMENT, None)?;
         changed();
         Ok(terminal.info())
     }
@@ -49643,6 +49676,7 @@ mod pty {
         watcher: Option<&str>,
         seed: Option<&[u8]>,
         environment: &[(&str, &str)],
+        codes: Option<Codes>,
     ) -> Result<Arc<Terminal>, String> {
         if id.is_empty() || TERMINALS.lock().unwrap().contains_key(id) {
             return Err(format!("终端 id 不对或已经有了：{id}"));
@@ -49669,6 +49703,7 @@ mod pty {
             job: Mutex::default(),
             behind: Mutex::default(),
             shell: one_line(&std::iter::once(program.to_string()).chain(args.iter().cloned()).collect::<Vec<_>>()).unwrap_or_default(),
+            codes,
             pty,
             started: Instant::now(),
             began: crate::iso(std::time::SystemTime::now()),
@@ -50389,6 +50424,38 @@ mod pty {
 
         /// 同客户端 peek.rs 的那一条
         #[test]
+        fn hears_how_it_went() {
+            let mut job = Job::default();
+            // 记到了哪几个；看之前的长度、前台是谁
+            let mut look = |codes: &[i32], front: Option<u32>| {
+                if job.look(front, |pid| Some(format!("第{pid}条")), "sh") {
+                    job.hear(codes.len() as u64, |at| codes.get(at as usize).copied());
+                }
+                (job.name.clone(), job.busy, job.code)
+            };
+            let was = |n: u32, busy: bool, code: Option<i32>| (format!("第{n}条"), busy, code);
+            look(&[0], Some(1));
+            assert_eq!([look(&[0], Some(1)), look(&[0], None)], [was(1, true, None), was(1, true, None)]);
+            // 完了以后又打了别的：头一个才是它的
+            assert_eq!([look(&[0, 2, 0], None), look(&[0, 2, 0, 5], None)].map(|one| one.2), [Some(2); 2]);
+            // 站住了的下一条，上一条的不算它的
+            look(&[1], Some(5));
+            look(&[1], Some(5));
+            assert_eq!(
+                [Some(6), Some(6), None].map(|front| look(&[1, 7], front)),
+                [was(5, true, None), was(6, true, None), was(6, true, None)]
+            );
+            assert_eq!(look(&[1, 7, 8], None), was(6, false, Some(8)));
+            // 看到的是 shell 自己：只写名字，起它带的那些不写
+            let mut job = Job::default();
+            for _ in 0..2 {
+                job.look(Some(1), |_| Some("bash --rcfile /x".into()), "bash --rcfile /x");
+            }
+            assert_eq!(job.name, "bash");
+        }
+
+        /// 同客户端 peek.rs 的那一条
+        #[test]
         fn tells_what_is_over_behind() {
             let back = |group: u32, paused: bool| Back { group, name: format!("后{group}"), paused, since: 10, unseen: false };
             // 前台是 90 那组
@@ -50441,7 +50508,7 @@ mod pty {
             let args: Vec<String> =
                 if shell.ends_with("zsh") { vec!["-f".into(), "-i".into()] } else { vec!["--norc".into(), "-i".into()] };
             let id = format!("prompt-{}", std::process::id());
-            let terminal = create(&id, "", &std::env::temp_dir(), 80, 24, shell, &args, None, None, None, &[]).unwrap();
+            let terminal = create(&id, "", &std::env::temp_dir(), 80, 24, shell, &args, None, None, None, &[], None).unwrap();
             let until = |what: &str, done: &dyn Fn() -> bool| {
                 let began = Instant::now();
                 while !done() {
@@ -50527,7 +50594,7 @@ mod pty {
             // 不另外带变量的（客户端开的走这条）：还是继承来的值。用不读 rc 的 /bin/sh，不受这台机器 shell 配置的影响
             let inherited = format!("omz-update=[{}]", std::env::var("DISABLE_AUTO_UPDATE").unwrap_or_default());
             let plain = format!("test-omz-plain-{}", std::process::id());
-            create(&plain, "s1", &dir, 80, 24, "/bin/sh", &["-c".to_string(), print.to_string()], None, None, None, &[]).unwrap();
+            create(&plain, "s1", &dir, 80, 24, "/bin/sh", &["-c".to_string(), print.to_string()], None, None, None, &[], None).unwrap();
             let text = output_until(&plain, &inherited, 20);
             assert!(text.contains(&inherited), "{text}");
             close(&plain).unwrap();

@@ -1995,6 +1995,73 @@ fn a_command_stops_when_told_to() {
     assert_eq!(cut["params"]["terminals"][0]["stopped"], Value::Null, "{cut}");
 }
 
+/// 跑完的说得出成没成（shell 自己报的退出码）；不认识的 shell 没有
+#[test]
+fn a_command_says_how_it_went() {
+    use base64::Engine;
+    let shells: &[&str] = if cfg!(windows) { &["powershell"] } else { &["/bin/bash", "/bin/zsh", "/bin/sh"] };
+    let watch = |shell: &str| {
+        let home = scratch(&format!("friday-own-code-{}", shell.rsplit('/').next().unwrap()));
+        let (work, temp) = (home.join("work"), home.join("temp"));
+        std::fs::create_dir_all(work.join(".git")).unwrap();
+        std::fs::create_dir_all(&temp).unwrap();
+        write_session(&home, &work);
+        let kept = temp.to_string_lossy();
+        let env = [("EDITH_FRIDAY_HUB", "nobrains"), ("SHELL", shell), ("TMPDIR", &*kept), ("TEMP", &*kept), ("TMP", &*kept)];
+        let mut client = Client::start_with(&home, &work, &env);
+        client.request("hello", json!({ "protocol": 1, "features": ["shells"] }));
+        let open = client_open(&mut client, "甲", &work);
+        assert!(open.get("error").is_none(), "{open}");
+        // Windows 上 PowerShell 起得慢，起好之前打的会被吞掉
+        let wait = if cfg!(windows) { 60 } else { 20 };
+        if cfg!(windows) {
+            let mut seen = Vec::new();
+            while !String::from_utf8_lossy(&seen).contains("PS ") {
+                let data = client.event_within(wait, "terminal.output", |params| params["id"] == "甲")["params"]["data"].clone();
+                seen.extend(base64::engine::general_purpose::STANDARD.decode(data.as_str().unwrap()).unwrap());
+            }
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        let lines = if cfg!(windows) {
+            [("ping -n 6 127.0.0.1 > $null; cmd /c exit 3\r", 3), ("ping -n 6 127.0.0.1 > $null\r", 0)]
+        } else {
+            [("sleep 4; (exit 3)\n", 3), ("sleep 4\n", 0)]
+        };
+        let mut last = Value::Null;
+        for (line, code) in lines {
+            let data = base64::engine::general_purpose::STANDARD.encode(line);
+            client.request("term.write", json!({ "id": "甲", "data": data }));
+            let is = |params: &Value, busy: bool| {
+                let one = &params["terminals"][0];
+                one["busy"] == busy && one["since"].is_string() && one["since"] != last
+            };
+            let on = client.event_within(wait, "terminals", |params| is(params, true))["params"]["terminals"][0].clone();
+            assert!(on.get("code").is_none(), "{shell} {on}");
+            last = on["since"].clone();
+            let over = client.event_within(wait, "terminals", |params| {
+                let one = &params["terminals"][0];
+                one["busy"] == false && one["since"].is_string() && one["since"] != last
+            })["params"]["terminals"][0]
+                .clone();
+            let told = if shell == "/bin/sh" { Value::Null } else { json!(code) };
+            assert_eq!(over["code"], told, "{shell} {line} {over}");
+            last = over["since"].clone();
+        }
+        // 记退出码的临时文件跟着终端走
+        let kept = || {
+            std::fs::read_dir(&temp).unwrap().flatten().filter(|one| one.file_name().to_string_lossy().starts_with("edith-shell-")).count()
+        };
+        assert_eq!(kept(), usize::from(shell != "/bin/sh"), "{shell}");
+        client.request("term.close", json!({ "id": "甲" }));
+        assert!(wait_until(wait, || kept() == 0), "{shell} 的临时文件还在");
+    };
+    std::thread::scope(|all| {
+        for shell in shells.iter().filter(|shell| cfg!(windows) || Path::new(shell).exists()) {
+            all.spawn(|| watch(shell));
+        }
+    });
+}
+
 /// 放到后台的（`命令 &`）、Ctrl+Z 停着的：说得出来，闲着的时候不收这个终端，也不换新版；nohup 的不算（终端关了它照跑）
 #[test]
 #[cfg(unix)]
