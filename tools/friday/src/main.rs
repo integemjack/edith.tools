@@ -35436,10 +35436,28 @@ mod assistant {
         Ok(())
     }
 
-    /// 改一段会话的权限模式（记在 friday.json，下一轮交话时带上；同客户端的 runner.setPermissionMode），告诉各网关
-    fn set_permission_mode(session: &str, mode: &str) {
+    /// 改一段会话的权限模式（记在 friday.json，在跑的一轮马上照它；同客户端的 runner.setPermissionMode），告诉各网关、那段会话的大脑
+    fn set_permission_mode(session: &str, cwd: &str, mode: &str) {
         crate::META.set_setting(session, "permissionMode", mode);
         crate::notify_all_clients("conversation.changed", json!({ "id": session }));
+        let brain = crate::SERVED.lock().unwrap().get(&crate::workspace_key(cwd)).cloned();
+        if let Some(brain) = brain {
+            let touch = json!({ "id": session, "what": "prefs" });
+            std::thread::spawn(move || brain.request("sessions.touch", touch, Duration::from_secs(5)));
+        }
+    }
+
+    /// 这一轮能不能替用户点头。只有他这次明确说了才行：桌面端、语音说的算；聊天工具里说的要设置允许；助手自己批准也要设置允许（同 Friday）
+    fn may_approve() -> Result<(), &'static str> {
+        let (user, from_channel) = turn_origin();
+        let config = config();
+        if config["brainApproves"] == json!(true) || (user && (!from_channel || config["approveFromChannels"] == json!(true))) {
+            Ok(())
+        } else if from_channel {
+            Err("设置里不允许在聊天工具里批准工具调用：请用户到 Friday 里点批准")
+        } else {
+            Err("不能替用户批准：只有用户这次明确说了批准 / 拒绝才行")
+        }
     }
 
     fn with_track(session: &str, change: impl FnOnce(&mut Track)) {
@@ -39715,10 +39733,17 @@ mod assistant {
                         if mode == "full" && turn_origin().1 && config()["fullFromChannels"] != json!(true) {
                             return (false, "设置里不允许从聊天工具把会话改成 Full 权限：请用户在 Friday 里改".into());
                         }
+                        // 改松了，等着用户点头的跟着放行：和替他批准一样，要他说了才行
+                        if mode != "plan"
+                            && !track.approvals.is_empty()
+                            && let Err(why) = may_approve()
+                        {
+                            return (false, format!("没改：{short} 正等用户确认，改成 {mode} 会把等着的直接做掉。{why}"));
+                        }
                         mention(&session);
-                        set_permission_mode(&session, &mode);
-                        let running = track.busy();
-                        (true, format!("{short} 的权限改成了 {mode}{}", if running { "（它这一轮做完后生效）" } else { "" }))
+                        set_permission_mode(&session, &track.cwd, &mode);
+                        let now = if track.busy() { "（正在做的这一轮也照它来）" } else { "" };
+                        (true, format!("{short} 的权限改成了 {mode}{now}"))
                     }
                     "delete" => {
                         if Some(session.clone()) == session_id() {
@@ -39760,20 +39785,8 @@ mod assistant {
                     Ok(found) => found,
                     Err(error) => return (false, error),
                 };
-                // 只有用户这次明确说了才行：桌面端、语音说的算；聊天工具里说的要设置允许；助手自己批准也要设置允许（同 Friday）
-                let (user, from_channel) = turn_origin();
-                let config = config();
-                let allowed =
-                    config["brainApproves"] == json!(true) || (user && (!from_channel || config["approveFromChannels"] == json!(true)));
-                if !allowed {
-                    return (
-                        false,
-                        if from_channel {
-                            "设置里不允许在聊天工具里批准工具调用：请用户到 Friday 里点批准".into()
-                        } else {
-                            "不能替用户批准：只有用户这次明确说了批准 / 拒绝才行".into()
-                        },
-                    );
+                if let Err(why) = may_approve() {
+                    return (false, why.into());
                 }
                 mention(&session);
                 let approve = arguments.get("approve").and_then(Value::as_bool).unwrap_or(false);

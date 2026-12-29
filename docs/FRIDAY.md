@@ -335,7 +335,8 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
       （确认码发出后用户又说过话、15 分钟内、同一段会话）再带 `confirm_token` 调才删；关了直接删。删交给它那个大脑 `sessions.remove`（分出去的各支、
       定时任务、friday.json 里记的一起清），常驻那份推 `conversation.removed`，各网关的会话列表跟着变。不能删助手自己的会话。
     - **从聊天工具开 Full 权限的会话**（`fullFromChannels`，默认关）：`create_session` 的 `permission_mode`、`manage_session set_permission` 的 `full`
-      从聊天工具里说的要它开着。改的权限记在 friday.json（同客户端的 `runner.setPermissionMode`），推 `conversation.changed`，下一次交话带上；
+      从聊天工具里说的要它开着。改的权限记在 friday.json（同客户端的 `runner.setPermissionMode`），推 `conversation.changed`、跟那段会话的大脑说一声
+      （`sessions.touch`），在跑的一轮马上照它来，等着确认的照新的不用问了就直接做。所以有等着的时，助手改成 `auto` / `full` 要和替用户批准一样的条件；
       助手开的会话交任务时也照这段会话的权限模式、工作方式交（`with_prefs`，以前没带）。
   - **发文件、发语音、转附件**（同 Friday 的 `send_file` / `send_voice` / `attachments`）：`send_file` 把这台机器上的一个文件（≤200 MB）
     挂在那条回复上（`data.attachments`：`[{path, name}]`），说完话再发出去——聊天工具里说的发回那个聊天，桌面端说的带 `to_chat` 才发，

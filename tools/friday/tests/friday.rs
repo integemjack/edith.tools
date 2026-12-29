@@ -4239,6 +4239,14 @@ fn assistant_permission_switches() {
     let call = act(&mut resident, "a1", "resolve_approval", json!({ "session": "#5d0c", "approve": true }));
     let (ok, words) = result(&mut resident, call);
     assert!(!ok && words.starts_with("不能替用户批准"), "{words}");
+    // 改松权限也会把等着的放行：一样不行，没改
+    for mode in ["full", "auto"] {
+        let call = act(&mut resident, "a1", "manage_session", json!({ "session": "#5d0c", "action": "set_permission", "value": mode }));
+        let (ok, words) = result(&mut resident, call);
+        assert!(!ok && words.contains("正等用户确认") && words.contains("不能替用户批准"), "{words}");
+    }
+    let meta: Value = serde_json::from_slice(&std::fs::read(home.join("friday.json")).unwrap_or_default()).unwrap_or_default();
+    assert_eq!(meta["settings"][SESSION]["permissionMode"], Value::Null);
     client.request("assistant.settings.update", json!({ "brainApproves": true }));
     let call = act(&mut resident, "a1", "resolve_approval", json!({ "session": "#5d0c", "approve": true }));
     let resolve = resident.wait_for(60, |message| message["method"] == "approvals.resolve").expect("没交给大脑批");
@@ -4269,6 +4277,8 @@ fn assistant_permission_switches() {
     let call = act(&mut resident, "a2", "manage_session", json!({ "session": "#5d0c", "action": "set_permission", "value": "plan" }));
     let (ok, words) = result(&mut resident, call);
     assert!(ok && words.contains("权限改成了 plan"), "{words}");
+    let told = resident.wait_for(60, |message| message["method"] == "sessions.touch").expect("没跟那段会话的大脑说");
+    assert_eq!(told["params"], json!({ "id": SESSION, "what": "prefs" }));
     let meta: Value = serde_json::from_slice(&std::fs::read(home.join("friday.json")).unwrap()).unwrap();
     assert_eq!(meta["settings"][SESSION]["permissionMode"], "plan");
     let call = act(&mut resident, "a2", "send_to_session", json!({ "session": "#5d0c", "text": "接着清理" }));
