@@ -7397,6 +7397,11 @@ fn a_new_model_ends_its_wait() {
     rig.push("a1", "notice", json!({ "text": "额度用完了，等到 10:00", "quota": quota }));
     rig.client.event("assistant.state", |state| state["rests"].is_object());
     quiet(&mut rig);
+    // 大脑还没答应就又换回去：最后换的算
+    set(&mut rig, "brainEngineID", json!("third"));
+    set(&mut rig, "brainEngineID", json!("other"));
+    while told(&mut rig, true) != "other" {}
+    quiet(&mut rig);
     // 改回跟着默认的；默认的换了也跟着
     set(&mut rig, "brainEngineID", json!(""));
     assert_eq!(told(&mut rig, true), "main");

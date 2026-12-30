@@ -37999,17 +37999,45 @@ mod assistant {
 
     /// 它的模型换了：停在那儿等额度、等网的（派出去的也是）换过去接着做。chosen：用户刚在设置里换的
     pub fn follow_engine(chosen: bool) {
+        follow(chosen, 3);
+    }
+
+    fn follow(chosen: bool, left: u8) {
+        // 一次叫一回，换了几次的照顺序
+        static ASKING: Mutex<()> = Mutex::new(());
         let (turn, voiced, used) = using();
         let [spoken, typed] = engines_now();
         let engine = if voiced { spoken } else { typed };
         if used.as_ref().map_or(!chosen, |used| *used == engine) {
             return;
         }
+        // 先记下：大脑答应之前它又停下来等、用户又换了，都照新的比
+        let now = (voiced, engine.clone());
+        USED.lock().unwrap().insert(turn.clone(), now.clone());
         std::thread::spawn(move || {
-            let Ok((brain, id)) = session() else { return };
-            let got = brain.request("sessions.retry", json!({ "id": id, "engine": engine }), Duration::from_secs(10));
-            if got.is_ok_and(|got| got["retrying"] == true) && !turn.is_empty() {
-                USED.lock().unwrap().insert(turn, (voiced, engine));
+            let _one = ASKING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let still = |all: &HashMap<String, (bool, String)>| all.get(&turn) == Some(&now);
+            if !still(&USED.lock().unwrap()) {
+                return;
+            }
+            let got = session()
+                .and_then(|(brain, id)| brain.request("sessions.retry", json!({ "id": id, "engine": engine }), Duration::from_secs(10)));
+            if got.is_ok_and(|got| got["retrying"] == true) {
+                return;
+            }
+            // 那时没在等，没换成：还是原来的
+            let mut all = USED.lock().unwrap();
+            if still(&all) {
+                match used {
+                    Some(used) => all.insert(turn, (voiced, used)),
+                    None => all.remove(&turn),
+                };
+            }
+            drop(all);
+            // 刚答完就停下来等了的：再叫
+            if left > 0 && RESTS.lock().unwrap().is_some() {
+                std::thread::sleep(Duration::from_millis(300));
+                follow(false, left - 1);
             }
         });
     }
