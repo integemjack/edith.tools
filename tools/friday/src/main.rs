@@ -4670,6 +4670,15 @@ fn tell_others(session: &Stored, what: &str) {
     }
 }
 
+/// 这段会话改选了模型：大脑也记上，正在等额度的马上换过去接着做，排着的也用新的（不然要到下一句才带过去）
+fn pass_engine(id: &str, engine: &str) {
+    let served = |session: &Stored| SERVED.lock().unwrap().get(&workspace_key(&session.cwd)).cloned();
+    if let Some(brain) = find_session(id).and_then(|session| connected_brain(&session).or_else(|| served(&session))) {
+        let params = json!({ "id": id, "engine": engine });
+        std::thread::spawn(move || brain.request("sessions.prefs", params, Duration::from_secs(5)));
+    }
+}
+
 /// 连上并记下一个大脑，再看它有哪些会话在干活（后连上来的接着显示）
 fn attach_brain(entry: &Value, wait: Duration) -> Result<Arc<Brain>, String> {
     let brain = connect_brain(entry, wait)?;
@@ -5963,6 +5972,9 @@ fn handle(method: &str, params: &Value) -> Reply {
             };
             if let Some(value) = value {
                 META.set_setting(&id, key, value);
+                if key == "engineID" {
+                    pass_engine(&id, value);
+                }
                 if let Some(session) = find_session(&id) {
                     tell_others(&session, "prefs");
                 }
@@ -6676,8 +6688,9 @@ fn serve_initialize() -> Value {
         },
         "actions": actions,
         // text、stats：语音会话的回复边写边念、插话时哪段不念了（voice）；input、tool、result：复盘记这一轮做了什么（learn）；
+        // changed：默认模型换了，在等额度的助手跟着换；
         // notice：等额度（带 quota）时助手的状态板标「等额度」（2026-11-26；没订的话大脑不推，239 实测时状态板一直是在跑）
-        "receives": ["turn.started", "input", "text", "tool", "result", "stats", "approval", "question", "notice", "agent", "agent.event", "done", "rest"],
+        "receives": ["turn.started", "input", "text", "tool", "result", "stats", "approval", "question", "notice", "agent", "agent.event", "done", "rest", "changed"],
         "sessions": "all",
         "hooks": hooks::EVENTS,
         // 本地模型（power://llm）的真地址由这里给（能力协议 §6.6）
@@ -6984,6 +6997,11 @@ fn serve_brain_message(brain: &Arc<Brain>, message: Value, ready: &mut Option<Se
                 };
                 brain.write(&reply);
             });
+        }
+        (Some("event"), None) if message["params"]["type"] == "changed" => {
+            if message["params"]["data"]["what"] == "models" {
+                assistant::follow_engine(false);
+            }
         }
         (Some("event"), None) => {
             let params = &message["params"];
@@ -37717,6 +37735,7 @@ mod assistant {
         if let Some(engine) = reaction_engine(&config, voiced) {
             request["engine"] = json!(engine);
         }
+        let used = request["engine"].as_str().unwrap_or(crate::ENGINE_ID).to_string();
         request["thinking"] = json!(if config["brainThinking"] == json!(true) { "medium" } else { "off" });
         // 每次最多调用工具几轮（1–10；大脑 2026-11-25 起认 sense 的 toolRounds，旧的不认就照它自己的上限）
         request["toolRounds"] = json!(config["toolRounds"].as_i64().unwrap_or(2).clamp(1, 10));
@@ -37733,6 +37752,13 @@ mod assistant {
             }
         })?;
         let turn = text(&reply, "turn").to_string();
+        if !turn.is_empty() {
+            let mut all = USED.lock().unwrap();
+            if all.len() > 200 {
+                all.clear();
+            }
+            all.entry(turn.clone()).or_insert((voiced, used));
+        }
         if mends {
             if turn.is_empty() {
                 return Err("大脑没收下".into());
@@ -37943,6 +37969,49 @@ mod assistant {
             return Some(engine);
         }
         pick("brainEngineID")
+    }
+
+    /// 设置里管着这一类的是哪一项
+    fn engine_key(config: &Value, voiced: bool) -> &'static str {
+        if voiced || text(config, "textEngineID").is_empty() { "brainEngineID" } else { "textEngineID" }
+    }
+
+    /// 每一轮是不是有语音的、用的哪个模型
+    static USED: LazyLock<Mutex<HashMap<String, (bool, String)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    /// 正在回的是哪一轮、是不是有语音的、交过去时用的哪个（这份程序之前交的不知道）
+    fn using() -> (String, bool, Option<String>) {
+        let (turn, source) = {
+            let reply = REPLY.lock().unwrap();
+            (reply.turn.clone(), reply.source.clone())
+        };
+        match USED.lock().unwrap().get(&turn).cloned() {
+            Some((voiced, engine)) => (turn, voiced, Some(engine)),
+            None => (turn, source == "voice" || source.starts_with("call:"), None),
+        }
+    }
+
+    /// 有语音的、打字的现在各用哪个
+    fn engines_now() -> [String; 2] {
+        let config = config();
+        [true, false].map(|voiced| reaction_engine(&config, voiced).unwrap_or_else(|| crate::default_engine_id(&crate::engines())))
+    }
+
+    /// 它的模型换了：停在那儿等额度、等网的（派出去的也是）换过去接着做。chosen：用户刚在设置里换的
+    pub fn follow_engine(chosen: bool) {
+        let (turn, voiced, used) = using();
+        let [spoken, typed] = engines_now();
+        let engine = if voiced { spoken } else { typed };
+        if used.as_ref().map_or(!chosen, |used| *used == engine) {
+            return;
+        }
+        std::thread::spawn(move || {
+            let Ok((brain, id)) = session() else { return };
+            let got = brain.request("sessions.retry", json!({ "id": id, "engine": engine }), Duration::from_secs(10));
+            if got.is_ok_and(|got| got["retrying"] == true) && !turn.is_empty() {
+                USED.lock().unwrap().insert(turn, (voiced, engine));
+            }
+        });
     }
 
     /// 「（不说）」：去掉括号、标点、空白后只剩「不说」
@@ -38430,10 +38499,13 @@ mod assistant {
             let mut now = RESTS.lock().unwrap();
             let changed = *now != rests;
             *now = rests;
-            changed
+            changed.then(|| now.is_some())
         };
-        if changed {
-            reacting_changed();
+        let Some(waits) = changed else { return };
+        reacting_changed();
+        // 这一轮开始以后换过模型：不用等
+        if waits {
+            follow_engine(false);
         }
     }
 
@@ -40066,6 +40138,7 @@ mod assistant {
         let mut state =
             json!({ "enabled": config["enabled"], "reacting": reacting, "config": config, "brainEngineTitle": title, "engines": engines });
         if reacting {
+            let voiced = using().1;
             let reply = REPLY.lock().unwrap();
             if let Some(entry) = &reply.entry {
                 state["reactingEntryID"] = entry["id"].clone();
@@ -40080,6 +40153,8 @@ mod assistant {
             }
             if let Some(rests) = &*RESTS.lock().unwrap() {
                 state["rests"] = rests.clone();
+                // 换哪一项它就不等了
+                state["restsKey"] = json!(engine_key(&config, voiced));
             }
         }
         // 派出去还没交回的：自己说完了，它们还在干。又往下派了、只是等着它们的不算
@@ -40408,7 +40483,8 @@ mod assistant {
             }
             let Some(i) = choice(wanted, &names) else { return unknown(wanted) };
             crate::META.set_setting(&session, "engineID", text(&all[i], "id"));
-            return format!("好了：{tag} {} 下一轮起用 {}。", truncate(&track.title, 30), names[i][2]);
+            crate::pass_engine(&session, text(&all[i], "id"));
+            return format!("好了：{tag} {} 下一轮起用 {}（在等额度的马上换）。", truncate(&track.title, 30), names[i][2]);
         }
         let now = session_engine();
         match argument {
@@ -40603,8 +40679,11 @@ mod assistant {
             }
             "assistant.settings.update" => {
                 let Some(changes) = params.as_object() else { return Err(invalid("参数要是对象")) };
-                let was = enabled();
+                let (was, engines) = (enabled(), engines_now());
                 let config = update_config(changes);
+                if engines_now() != engines {
+                    follow_engine(true);
+                }
                 if was != enabled() {
                     notice(if enabled() { "助手开了" } else { "助手关了" });
                     // 渠道跟着助手开、关

@@ -501,7 +501,7 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
     - 只有常驻那份没了：还在做的不动；这会儿交回来、也说完了的，照存档补上。
     - 还没交回的几个写在 `assistant.state` 的 `helpers`（没有就没有这个键）：`[{started, parent, rests?: {kind: usage / balance / network / busy, resumeAt}}]`（又往下派了、只是等着它们的不在里面），`started` 是几时开始的
       （排着还没开始的是空的），`parent` 是谁派的（助手自己派的是 null），`rests` 是停在那儿等什么（同子智能体的 `activity`）。它自己说完了、`reacting` 是 false 时它们可能还在干，助手页据此写「2 个子智能体在干」；
-      `assistant.stop` 把它们一起停，`assistant.retry {agent?}` 叫停着的现在就再试（给了 `agent` 只叫派出去的那一个，edith.build 第 254 步；大脑旧的不认，一起再试）。它自己那一轮停着等的写在 `rests`（样子同上，下一件事来了就去掉）。变了才推，用了个工具这种不推；和大脑断开就清掉，连上了照 `agents.list` 重新记（edith.build 第 248 步）。
+      `assistant.stop` 把它们一起停，`assistant.retry {agent?}` 叫停着的现在就再试（给了 `agent` 只叫派出去的那一个，edith.build 第 254 步；大脑旧的不认，一起再试）。换了它的模型（设置里换的、它跟着的默认换了），在等的马上换过去接着做（`follow_engine`，edith.build 第 312 步；以前只管下一句，在等的照旧等到点），先换、后用完的也是；状态里 `restsKey` 写着这一轮归哪一项管（`brainEngineID` / `textEngineID`）。会话改选了模型（`runner.setEngine`、聊天里的 `/model #短号 …`）也用 `sessions.prefs` 告诉大脑。它自己那一轮停着等的写在 `rests`（样子同上，下一件事来了就去掉）。变了才推，用了个工具这种不推；和大脑断开就清掉，连上了照 `agents.list` 重新记（edith.build 第 248 步）。
     - 没人跟它说话、它自己看起来的那一轮，`assistant.state` 带 `about`：在看什么（edith.build 第 288 步）。会话动静叫醒的写「「标题」的结果 / 问的事 / 要确认的事 / 怎么了」，
       合起来的几条写「3 条会话动静」；派出去的交回来的写「「名字」交回的结果」。界面接在「在看」后面；说的话、定时任务引起的没有这个键（助手页上就有那句），
       看着的时候人又说了话就去掉。常驻那份重起后接着回的那一轮也没有。

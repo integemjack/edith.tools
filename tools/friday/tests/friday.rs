@@ -1129,6 +1129,8 @@ fn models_secrets_and_turn_settings() {
     // 会话上选的权限模式、模型、思考档位、任务模式随话交给大脑；附件里的图片单独列出（模型能看图时给它）
     client.request("runner.setPermissionMode", json!({ "conversationID": SESSION, "mode": "full" }));
     client.request("runner.setEngine", json!({ "conversationID": SESSION, "engineID": "second" }));
+    let told = link.wait_for(20, |message| message["method"] == "sessions.prefs").expect("没告诉大脑换了模型");
+    assert_eq!(told["params"], json!({ "id": SESSION, "engine": "second" }));
     client.request("runner.setThinking", json!({ "conversationID": SESSION, "level": "high" }));
     let opened = client.request("conversation.subscribe", json!({ "id": SESSION }));
     assert_eq!(opened["runtime"]["engine"]["id"], "second");
@@ -7363,6 +7365,62 @@ fn what_it_wants_is_dropped_with_the_brain() {
     restart(&mut rig);
     back(&mut rig, idle);
     is(&mut rig, &[("old", AGAIN), ("side", AGAIN), ("dist", AGAIN)]);
+}
+
+/// 助手在等额度：换了它的模型（设置里换的、它跟着的默认换了），在等的这一轮马上换过去；先换、后停下来的也是。会话改选了的大脑也知道
+#[test]
+fn a_new_model_ends_its_wait() {
+    let engine = |id: &str| json!({ "id": id, "title": id, "baseURL": "http://127.0.0.1:1/v1", "model": id, "apiKeySecret": "none" });
+    let config = |default: &str| json!({ "engines": [engine("main"), engine("other"), engine("third")], "defaultEngine": default });
+    let mut rig = Rig::with("friday-new-model", config("main"));
+    let quota = json!({ "kind": "usage", "resumeAt": "2099-12-28T02:00:05Z" });
+    let set = |rig: &mut Rig, key: &str, value: Value| rig.client.request("assistant.settings.update", json!({ key: value }));
+    // 叫大脑换成了哪个
+    let told = |rig: &mut Rig, waiting: bool| -> String {
+        let retry = rig.resident.wait_for(20, |message| message["method"] == "sessions.retry").expect("没叫它换");
+        reply(&mut rig.resident, &retry, json!({ "retrying": waiting }));
+        assert_eq!(retry["params"]["id"], rig.session);
+        retry["params"]["engine"].as_str().unwrap_or("").to_string()
+    };
+    let quiet = |rig: &mut Rig| assert!(rig.resident.wait_for(2, |message| message["method"] == "sessions.retry").is_none(), "多叫了一次");
+    rig.say("看看磁盘", "a1");
+    rig.push("a1", "notice", json!({ "text": "额度用完了，等到 10:00", "quota": quota }));
+    let state = rig.client.event("assistant.state", |state| state["rests"].is_object())["params"].clone();
+    assert_eq!(state["restsKey"], "brainEngineID");
+    quiet(&mut rig);
+    // 设置里换了：换过去；改别的、又停下来等的不再叫
+    set(&mut rig, "brainEngineID", json!("other"));
+    assert_eq!(told(&mut rig, true), "other");
+    rig.push("a1", "notice", json!({ "text": "改用 other 接着做" }));
+    rig.client.event("assistant.state", |state| state["rests"].is_null());
+    set(&mut rig, "toolRounds", json!(3));
+    rig.push("a1", "notice", json!({ "text": "额度用完了，等到 10:00", "quota": quota }));
+    rig.client.event("assistant.state", |state| state["rests"].is_object());
+    quiet(&mut rig);
+    // 改回跟着默认的；默认的换了也跟着
+    set(&mut rig, "brainEngineID", json!(""));
+    assert_eq!(told(&mut rig, true), "main");
+    std::fs::write(rig.home.join("config.json"), config("third").to_string()).unwrap();
+    push(&mut rig.resident, "", "", "changed", json!({ "what": "models", "by": "desktop" }));
+    assert_eq!(told(&mut rig, true), "third");
+    // 换的时候没在等，后来才用完的：一停下来就换
+    rig.push("a1", "notice", json!({ "text": "改用 third 接着做" }));
+    rig.client.event("assistant.state", |state| state["rests"].is_null());
+    set(&mut rig, "textEngineID", json!("other"));
+    assert_eq!(told(&mut rig, false), "other");
+    rig.push("a1", "notice", json!({ "text": "额度用完了，等到 10:00", "quota": quota }));
+    assert_eq!(told(&mut rig, true), "other");
+    assert_eq!(rig.page().0["restsKey"], "textEngineID", "打字的单选了一个，换的是那一项");
+    // 说话用的那个换了：这一轮是打字的，不相干
+    set(&mut rig, "brainEngineID", json!("main"));
+    quiet(&mut rig);
+    // 在聊天里换一段会话的：那段在等的也换过去
+    push(&mut rig.resident, SESSION, "s1", "turn.started", json!({ "text": "跑一遍", "origin": { "kind": "user" } }));
+    assert!(wait_until(20, || !rig.board().0.is_empty()));
+    let words = format!("/model #{} third", &SESSION[..4]);
+    rig.client.request("assistant.say", json!({ "text": words }));
+    let told = rig.resident.wait_for(20, |message| message["method"] == "sessions.prefs").expect("没告诉大脑");
+    assert_eq!(told["params"], json!({ "id": SESSION, "engine": "third" }));
 }
 
 /// 助手自己说完了、派出去的还在干：助手页知道有几个、停着的在等什么；大脑断了又连上也对
