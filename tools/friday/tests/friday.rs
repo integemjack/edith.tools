@@ -961,10 +961,18 @@ fn errors_retry_branches_and_fork() {
     client.request("conversation.subscribe", json!({ "id": SESSION }));
 
     // 一轮出错：最后一条回复带错误，能重试（failedMessageID 是它）
-    let stored = [json!({ "role": "user", "content": "再来" })];
+    // 这一轮读过图：跟在工具结果后面递给模型看的那条不是谁说的话，重试不从那里起
+    let seen = json!({ "id": "call_9", "type": "function", "function": { "name": "read_file", "arguments": r#"{"path":"图.png"}"# } });
+    let stored = [
+        json!({ "role": "user", "content": "再来" }),
+        json!({ "role": "assistant", "content": "", "tool_calls": [seen] }),
+        json!({ "role": "tool", "tool_call_id": "call_9", "content": "这是图片文件，图片跟在后面给你看了。" }),
+        json!({ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": "file:///w/图.png" } }, { "type": "text", "text": "［工具图片］上面是工具给的图" }] }),
+    ];
     let end = json!({ "answer": "", "stopped": false, "error": "HTTP 400：坏了" });
     let done = finish_turn(&mut client, &mut link, &home, "t1", &stored, end, "HTTP 400：坏了");
     let failed = nodes(&done).last().unwrap()["id"].clone();
+    assert!(!done.to_string().contains("［工具图片］"));
     let opened = client.request("conversation.subscribe", json!({ "id": SESSION }));
     assert_eq!((opened["runtime"]["failedMessageID"].clone(), opened["runtime"]["canRetry"].clone()), (failed.clone(), json!(true)));
 

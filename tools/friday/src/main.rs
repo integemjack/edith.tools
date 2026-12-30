@@ -989,9 +989,11 @@ fn is_framework(text: &str) -> bool {
     text.starts_with("（Friday 检查") || text.starts_with("（Friday 交付检查") || text.starts_with("（Friday 验收") || is_prompt(text)
 }
 
-/// 大脑追给模型的（接着写、别重复、该收尾了）：不是谁说的话，也不用提。「原来有图」那种是换在用户的话里的，照样是用户说的
+/// 大脑追给模型的（接着写、别重复、该收尾了；读到的图、网页的截图跟在工具结果后面递给它看的那条）：不是谁说的话，也不用提。
+/// 「原来有图」那种是换在用户的话里的，照样是用户说的
 fn is_prompt(text: &str) -> bool {
-    text.starts_with("（系统提示）") && !text.starts_with("（系统提示）这里原来的图片")
+    text.starts_with(friday_core::engine_loop::IMAGE_MARKER)
+        || (text.starts_with("（系统提示）") && !text.starts_with("（系统提示）这里原来的图片"))
 }
 
 /// 用户消息给人看的样子：去掉大脑给模型标的来源（「（…在你工作时补充了下面这段…）」这类第一行）
