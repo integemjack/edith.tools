@@ -9524,6 +9524,26 @@ mod powers {
         names
     }
 
+    /// 从 Friday 搬来一个自己加的音色：在跑的让它收，没在跑的把文件放好，下次拉起就有
+    pub fn adopt_voice(from: &Path, name: &str) -> Result<(), String> {
+        if has_process("voice") {
+            return import_voice(from, name, "", false).map(|_| ());
+        }
+        let dir = models_dir("voice").join("user-voices");
+        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        // 点开头的不当音色：拷到一半的看不见
+        let half = dir.join(format!(".{name}.half"));
+        let done = std::fs::copy(from, &half).and_then(|_| std::fs::rename(&half, dir.join(format!("{name}.gguf"))));
+        let _ = std::fs::remove_file(&half);
+        changed();
+        done.map_err(|error| error.to_string())
+    }
+
+    /// 这个音色在这台上：装着的本地语音里有，或者文件放好了、等装上本地语音
+    pub fn keeps_voice(name: &str) -> bool {
+        has_voice(name) || user_voices("voice").iter().any(|voice| voice == name)
+    }
+
     /// 装着的本地语音有没有这个音色
     pub fn has_voice(name: &str) -> bool {
         let manager = MANAGER.lock().unwrap();
@@ -29925,8 +29945,10 @@ mod voice {
     const ONLINE_TIMEOUT: Duration = Duration::from_secs(40);
 
     impl Dictation {
+        /// 听到的：登记声纹时只写正在念的这句
         fn text(&self) -> String {
-            let parts: Vec<String> = self.said.iter().chain([&self.partial]).filter(|part| !part.trim().is_empty()).cloned().collect();
+            let said: &[String] = if self.enroll.is_some() && !self.partial.trim().is_empty() { &[] } else { &self.said };
+            let parts: Vec<String> = said.iter().chain([&self.partial]).filter(|part| !part.trim().is_empty()).cloned().collect();
             if parts.is_empty() { String::new() } else { crate::capnet::transcript(&parts) }
         }
 
@@ -30423,6 +30445,11 @@ mod voice {
             assert!(dictation.finished("第二句".into(), vec![1.0, 0.1], -1).is_none());
             assert_eq!(dictation.finished("第三句".into(), vec![1.0, 0.0], 2000).map(|all| all.len()), Some(3));
             assert_eq!(dictation.report(false, "")["text"], "第三句");
+            // 正在念下一句：只写这句，不带上一句；平常的听写接着写
+            dictation.partial = "第四".into();
+            assert_eq!(dictation.text(), "第四");
+            dictation.enroll = None;
+            assert_eq!(dictation.text(), "第三句第四");
         }
 
         /// 合成比说话慢：只在句子之间停，一句里不断；快的一到就放

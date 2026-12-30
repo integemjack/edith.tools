@@ -9007,6 +9007,30 @@ fn the_rest_of_friday_moves_in() {
     let again = list(&mut rig);
     let settings = again.iter().find(|one| one["kind"] == "assistant").unwrap();
     assert_eq!((&settings["careful"], &settings["text"]), (&json!(true), &json!("名字")));
+
+    // 自己加的音色：设置里正用着它的，只搬设置就不改成它；一起搬的先搬声音再搬设置
+    let voices = data.join("Powers/voice/models/user-voices");
+    put(voices.join("老王.gguf"), "声音".into());
+    put(voices.join(".老李.gguf"), "写到一半的".into());
+    put(helper.join("settings.json"), json!({ "voice": "老王", "speechSpeed": 1.25 }).to_string());
+    let found: Vec<Value> = list(&mut rig).into_iter().filter(|one| one["kind"] == "voice" || one["kind"] == "assistant").collect();
+    let brief: Vec<_> =
+        found.iter().map(|one| (one["kind"].as_str().unwrap(), one["name"].as_str().unwrap(), one["text"].as_str().unwrap())).collect();
+    assert_eq!(brief, [("voice", "老王", "自己加的音色"), ("assistant", "助手的设置", "音色、语速")]);
+    let take = |rig: &mut Rig, ids: Vec<&Value>| {
+        let mut take = params.clone();
+        take["ids"] = json!(ids);
+        let done = rig.client.request("bring.take", take);
+        let config = rig.client.request("assistant.subscribe", json!({ "count": 1 }))["state"]["config"].clone();
+        (done, config["voice"].clone(), config["speechSpeed"].clone())
+    };
+    let copy = rig.home.join("friday/powers/voice/models/user-voices/老王.gguf");
+    assert_eq!(take(&mut rig, vec![&found[1]["id"]]), (json!({ "assistant": 1, "failed": [] }), json!(""), json!(1.25)));
+    assert!(!copy.exists());
+    let both = take(&mut rig, vec![&found[1]["id"], &found[0]["id"]]);
+    assert_eq!(both, (json!({ "voice": 1, "assistant": 1, "failed": [] }), json!("老王"), json!(1.25)));
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "声音");
+    assert!(voices.join("老王.gguf").is_file() && list(&mut rig).iter().all(|one| one["kind"] != "voice"));
 }
 
 /// 直接打「/loop …」（同 Friday，qt/docs/LOOPS.md）：不经过助手就建、列、停，算用户建的；问答记在助手页上，

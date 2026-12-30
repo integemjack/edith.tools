@@ -1,5 +1,5 @@
 //! 从这台的 Friday 搬过来的另一半（`bring.list` / `bring.take`，参数都带 `data`、`assistant`：它的数据在哪、助手的数据在哪；`prefs`：它的设置，大脑读好的）：
-//! 归这个工具管的定时任务、脚本工具、钩子、助手的设置、和助手聊过的、聊天工具、声纹、内置钩子的开关、去哪下模型。对话、模型、记忆这些是大脑搬的（edith 的 src/friday.rs），
+//! 归这个工具管的定时任务、脚本工具、钩子、助手的设置、和助手聊过的、聊天工具、声纹、自己加的音色、内置钩子的开关、去哪下模型。对话、模型、记忆这些是大脑搬的（edith 的 src/friday.rs），
 //! 两个目录也是大脑在 `import.list` 里说的。两边存法一样，照着放就行；Friday 那边只读，不改。
 //!
 //! 会自己动手的（定时任务、聊天工具）搬过来先停着：Friday 还开着的话，一件事会做两遍、两边抢同一个机器人的消息。
@@ -12,7 +12,7 @@ use friday_core::{engines, script_tools};
 use serde_json::{Map, Value, json};
 use sha2::Digest;
 
-use crate::{assistant, channels, hooks, learn, loops, plugins, scripts, voiceprint};
+use crate::{assistant, channels, hooks, learn, loops, plugins, powers, scripts, voice, voiceprint};
 
 /// 找到的一样
 struct One {
@@ -35,6 +35,8 @@ enum What {
     Journal,
     Channel(Value, String),
     Voiceprint(Value),
+    /// 自己加的音色：那边的文件、名字
+    Voice(PathBuf, String),
     /// 内置钩子（`hooks.setBuiltin` 的参数）
     Builtin(Value),
     /// 去哪下模型
@@ -97,6 +99,24 @@ impl Friday {
         crate::read_json_file(&self.data.join(name))
     }
 
+    /// 它自己加的音色：名字、文件。能力目录：换过存放位置的在数据目录旁边，没换的在数据目录里，Windows 上在 LOCALAPPDATA 里
+    fn voices(&self) -> Vec<(String, PathBuf)> {
+        let moved = self.data.ends_with("Data").then(|| self.data.with_file_name("Powers"));
+        let base = |key: &str| std::env::var_os(key).filter(|_| cfg!(windows)).map(|base| Path::new(&base).join("Friday"));
+        let local = base("LOCALAPPDATA").filter(|_| base("APPDATA").is_some_and(|usual| usual == self.data));
+        let powers =
+            [moved, Some(self.data.join("Powers")), local.map(|dir| dir.join("Powers"))].into_iter().flatten().find(|dir| dir.is_dir());
+        let files = powers.and_then(|dir| std::fs::read_dir(dir.join("voice/models/user-voices")).ok()).into_iter().flatten().flatten();
+        let mut all: Vec<_> = files
+            .filter_map(|file| {
+                let name = file.file_name().to_string_lossy().strip_suffix(".gguf")?.to_string();
+                (!name.is_empty() && !name.starts_with('.')).then(|| (name, file.path()))
+            })
+            .collect();
+        all.sort();
+        all
+    }
+
     /// 它的模型编号 → 这边同一个（地址、名字都一样）的编号；这边没有的是空的
     fn engines(&self) -> HashMap<String, String> {
         let at = |engine: &Value| (text(engine, "baseURL").trim_end_matches('/').to_string(), text(engine, "model").to_string());
@@ -105,6 +125,10 @@ impl Friday {
             .iter()
             .map(|engine| (engine.id.clone(), ours.get(&at(&json!(engine))).cloned().unwrap_or_default()))
             .collect()
+    }
+
+    fn has_voice(&self, name: &str) -> bool {
+        powers::keeps_voice(name) || self.voices().iter().any(|(voice, _)| voice == name)
     }
 
     /// 助手的设置里和这边不一样的。开关不带：两边都开着会抢同一个机器人
@@ -122,8 +146,8 @@ impl Friday {
         for (key, value) in theirs.iter().filter(|(key, _)| *key != "enabled") {
             let value = match value.as_str() {
                 Some(id) if key.ends_with("EngineID") => json!(engines.get(id).filter(|id| !id.is_empty())),
-                // 那边克隆的、自己导的音色这边没有
-                Some(voice) if key == "voice" && !voice.is_empty() && !crate::powers::has_voice(voice) => continue,
+                // 这边没有、那边也找不到文件的音色
+                Some(voice) if key == "voice" && !voice.is_empty() && !self.has_voice(voice) => continue,
                 _ => value.clone(),
             };
             let known = key.ends_with("EngineID") || usual.get(key).is_some();
@@ -199,6 +223,10 @@ impl Friday {
             }
         }
         all.extend(self.switches());
+        // 排在助手的设置前面：设置里选的那个音色先搬到
+        for (name, file) in self.voices().into_iter().filter(|(name, _)| !powers::keeps_voice(name)) {
+            all.push(One::new("voice", &name, &name, "自己加的音色".into(), What::Voice(file, name.clone())));
+        }
         let settings = self.settings();
         if !settings.is_empty() {
             let mut names: Vec<&str> = SETTINGS.iter().filter(|(key, _)| settings.contains_key(*key)).map(|(_, name)| *name).collect();
@@ -257,7 +285,12 @@ impl Friday {
             }
             What::Hook(event, group) => hooks::adopt(event, group),
             What::Settings(settings) => {
-                assistant::adopt(settings);
+                let mut settings = settings.clone();
+                // 那个音色没一起搬来
+                if settings.get("voice").and_then(Value::as_str).is_some_and(|voice| !voice.is_empty() && !powers::keeps_voice(voice)) {
+                    settings.remove("voice");
+                }
+                assistant::adopt(&settings);
                 Ok(())
             }
             What::Journal => assistant::adopt_journal(&self.assistant),
@@ -265,7 +298,12 @@ impl Friday {
                 channels::adopt(channel, token);
                 Ok(())
             }
-            What::Voiceprint(print) => voiceprint::adopt(print),
+            What::Voiceprint(print) => {
+                voiceprint::adopt(print)?;
+                voice::voiceprint_changed();
+                Ok(())
+            }
+            What::Voice(file, name) => powers::adopt_voice(file, name),
             What::Builtin(params) => learn::set_builtin(params).map_err(|(_, error)| error),
             What::Source(from) => {
                 crate::update_serve_settings(|settings| drop(settings.insert("downloadSource".into(), from.clone())));
