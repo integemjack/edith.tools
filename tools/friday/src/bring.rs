@@ -1,5 +1,5 @@
 //! 从这台的 Friday 搬过来的另一半（`bring.list` / `bring.take`，参数都带 `data`、`assistant`：它的数据在哪、助手的数据在哪；`prefs`：它的设置，大脑读好的）：
-//! 归这个工具管的定时任务、脚本工具、钩子、助手的设置、和助手聊过的、聊天工具、声纹、自己加的音色、内置钩子的开关、去哪下模型。对话、模型、记忆这些是大脑搬的（edith 的 src/friday.rs），
+//! 归这个工具管的定时任务、脚本工具、钩子、助手的设置、和助手聊过的、聊天工具、声纹、自己加的音色、装着的本地能力、内置钩子的开关、去哪下模型。对话、模型、记忆这些是大脑搬的（edith 的 src/friday.rs），
 //! 两个目录也是大脑在 `import.list` 里说的。两边存法一样，照着放就行；Friday 那边只读，不改。
 //!
 //! 会自己动手的（定时任务、聊天工具）搬过来先停着：Friday 还开着的话，一件事会做两遍、两边抢同一个机器人的消息。
@@ -37,6 +37,8 @@ enum What {
     Voiceprint(Value),
     /// 自己加的音色：那边的文件、名字
     Voice(PathBuf, String),
+    /// 装着的本地能力：哪个、哪种平台包
+    Power(String, String),
     /// 内置钩子（`hooks.setBuiltin` 的参数）
     Builtin(Value),
     /// 去哪下模型
@@ -88,6 +90,45 @@ const VOICE: [(&str, &str); 4] = [
     ("voiceMode.speakNotices", "speakNotices"),
 ];
 
+/// 这台的 Friday 数据在哪（同大脑的 friday.rs）：FRIDAY_DATA_DIR；设置里换过位置的（默认位置的 storage.json 记着）；默认的
+fn home() -> Option<PathBuf> {
+    match std::env::var_os("FRIDAY_DATA_DIR").filter(|dir| !dir.is_empty()) {
+        Some(dir) => Some(dir.into()),
+        None => crate::commands::friday_data_dir(),
+    }
+}
+
+/// 用户没点就自己去看的：桌面、文稿、下载、iCloud 里的不碰（macOS 会弹窗问）
+fn open(dir: PathBuf) -> Option<PathBuf> {
+    let user = crate::user_home();
+    let asks = ["Desktop", "Documents", "Downloads", "Library/Mobile Documents"].iter().any(|name| dir.starts_with(user.join(name)));
+    (!(cfg!(target_os = "macos") && asks) && dir.is_dir()).then_some(dir)
+}
+
+/// 它的本地能力装在哪：换过存放位置的在数据目录旁边，没换的在数据目录里，Windows 上在 LOCALAPPDATA 里
+fn powers_beside(data: &Path) -> impl Iterator<Item = PathBuf> {
+    let moved = data.ends_with("Data").then(|| data.with_file_name("Powers"));
+    let base = |key: &str| std::env::var_os(key).filter(|_| cfg!(windows)).map(|base| Path::new(&base).join("Friday"));
+    let local = base("LOCALAPPDATA").filter(|_| base("APPDATA").is_some_and(|usual| usual == data));
+    [moved, Some(data.join("Powers")), local.map(|dir| dir.join("Powers"))].into_iter().flatten()
+}
+
+/// 装本地能力时先看它那份（powers.rs）
+pub fn powers_dir() -> Option<PathBuf> {
+    let home = home()?;
+    let moved = text(&crate::read_json_file(&home.join("storage.json")), "root").to_string();
+    let found = if moved.is_empty() { powers_beside(&home).find_map(open) } else { open(Path::new(&moved).join("Powers")) };
+    found.filter(|dir| *dir != powers::root())
+}
+
+/// 它的模型文件夹（设置里选的；换过存放位置的是那里的 Models）：和默认缓存一样，里面下好的这边直接用
+pub fn models_dir() -> Option<PathBuf> {
+    let storage = crate::read_json_file(&home()?.join("storage.json"));
+    let (chosen, root) = (text(&storage, "models"), text(&storage, "root"));
+    let dir = if chosen.is_empty() { (!root.is_empty()).then(|| Path::new(root).join("Models"))? } else { PathBuf::from(chosen) };
+    open(dir)
+}
+
 struct Friday {
     data: PathBuf,
     assistant: PathBuf,
@@ -99,13 +140,9 @@ impl Friday {
         crate::read_json_file(&self.data.join(name))
     }
 
-    /// 它自己加的音色：名字、文件。能力目录：换过存放位置的在数据目录旁边，没换的在数据目录里，Windows 上在 LOCALAPPDATA 里
+    /// 它自己加的音色：名字、文件
     fn voices(&self) -> Vec<(String, PathBuf)> {
-        let moved = self.data.ends_with("Data").then(|| self.data.with_file_name("Powers"));
-        let base = |key: &str| std::env::var_os(key).filter(|_| cfg!(windows)).map(|base| Path::new(&base).join("Friday"));
-        let local = base("LOCALAPPDATA").filter(|_| base("APPDATA").is_some_and(|usual| usual == self.data));
-        let powers =
-            [moved, Some(self.data.join("Powers")), local.map(|dir| dir.join("Powers"))].into_iter().flatten().find(|dir| dir.is_dir());
+        let powers = powers_beside(&self.data).find(|dir| dir.is_dir());
         let files = powers.and_then(|dir| std::fs::read_dir(dir.join("voice/models/user-voices")).ok()).into_iter().flatten().flatten();
         let mut all: Vec<_> = files
             .filter_map(|file| {
@@ -223,6 +260,9 @@ impl Friday {
             }
         }
         all.extend(self.switches());
+        for (id, title, target, about) in powers::lent() {
+            all.push(One::new("power", &id, &title, about, What::Power(id.clone(), target)));
+        }
         // 排在助手的设置前面：设置里选的那个音色先搬到
         for (name, file) in self.voices().into_iter().filter(|(name, _)| !powers::keeps_voice(name)) {
             all.push(One::new("voice", &name, &name, "自己加的音色".into(), What::Voice(file, name.clone())));
@@ -304,6 +344,11 @@ impl Friday {
                 Ok(())
             }
             What::Voice(file, name) => powers::adopt_voice(file, name),
+            // 在后台装：它有的直接用，缺的才下（设置 › 能力里看得到装到哪了）
+            What::Power(id, target) => {
+                powers::install(id, target);
+                Ok(())
+            }
             What::Builtin(params) => learn::set_builtin(params).map_err(|(_, error)| error),
             What::Source(from) => {
                 crate::update_serve_settings(|settings| drop(settings.insert("downloadSource".into(), from.clone())));

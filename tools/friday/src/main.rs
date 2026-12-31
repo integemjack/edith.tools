@@ -8007,7 +8007,7 @@ mod powers {
     //! 生图 / 生视频 diffusion、设备 devices），装在常驻那份所在的这台、用这台的显卡。索引是 Friday.Powers 的 index-v2.json
     //! （`FRIDAY_POWERS_INDEX` 可以指别的地址或本地文件），20 秒后取一次、之后每 6 小时；包下好比大小和 SHA-256、用系统的 tar 解开，
     //! 要的模型、共用运行库（cuda13）一起下。进程：`<程序> serve …`（参数模板来自清单），从标准输出读 `{"event":"listening","url":…}`，
-    //! 关标准输入它自己退，闲 15 分钟停掉把显存还回去。目录 `~/.edith/friday/powers`（`FRIDAY_POWERS_DIR` 可以换）。
+    //! 关标准输入它自己退，闲 15 分钟停掉把显存还回去。这台的 Friday 也装着的，一样的文件直接用它那份，不再下（lent_*）。目录 `~/.edith/friday/powers`（`FRIDAY_POWERS_DIR` 可以换）。
 
     use std::collections::{BTreeMap, HashMap, VecDeque};
     use std::io::{BufRead, BufReader, Read, Write};
@@ -8547,6 +8547,22 @@ mod powers {
             if runtime_ready(&runtime_dir_of(runtime), &package.sha256) { 0 } else { package.size }
         }
 
+        /// 装它（package：连程序）还缺多少：(一共, 这台的 Friday 那里也没有、要下的)
+        fn needs(&self, spec: &Spec, target: &Target, package: bool) -> (u64, u64) {
+            let mut parts = Vec::new();
+            if package {
+                parts.push((target.size, lent_package(spec, target).is_some()));
+                let runtime = self.runtimes.get(&target.runtime);
+                let lent = runtime.is_some_and(|runtime| {
+                    runtime.packages.get(&runtime_key()).is_some_and(|package| lent_runtime(runtime, &package.sha256).is_some())
+                });
+                parts.push((self.runtime_download_size(target), lent));
+            }
+            let missing = spec.models_for(target).into_iter().filter(|model| !model_ready(&models_dir(&spec.id).join(&model.file), model));
+            parts.extend(missing.map(|model| (model.size, lent_model(&spec.id, &model).is_some())));
+            (parts.iter().map(|part| part.0).sum(), parts.iter().filter(|part| !part.1).map(|part| part.0).sum())
+        }
+
         fn manifest(&self, id: &str) -> Option<Spec> {
             if let Some(spec) = self.spec(id) {
                 return Some(spec.clone());
@@ -8558,6 +8574,54 @@ mod powers {
 
     fn read_json(path: &Path) -> Option<Value> {
         serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    }
+
+    // MARK: 这台的 Friday 也装着的
+
+    /// 它装着的这个能力（目录照它现在的位置算：换过存放位置的，state.json 里还可能是老的）
+    fn lender(id: &str) -> Option<Installed> {
+        let powers = crate::bring::powers_dir()?;
+        let mut theirs = Installed::from_json(read_json(&powers.join("state.json"))?["powers"].get(id)?);
+        theirs.dir = powers.join(id).join(theirs.dir.file_name()?);
+        (simple(&theirs.executable) && theirs.dir.join(executable_name(&theirs.executable)).is_file()).then_some(theirs)
+    }
+
+    /// 它有一样的程序（版本、平台包都一样）
+    fn lent_package(spec: &Spec, target: &Target) -> Option<PathBuf> {
+        lender(&spec.id).filter(|theirs| theirs.version == spec.version && theirs.target == target.id).map(|theirs| theirs.dir)
+    }
+
+    fn lent_runtime(runtime: &SharedRuntime, sha256: &str) -> Option<PathBuf> {
+        let dir = crate::bring::powers_dir()?.join("runtimes").join(&runtime.id).join(&runtime.version);
+        runtime_ready(&dir, sha256).then_some(dir)
+    }
+
+    fn lent_model(id: &str, model: &ModelFile) -> Option<PathBuf> {
+        let file = crate::bring::powers_dir()?.join(id).join("models").join(&model.file);
+        model_ready(&file, model).then_some(file)
+    }
+
+    /// 用它那份模型：同一个盘上就是同一个文件（硬链接，不多占地方；两边都是下好新的再换上去，不会改到对方的），不是就拷一份
+    fn borrow_model(from: &Path, to: &Path) -> Result<(), String> {
+        let _ = std::fs::create_dir_all(to.parent().unwrap_or(to));
+        std::fs::hard_link(from, to).or_else(|_| std::fs::copy(from, to).map(drop)).map_err(|error| error.to_string())
+    }
+
+    /// 它装着、这边没装、这台用得上的：(哪个, 叫什么, 平台包, 说明)
+    pub fn lent() -> Vec<(String, String, String, String)> {
+        let manager = MANAGER.lock().unwrap();
+        let busy = |id: &str| manager.running.get(id).is_some_and(|running| running.status == Status::Downloading);
+        let ours = manager.index.iter().filter(|spec| !manager.installed.contains_key(&spec.id) && !busy(&spec.id));
+        ours.filter_map(|spec| {
+            let theirs = lender(&spec.id)?;
+            let fits = |id: &str| manager.platforms.iter().any(|platform| platform == id);
+            let target = Some(theirs.target).filter(|id| fits(id)).unwrap_or_else(|| manager.default_target(spec));
+            let chosen = spec.target(&target).filter(|target| manager.usable(target))?;
+            let (all, left) = manager.needs(spec, chosen, true);
+            let left = if left > 0 { format!("另下 {}", human_size(left)) } else { "不用再下".into() };
+            Some((spec.id.clone(), spec.title.clone(), target, format!("{} · {}，{left}", spec.version, human_size(all))))
+        })
+        .collect()
     }
 
     /// 不再提供的 Power（2026-11-14 去掉 OpenCode，同 Friday）：索引里还有也不列，装着的起来时卸掉
@@ -8577,7 +8641,9 @@ mod powers {
                     }
                 }
             }
-            if let Some(index) = read_json(&root().join("index.json")) {
+            // 头一回起来还没取过的，先照这台的 Friday 取过的那份
+            let theirs = || read_json(&crate::bring::powers_dir()?.join("index.json"));
+            if let Some(index) = read_json(&root().join("index.json")).or_else(theirs) {
                 manager.index = index["powers"].as_array().into_iter().flatten().filter_map(Spec::parse).collect();
                 manager.runtimes = parse_runtimes(&index);
             }
@@ -8938,6 +9004,29 @@ mod powers {
     /// 一次只装一个共用运行库（几个 Power 一起装时只下一次）
     static RUNTIME_LOCK: Mutex<()> = Mutex::new(());
 
+    /// 照 Friday 那份拷进来（没有、没拷成的照旧下）
+    fn take_over(from: Option<PathBuf>, staging: &Path) -> bool {
+        from.is_some_and(|from| {
+            let done = crate::storage::copy_tree(&from, staging, &mut 0, 0, &mut |_, _| {});
+            if done.is_err() {
+                let _ = std::fs::remove_dir_all(staging);
+                let _ = std::fs::create_dir_all(staging);
+            }
+            done.is_ok()
+        })
+    }
+
+    /// 它那边选过的选项（没有的、清单里已经不认的不要）
+    fn lent_options(spec: &Spec) -> Map<String, Value> {
+        let mut values = lender(&spec.id).map(|theirs| theirs.option_values).unwrap_or_default();
+        values.retain(|key, value| {
+            let option = spec.options.iter().find(|option| option["key"] == json!(key));
+            let mut choices = option.and_then(|option| option["choices"].as_array()).into_iter().flatten();
+            choices.any(|choice| option_text(&choice["value"]) == option_text(value))
+        });
+        values
+    }
+
     fn install_job(spec: &Spec, target: &Target, runtime: Option<&SharedRuntime>, cancel: &AtomicBool) -> Result<Installed, String> {
         let id = &spec.id;
         let package = match runtime {
@@ -8972,13 +9061,15 @@ mod powers {
             let _one = RUNTIME_LOCK.lock().unwrap();
             if !runtime_ready(&runtime_path, &package.sha256) {
                 let archive = downloads_dir().join(package.url.rsplit('/').next().unwrap_or("runtime"));
-                let label = format!("下载 {} {}", runtime.title, runtime.version);
-                fetch(&package.url, &archive, cancel, &mut |received| report(received, &label, done))?;
-                verify(&archive, package.size, &package.sha256, cancel)?;
                 let staging = runtimes_dir().join(&runtime.id).join(".staging");
                 let _ = std::fs::remove_dir_all(&staging);
                 std::fs::create_dir_all(&staging).map_err(|error| error.to_string())?;
-                extract(&archive, &staging)?;
+                if !take_over(lent_runtime(runtime, &package.sha256), &staging) {
+                    let label = format!("下载 {} {}", runtime.title, runtime.version);
+                    fetch(&package.url, &archive, cancel, &mut |received| report(received, &label, done))?;
+                    verify(&archive, package.size, &package.sha256, cancel)?;
+                    extract(&archive, &staging)?;
+                }
                 if runtime_path.exists() && std::fs::remove_dir_all(&runtime_path).is_err() {
                     runtime_path = PathBuf::from(format!("{}-{}", runtime_path.display(), &random_token()[..6]));
                 }
@@ -8993,17 +9084,19 @@ mod powers {
         // 1. 平台包
         let archive = downloads_dir().join(target.url.rsplit('/').next().unwrap_or("package"));
         let what = format!("下载 {} {}", spec.title, spec.version);
-        fetch(&target.url, &archive, cancel, &mut |received| report(received, &what, done))?;
-        verify(&archive, target.size, &target.sha256, cancel)?;
-        done += target.size;
-        if let Some(running) = MANAGER.lock().unwrap().running.get_mut(id) {
-            running.progress_text = "解压".into();
-        }
-        changed();
         let staging = power_dir(id).join(".staging");
         let _ = std::fs::remove_dir_all(&staging);
         std::fs::create_dir_all(&staging).map_err(|error| error.to_string())?;
-        extract(&archive, &staging)?;
+        if !take_over(lent_package(spec, target), &staging) {
+            fetch(&target.url, &archive, cancel, &mut |received| report(received, &what, done))?;
+            verify(&archive, target.size, &target.sha256, cancel)?;
+            if let Some(running) = MANAGER.lock().unwrap().running.get_mut(id) {
+                running.progress_text = "解压".into();
+            }
+            changed();
+            extract(&archive, &staging)?;
+        }
+        done += target.size;
         let exe = executable_name(&spec.executable);
         let Some(package_root) = package_root(&staging, &exe) else {
             let _ = std::fs::remove_dir_all(&staging);
@@ -9024,9 +9117,17 @@ mod powers {
         // 2. 模型（各版本共用）
         for model in &missing {
             let path = models_dir(id).join(&model.file);
-            let label = format!("下载模型 {}", if model.purpose.is_empty() { &model.id } else { &model.purpose });
-            fetch(&model.url, &path, cancel, &mut |received| report(received, &label, done))?;
-            verify(&path, model.size, &model.sha256, cancel)?;
+            let what = if model.purpose.is_empty() { &model.id } else { &model.purpose };
+            // 以前留下的（版本不对）先去掉：它可能和 Friday 那份是同一个文件
+            let _ = std::fs::remove_file(&path);
+            let lent = lent_model(id, model).is_some_and(|from| {
+                report(0, &format!("用 Friday 下好的 {what}"), done);
+                borrow_model(&from, &path).and_then(|()| verify(&path, model.size, &model.sha256, cancel)).is_ok()
+            });
+            if !lent {
+                fetch(&model.url, &path, cancel, &mut |received| report(received, &format!("下载模型 {what}"), done))?;
+                verify(&path, model.size, &model.sha256, cancel)?;
+            }
             let _ = std::fs::write(format!("{}.sha256", path.display()), &model.sha256);
             done += model.size;
         }
@@ -9042,7 +9143,7 @@ mod powers {
             enabled: true,
             runtime_dir: if runtime.is_some() { runtime_path.to_string_lossy().into_owned() } else { String::new() },
             options: spec.options.clone(),
-            option_values: Map::new(),
+            option_values: lent_options(spec),
             on_cpu: false,
         })
     }
@@ -9613,15 +9714,8 @@ mod powers {
                     target.clone()
                 };
                 if let Some(chosen) = latest.target(&next).filter(|chosen| manager.usable(chosen)) {
-                    if installed.is_none_or(|installed| newer(&latest.version, &installed.version)) {
-                        download_size += chosen.size + manager.runtime_download_size(chosen);
-                    }
-                    download_size += latest
-                        .models_for(chosen)
-                        .iter()
-                        .filter(|model| !model_ready(&models_dir(&id).join(&model.file), model))
-                        .map(|model| model.size)
-                        .sum::<u64>();
+                    let package = installed.is_none_or(|installed| newer(&latest.version, &installed.version));
+                    download_size = manager.needs(latest, chosen, package).1;
                 }
             }
             let options: Vec<Value> = installed
@@ -9953,15 +10047,31 @@ mod models {
         crate::storage::effective_models_dir().map(|dir| dir.join("huggingface").join("hub")).unwrap_or_else(default_huggingface_root)
     }
 
-    /// 认模型的地方：新下的那里在前，默认缓存里下好的照样认
+    /// 认模型的地方：新下的那里在前，默认缓存里、Friday 自己选的模型文件夹里下好的照样认
     fn modelscope_roots() -> Vec<PathBuf> {
-        let (target, fallback) = (modelscope_target(), default_modelscope_root());
-        if target == fallback { vec![target] } else { vec![target, fallback] }
+        places([
+            Some(modelscope_target()),
+            Some(default_modelscope_root()),
+            crate::bring::models_dir().map(|dir| dir.join("modelscope/models")),
+        ])
     }
 
     fn huggingface_roots() -> Vec<PathBuf> {
-        let (target, fallback) = (huggingface_target(), default_huggingface_root());
-        if target == fallback { vec![target] } else { vec![target, fallback] }
+        places([
+            Some(huggingface_target()),
+            Some(default_huggingface_root()),
+            crate::bring::models_dir().map(|dir| dir.join("huggingface/hub")),
+        ])
+    }
+
+    fn places(all: [Option<PathBuf>; 3]) -> Vec<PathBuf> {
+        let mut list = Vec::new();
+        all.into_iter().flatten().for_each(|dir| {
+            if !list.contains(&dir) {
+                list.push(dir)
+            }
+        });
+        list
     }
 
     /// 魔搭仓库的目录：已经在哪就是哪，都没有放新下的那里
@@ -18314,7 +18424,7 @@ mod storage {
     }
 
     /// 把 from 这棵树并进 to：目标里同样大小（或更大）的不再复制；符号链接照原样建
-    fn copy_tree(from: &Path, to: &Path, done: &mut u64, total: u64, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
+    pub fn copy_tree(from: &Path, to: &Path, done: &mut u64, total: u64, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
         let meta = std::fs::symlink_metadata(from).map_err(|_| format!("读不了 {}", native(from)))?;
         if meta.file_type().is_symlink() {
             if std::fs::symlink_metadata(to).is_err() {

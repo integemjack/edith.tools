@@ -96,7 +96,9 @@ impl Client {
             .env("EDITH_HOME", home)
             .env("EDITH_FRIDAY_DIRECTORY", work)
             // 登记里没有时别真去起一个大脑
-            .env("EDITH_BIN", home.join("no-such-edith"));
+            .env("EDITH_BIN", home.join("no-such-edith"))
+            // 这台真装着的 Friday 不看
+            .env("FRIDAY_DATA_DIR", home.join("no-friday"));
         for (key, value) in env {
             command.env(key, value);
         }
@@ -1539,6 +1541,147 @@ fn models_come_with_their_draft() {
     assert!(asked.lock().unwrap().iter().any(|path| path == "/o/lost/resolve/main/MTP/mtp-m-Q8_0.gguf"), "没去下草稿");
     let local: Vec<&str> = state["local"].as_array().unwrap().iter().filter_map(|model| model["id"].as_str()).collect();
     assert!(local.contains(&"o/good:Q4_K_M") && local.contains(&"o/lost:Q4_K_M") && local.len() == 2, "{state}");
+}
+
+/// 这台的 Friday 装着的本地能力：导入和直接装都用它那份，坏的、它没有的才下；它自己选的模型文件夹里下好的也认得。它那边的一样不动
+#[test]
+fn powers_friday_already_has_are_not_fetched_again() {
+    use sha2::Digest;
+    let home = scratch("friday-lent");
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    // 换过存放位置：数据在 Data，能力、模型在旁边；state.json 里记的还是老位置
+    let (usual, root) = (home.join("它的默认位置"), home.join("它的"));
+    let powers = root.join("Powers");
+    let put = |path: PathBuf, text: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let hash = |text: &str| sha2::Sha256::digest(text).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    put(usual.join("storage.json"), &json!({ "root": root }).to_string());
+    std::fs::create_dir_all(root.join("Data")).unwrap();
+    let arch = std::env::consts::ARCH.replace("x86_64", "x64").replace("aarch64", "arm64");
+    let system = if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    };
+    let target = format!("{system}-{arch}");
+    let program = if cfg!(windows) { "demo.exe" } else { "demo" };
+    // 要下的只有这两个：在它那里坏了的、没有的；别的地址都下不到
+    let site = home.join("网上");
+    let model = |id: &str, text: &str| {
+        let url = format!("file://{}", site.join(id).display());
+        json!({ "id": id, "file": format!("一层/{id}.gguf"), "url": url, "sha256": hash(text), "size": text.len(), "purpose": id })
+    };
+    let nowhere = "file:///没有这个.zip";
+    let index = |version: &str| {
+        json!({
+            "powers": [{ "id": "demo", "title": "演示", "version": version, "executable": "demo", "serve": ["serve"], "capabilities": ["x"],
+                "models": [model("good", "好的"), model("broken", "对的"), model("lacking", "它没有")],
+                "options": [{ "key": "steps", "title": "步数", "env": "S", "default": 0, "choices": [{ "value": 0 }, { "value": 5 }] }],
+                "targets": { &target: { "url": nowhere, "sha256": "00", "size": 1 << 20, "models": ["good", "broken", "lacking"], "runtime": "libs" } } }],
+            "runtimes": { "libs": { "title": "库", "version": "1", "packages": { &target: { "url": nowhere, "sha256": "ab", "size": 2 << 20 } } } },
+        })
+        .to_string()
+    };
+    put(powers.join("index.json"), &index("1.2.0"));
+    let state = json!({ "powers": { "demo": { "version": "1.2.0", "target": target, "dir": format!("/老位置/demo/1.2.0-{target}"), "executable": "demo",
+        "serve": ["serve"], "enabled": true, "optionValues": { "steps": 5, "去掉了的": 1 } } } });
+    put(powers.join("state.json"), &state.to_string());
+    let package = powers.join("demo").join(format!("1.2.0-{target}"));
+    put(package.join(program), "程序");
+    put(package.join("lib/a.so.1"), "库");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("a.so.1", package.join("lib/a.so")).unwrap();
+    put(powers.join("runtimes/libs/1/blas"), "运行库");
+    put(powers.join("runtimes/libs/1/.sha256"), "ab");
+    let theirs = |id: &str| powers.join(format!("demo/models/一层/{id}.gguf"));
+    put(theirs("good"), "好的");
+    put(theirs("good").with_extension("gguf.sha256"), &hash("好的"));
+    // 大小、记的校验值都对，内容坏了
+    put(theirs("broken"), "错的");
+    put(theirs("broken").with_extension("gguf.sha256"), &hash("对的"));
+    put(site.join("broken"), "对的");
+    put(site.join("lacking"), "它没有");
+    put(root.join("Models/modelscope/models/o/m/m-Q4_K_M.gguf"), "模型");
+
+    let cache = home.join("cache").to_string_lossy().into_owned();
+    let env = [
+        ("EDITH_FRIDAY_HUB_IDLE", "60"),
+        ("FRIDAY_DATA_DIR", usual.to_str().unwrap()),
+        ("FRIDAY_POWERS_INDEX", "/没有"),
+        ("MODELSCOPE_CACHE", &*cache),
+        ("HF_HUB_CACHE", &*cache),
+    ];
+    let mut client = Client::start_with(&home, &work, &env);
+    client.request("hello", json!({ "protocol": 1 }));
+    let demo = |client: &mut Client| client.request("powers.subscribe", json!({}))["powers"][0].clone();
+    let listed = demo(&mut client);
+    assert_eq!((&listed["status"], &listed["downloadSize"]), (&json!("notInstalled"), &json!("它没有".len())), "{listed}");
+    let local = client.request("models.state", json!({}))["local"].clone();
+    assert_eq!((&local[0]["id"], local.as_array().unwrap().len()), (&json!("o/m:Q4_K_M"), 1), "{local}");
+
+    let params = json!({ "data": root.join("Data"), "assistant": root.join("Data/Assistant"), "prefs": {} });
+    let found = client.request("bring.list", params.clone())["items"].clone();
+    assert_eq!(found.as_array().unwrap().len(), 1, "{found}");
+    assert_eq!(
+        (&found[0]["kind"], &found[0]["name"], &found[0]["text"]),
+        (&json!("power"), &json!("演示"), &json!("1.2.0 · 3 MB，另下 1 MB"))
+    );
+    let mut take = params.clone();
+    take["ids"] = json!([found[0]["id"]]);
+    assert_eq!(client.request("bring.take", take), json!({ "power": 1, "failed": [] }));
+    let ours = home.join("friday/powers");
+    let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+    let check = |client: &mut Client| {
+        assert!(wait_until(30, || !["downloading", "notInstalled"].contains(&demo(client)["status"].as_str().unwrap())));
+        let now = demo(client);
+        assert_eq!(
+            (&now["status"], &now["installedVersion"], &now["downloadSize"]),
+            (&json!("installed"), &json!("1.2.0"), &json!(0)),
+            "{now}"
+        );
+        assert_eq!(now["options"][0]["value"], 5, "在那边选过的");
+        let dir = ours.join("demo").join(format!("1.2.0-{target}"));
+        assert_eq!((read(dir.join(program)), read(dir.join("lib/a.so.1"))), ("程序".into(), "库".into()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::read_link(dir.join("lib/a.so")).unwrap(), Path::new("a.so.1"));
+            let inode = |path: PathBuf| std::fs::metadata(path).unwrap().ino();
+            assert_eq!(inode(ours.join("demo/models/一层/good.gguf")), inode(theirs("good")), "同一个盘上不多占一份");
+        }
+        assert_eq!(read(ours.join("runtimes/libs/1/blas")), "运行库");
+        let models = ["good", "broken", "lacking"].map(|id| read(ours.join(format!("demo/models/一层/{id}.gguf"))));
+        assert_eq!(models, ["好的", "对的", "它没有"]);
+    };
+    check(&mut client);
+    assert_eq!(client.request("bring.list", params.clone())["items"], json!([]), "搬过的不再列");
+
+    // 卸了再直接装：一样用它那份；它那边的都还在
+    client.request("powers.uninstall", json!({ "id": "demo" }));
+    assert!(!ours.join("demo").exists());
+    client.request("powers.install", json!({ "id": "demo" }));
+    check(&mut client);
+    client.request("powers.uninstall", json!({ "id": "demo" }));
+    assert_eq!((read(theirs("good")), read(theirs("broken")), read(package.join(program))), ("好的".into(), "错的".into(), "程序".into()));
+    assert_eq!((read(powers.join("runtimes/libs/1/blas")), read(powers.join("state.json"))), ("运行库".into(), state.to_string()));
+
+    // 出了新版本：程序要下，模型照样用它的
+    drop(client);
+    put(ours.join("index.json"), &index("1.3.0"));
+    let mut client = Client::start_with(&home, &work, &env);
+    client.request("hello", json!({ "protocol": 1 }));
+    let found = client.request("bring.list", params)["items"].clone();
+    assert_eq!(found[0]["text"], "1.3.0 · 3 MB，另下 1 MB", "{found}");
+    assert_eq!(demo(&mut client)["downloadSize"], (1 << 20) + "它没有".len());
+    // 它那份是旧的（记的校验值不一样）：不用
+    put(powers.join("runtimes/libs/1/.sha256"), "旧的");
+    put(theirs("good").with_extension("gguf.sha256"), "旧的");
+    assert_eq!(demo(&mut client)["downloadSize"], (3 << 20) + "好的它没有".len());
 }
 
 /// 换数据存放的位置（storage.*）：整个搬走，程序（bin/）留在原地，旧对话里的附件路径还打得开；那里又放进别的东西就不搬、不盖；还能搬回来

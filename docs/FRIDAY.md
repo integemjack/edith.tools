@@ -122,10 +122,13 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   （Metal / Vulkan / CUDA，共用运行库 cuda13）在这里装、更新、开关、选项、启停：断点续传、比大小和 SHA-256、系统的 tar 解开，
   进程 `serve …` 报 `listening` 才算起来（没显卡的预热要一分多钟，五分钟还没好算失败），关标准输入就退，闲 15 分钟停掉。目录 `~/.edith/friday/powers`（`FRIDAY_POWERS_DIR`）。
   Vulkan 的包要系统里有 Vulkan（Windows 是显卡驱动带的 `vulkan-1.dll`，Linux 是 `libvulkan.so.1`），没有的起都起不来：不列，`powers.state` 的 `lacks` 说缺什么；
+  这台的 Friday 也装着的，装的时候先用它那份（位置同大脑的 `friday::data`，按它的 `storage.json` 找）：版本、平台包一样的程序和运行库照着拷，
+  大小、校验值一样的模型做硬链接（不在一个盘上的拷），再算一遍 SHA-256，不对的、它没有的才下；`downloadSize` 只算要下的，全有就是 0。它那边只读。
+  桌面、文稿、下载、iCloud 里的不去看（macOS 会弹窗问）。
   本地语音那项的 `slow` 是念不过来（装着的看它上次用什么算，没装的看有没有显卡，只看得出 Linux 上的）。
   本地语音的用户音色导入、删（`powers.importVoice` / `deleteVoice`，先 `file.upload`）；`powers.tryVoice {name}` 试听：用那个音色（空 = 默认）
   按助手的语速念一句，声音直接回来（`{pcm, sampleRate}`，16 位单声道），不改设置，网关里不排队。
-- **本地模型**（`models.*`）：模型库是魔搭 / Hugging Face 的缓存布局（和这台的 Friday 桌面端共用），量化档、分片、视觉投影的规则同 llama.cpp；仓库里有 MTP 草稿（`MTP/mtp-*.gguf`）时主模型下完接着下（同 Friday：挑法照 friday-llm 的 draftNear，主模型 + 草稿超过内存 85% 的不下，下不到只记一笔，列出来的大小不含它）；
+- **本地模型**（`models.*`）：模型库是魔搭 / Hugging Face 的缓存布局（和这台的 Friday 桌面端共用，它自己选的模型文件夹里下好的也认），量化档、分片、视觉投影的规则同 llama.cpp；仓库里有 MTP 草稿（`MTP/mtp-*.gguf`）时主模型下完接着下（同 Friday：挑法照 friday-llm 的 draftNear，主模型 + 草稿超过内存 85% 的不下，下不到只记一笔，列出来的大小不含它）；
   从魔搭 / HF 下、强制删。
   `models.search {query, source?}` 按名字搜 GGUF 仓库（回 `{source, models: [{id, source, downloads, kind}]}`，下载次数多的在前、最多 30 个，
   `query` 空着是最热门的）；`models.files {id, source?}` 看一个仓库有哪几档（回 `{id, source, kind, modelType, cannotRun, files: [{quant, sizeBytes, suggested}]}`，`cannotRun` 是本地大模型多半跑不了的原因、能跑和说不准的是空的，本机模型列表里也有；认得的结构在 `src/architectures.txt`，同 Friday 的 `GGUF::supportedArchitectures`，friday-llm 换 llama.cpp 时一起换，
@@ -203,8 +206,8 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   留在原地的：`~/.edith/bin`（程序，客户端和 ssh 按它找；`keepsPrograms: true` 表示这一版会留）、一个指向新位置的 `uploads` 链接（旧对话里记的附件路径）。
   断电留下的半份（里面有 `.edith-half`）下次能接着往那里搬；搬回默认位置时，跟着数据放的本地模型放回默认缓存。模型文件夹单独选，默认缓存里的能「搬过来」。
 - **从 Friday 搬过来**（`bring.list` / `bring.take`，`src/bring.rs`）：参数是大脑 `import.list` 回的那份 `friday`（`data`、`assistant` 两个目录，`prefs` 它的设置），
-  搬要加 `ids`。回 `{items: [{id, from, kind, name, text, careful}]}`，kind 是 `loop` / `script` / `hook` / `assistant` / `journal` / `channel` / `voiceprint` / `setting`
-  （内置钩子的开关、去哪下模型；和它说话的几样并在 `assistant` 里）。`careful`：这里也改过，界面先不勾。定时任务、聊天工具搬过来先停着。
+  搬要加 `ids`。回 `{items: [{id, from, kind, name, text, careful}]}`，kind 是 `loop` / `script` / `hook` / `assistant` / `journal` / `channel` / `voiceprint` / `voice` / `power` / `setting`
+  （内置钩子的开关、去哪下模型；和它说话的几样并在 `assistant` 里）。`careful`：这里也改过，界面先不勾。定时任务、聊天工具搬过来先停着。`power`（装着的本地能力）搬就是在后台装它，进度在 `powers`。
 - **实时语音**（`voice.*`）：客户端只管麦克风和喇叭（`voice.feed` 进、`voice.audio` 出，16 位 PCM），听写、交给大脑、边写边念、插话都在常驻那份做——
   连本地语音的两条实时 WebSocket（Friday.Powers 的 voice-protocol.md）。说的话交给这台的**助手**（见下面「助手」，助手关着时不能用语音），
   记进助手的日志（来源 `voice`），助手的回复边到边念（「（不说）」不念）。按住说话（`voice.held`）松开前攒着；
