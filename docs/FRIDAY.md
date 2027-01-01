@@ -43,10 +43,17 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
   relayNote）；落款以「· 用户已确认」结尾的（用户在卡片上点了「是 / 开始」才发的）写成「用户看过、点了同意」，以「· 原话」结尾的不加。
   会话里这条用户消息不显示那行说明、带 `sentBy`（落款）；`activity` 的 `started` 报 `by: "assistant"`（「· 原话」的算 `user`）、
   `request` 是那句话（最多 600 字）——客户端的助手按它记「助手派的」、自己让它接着做了几轮。
+- **只发变了的**（`src/pages.rs`；客户端在 hello 的 `features` 里说了才这样，没说的照旧整份发）：
+  - `messagePatch`（同 Friday 的协议，qt/docs/REMOTE.md §5）：正在写的那条发 `message.patch {conversationID, messageID, base, version, fields?, blocks?}`；
+    `conversation` 事件带 `partial: true`，`nodes` 只有客户端还没有的几条，手里有、变了的先各发一个补丁。报特性 `conversationPaging`：
+    `conversation.subscribe {limit}` 只给最近几条，往前翻用 `conversation.history {id, limit}`。补丁对不上时客户端用 `message.get` 取整条。
+  - `deltas`（这边自己加的，安卓端用）：一块文字只是变长了，补丁里给 `append: [{id, text}]`（只有多出来的）；会话列表变了几段时
+    `summaries {partial: true, summaries: [变了的], ids: [全部，按顺序]}`。
 - **子智能体**：EDITH 推的 `agent` / `agent.event` 拼成 Friday 的样子（同 Friday 的 SubAgentRunner）：`delegate_task` 那张卡片就是那个子智能体
   （名字、运行记录、状态、交回的结果），并联 / 工作流的卡片里每个子智能体一张子卡片，往下派的照样嵌进去；在跑的进 Agent 树（`team` 事件，
   id 是它的卡片 id，上级是派它的那张卡片、主智能体派的是会话）。做完的从 EDITH 存的运行记录（`agents/<会话>/<id>.json`）读回来。
   子智能体交回给主智能体的那段话标 `fromAgent`（Friday 里不显示），用户干活时补充的标 `interjected`（「工作中补充」）。
+  补充的那句它看到之前列在 `runtime.queue` 最前面（`adding: true`，能用 `runner.removeQueued` 撤），看到了才进对话。
 - **会话改动**：文件卡片的「本次会话改动」、改动视图、撤销转给 EDITH 的 `changes.*`（基线同 Friday 的 SessionChanges：写之前记原文，
   命令改的到 git 里找原文）。删会话交给 EDITH 的 `sessions.remove`，基线、子智能体的运行记录、分出去的各支一起删。卡片上的「+N −M」按 `result` 事件的 `lines`。
 - **重试、分支、分叉**：一轮出错（`done` 带 `error`）记在 `friday.json`（存档里不记），最后那条回复标错误、能重试——截到这一轮那句之前再发一遍，
@@ -531,7 +538,8 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
     一条一行进它的标准输入、它的输出一行一条发回去——协议、方法和 SSH 上的完全一样，只是只认 SSH 的回错误 `4`（`server.*` 除 `server.status`、`mcp.update` /
     `saveServer` / `saveConfigText` / `importText`、`tools.saveScript` / `testScript` / `rollback` / `createScript`、`capabilities.import` / `retest`、
     `plugins.install` / `update`、`hooks.saveGlobal` / `trust`、`sync.*`、`assistant.export.*` / `import.*`）。一条 JSON-RPC 消息大于 200 KB 时切成 ≤ 128 KB 的
-    二进制片（`'F''W''1'` + 8 字节大端 sid + 4 字节 seq + 4 字节 total + 分片，同 Friday 的 WorkFramer，单条上限 64 MB，协议错就断开）；通道上积着 4 MB 以上时先攒着。
+    二进制片（`'F''W''1'` + 8 字节大端 sid + 4 字节 seq + 4 字节 total + 分片，同 Friday 的 WorkFramer，单条上限 64 MB，协议错就断开）；通道上积着 256 KB 以上时先攒着，
+    也不再读网关的输出（网关那边积到 256 KB 就停发各种事件，等发得动了每样只发最新的）——线慢的手机不会越落越远。
     对端 hangup、通道关了、ICE 断了、30 秒没连上、网关退出都收尾（发 hangup，关网关）。
 - **客户端设备**（同 Friday 的 ClientDevices，Friday 仓库 qt/docs/REMOTE.md §6「客户端设备」；`server.features` 报 `clientDevices`，`server.clientDevices.power`
   说 devices 能力装好开着没有）：硬件插在客户端那台电脑上（ESP / Arduino / STM32 开发板的串口、摄像头、安卓 / iOS 手机、局域网设备）。
@@ -681,6 +689,6 @@ cd tools/friday && cargo test
 通话（假的 SChat 服务器转信令，假手机 `edith-friday __call-phone <ws 地址> <用户 token>` 是另一部通话内核、媒体真走本机 WebRTC；假的本地语音按音量断句、
 合成回一段音调，带 speaker 时按音高给一个假声纹）的通话连接、不是主人直接拒、打进来自动接和先应一声、说一句交给助手、回复念回去、视频通话收到光环画面、
 视频里说的话带上摄像头的画面（模型收到图）、挂断记时长、电话里登记声纹、不像你的不交和「是我说的」、设置关掉过滤、call_user 打给主人、
-关掉主动打电话不打、P2P 文字收发和媒体回一句、工作通道（非创建者拒、通道上 hello、只认 SSH 的回 4、400 KB 回复和 300 KB 请求分片）；
+关掉主动打电话不打、P2P 文字收发和媒体回一句、工作通道（安卓端在模拟器里经它连过真网关；非创建者拒、通道上 hello、只认 SSH 的回 4、400 KB 回复和 300 KB 请求分片）；
 客户端设备（假的 devices 能力：/v1/bridge + /mcp）的登记、反向请求经「s:N」到客户端和回来、超时 23、断开 21、通知、专用通道的字节进出桥、不认识的通道不转、
 mcp.json 的 client、智能体调 client__devices 一路到客户端、SSH 进来的客户端接反向请求、能力重启后大脑重连 MCP、都走了断桥去掉 MCP 服务。

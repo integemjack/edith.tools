@@ -32,6 +32,7 @@ mod codes;
 mod desktop;
 #[cfg(windows)]
 mod kids;
+mod pages;
 mod typed;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -275,7 +276,7 @@ fn read_session(path: &Path) -> Option<Stored> {
             }
             Some("message") => session.history.push(entry["message"].clone()),
             Some("reset") => session.history.clear(),
-            Some("title") => session.title = field("title").unwrap_or_default(),
+            Some("title") => session.title = bare_title(&field("title").unwrap_or_default()),
             _ => {}
         }
     }
@@ -1448,10 +1449,10 @@ fn add_branches(
     selected: &mut Map<String, Value>,
 ) {
     let main_rank = *main_rank;
+    let created = session.updated_at();
     let mut rank_of: HashMap<String, u64> =
         out.iter().filter_map(|message| message["id"].as_str()).map(|id| (id.to_string(), main_rank)).collect();
     for path in branch_paths(session, paths, hashes, team) {
-        let created = path.archive.updated_at();
         let mut parent: Option<String> = None;
         for (node, id) in path.nodes.into_iter().zip(path.ids) {
             match rank_of.get(&id) {
@@ -1462,6 +1463,7 @@ fn add_branches(
                 None => {
                     rank_of.insert(id.clone(), path.rank);
                     selected.entry(parent.clone().unwrap_or_else(|| ROOT.into())).or_insert(json!(id));
+                    // 时间和主干的一样：客户端按时间排兄弟，一样的照给的先后
                     out.push(message_with(&id, parent.as_deref(), node, &created));
                 }
             }
@@ -1769,6 +1771,8 @@ mod outbox {
 
     /// 排着这么多还没写出去：发的等着
     const FULL: usize = 4 << 20;
+    /// 排着这么多：会话的新样子先欠着（同 Friday 的 256 KB）
+    const BEHIND: usize = 256 << 10;
     /// 终端一条最多带多少
     const PIECE: usize = 12 * 1024;
     /// 排着的终端输出超过 KEEP、最早的等了 LATE 以上：只留最后 TAIL
@@ -1980,6 +1984,11 @@ mod outbox {
             out.bytes += line.len();
             out.queue.push_back(Item::Line(line));
         });
+    }
+
+    /// 排着的还有不少没写出去：线慢，再推也是排队
+    pub fn behind() -> bool {
+        OUT.lock().unwrap().bytes > BEHIND
     }
 
     fn paced() -> bool {
@@ -2346,7 +2355,7 @@ fn flush_team() {
                 .as_array()
                 .is_some_and(|blocks| blocks.iter().any(|block| block["kind"]["tool"]["_0"]["agentName"].is_string()));
             if has_agents && live_node.is_none_or(|live| index < live) {
-                event("message", json!({ "conversationID": upper(id), "message": node }));
+                pages::message(id, node.clone());
             }
         }
     }
@@ -2817,7 +2826,7 @@ static BRIEF: AtomicBool = AtomicBool::new(false);
 
 fn push_summaries(state: &State) {
     if !BRIEF.load(Ordering::Relaxed) {
-        event("summaries", json!({ "summaries": summaries(state) }));
+        pages::summaries(summaries(state));
     }
 }
 
@@ -2910,7 +2919,7 @@ fn changed(session_id: &str, structure: bool) {
         && let Some(session) = session
     {
         if structure {
-            event("conversation", json!({ "conversation": conversation(&session, &state) }));
+            pages::conversation(session_id, conversation(&session, &state));
         }
         event("runtime", json!({ "conversationID": upper(session_id), "runtime": runtime(&session, &state) }));
     }
@@ -2922,7 +2931,7 @@ fn push_live_message(session_id: &str) {
     if state.subscribed.contains(session_id)
         && let Some(live) = state.live.get(session_id)
     {
-        event("message", json!({ "conversationID": upper(session_id), "message": live.current_message(session_id, &state.agents) }));
+        pages::message(session_id, live.current_message(session_id, &state.agents));
     }
 }
 
@@ -2978,6 +2987,17 @@ fn flush_loop() {
     let mut team = Instant::now();
     loop {
         FLUSH.wait(Duration::ZERO, Duration::from_secs(3600));
+        // 线慢、前面的还没发完：等发得动了再推最新的
+        if outbox::behind() {
+            std::thread::sleep(Duration::from_millis(100));
+            FLUSH.set();
+            continue;
+        }
+        for id in pages::owed() {
+            let Some(session) = find_session(&id) else { continue };
+            let state = STATE.lock().unwrap();
+            pages::conversation(&id, conversation(&session, &state));
+        }
         // 先取出来：写在 for 里，锁会一直拿到循环完
         let dirty = std::mem::take(&mut STATE.lock().unwrap().dirty.0);
         for session in dirty {
@@ -3054,6 +3074,7 @@ fn on_brain_event(params: &Value) {
                 // 这一轮是哪句话引起的（最多 600 字）：助手的状态板记成「交给它的」，做完时大脑对照着核对
                 let request = shown_user_text(data["text"].as_str().unwrap_or("")).chars().take(600).collect::<String>();
                 activity_event(&mut state, &session, "started", json!({ "by": by, "request": request }));
+                took_in(&mut state, &session, None);
                 // 排着的那句开始了：从队列里拿掉（按 EDITH 排队时回的轮对，对不上再按原话）
                 let text = data["text"].as_str().unwrap_or("");
                 let by_turn: Option<String> = state.queued_turns.iter().find(|(_, queued)| **queued == turn).map(|(item, _)| item.clone());
@@ -3106,6 +3127,7 @@ fn on_brain_event(params: &Value) {
                             live.tally.relayed = relayed_origin(&data["origin"]);
                         }
                         live.segments.push(Segment { text: text.to_string(), from_agent, interjected, ..Default::default() });
+                        took_in(&mut state, &session, Some(text));
                         structure = true;
                     }
                     "text" => live.push_text(false, text),
@@ -4613,7 +4635,9 @@ fn disconnected(brain: &Arc<Brain>) {
 /// 大脑那边排着的话（sessions.list 的一行）和手里的对上：别的客户端排的加上，拿掉了的去掉
 fn take_queue(row: &Value) {
     let id = row["id"].as_str().unwrap_or("").to_string();
-    let entries: Vec<&Value> = row["queue"].as_array().into_iter().flatten().collect();
+    // adding：干活时补充的、它还没看到的（塞进这一轮）；queue：排到后面的
+    let list = |key: &'static str| row[key].as_array().into_iter().flatten().map(move |entry| (entry, key == "adding"));
+    let entries: Vec<(&Value, bool)> = list("adding").chain(list("queue")).collect();
     let mut state = STATE.lock().unwrap();
     let state = &mut *state;
     if entries.is_empty() && !state.queued.contains_key(&id) {
@@ -4624,20 +4648,43 @@ fn take_queue(row: &Value) {
     let before = queue.len();
     queue.retain(|item| {
         let known = item["id"].as_str().and_then(|item| turns.get(item));
-        known.is_none_or(|turn| entries.iter().any(|entry| entry["turn"] == turn.as_str()))
+        known.is_none_or(|turn| entries.iter().any(|(entry, _)| entry["turn"] == turn.as_str()))
     });
     let mut moved = queue.len() != before;
-    for entry in entries {
+    for (entry, adding) in entries {
         let turn = entry["turn"].as_str().unwrap_or("").to_string();
         if turn.is_empty() || turns.values().any(|known| *known == turn) {
             continue;
         }
         let item = uuid::Uuid::new_v4().to_string().to_uppercase();
-        queue.push(json!({ "id": item, "text": entry["text"], "attachments": [], "createdAt": iso(SystemTime::now()) }));
+        let files = split_attached(entry["text"].as_str().unwrap_or("")).1;
+        let mut words = json!({ "id": item, "text": entry["text"], "attachments": files, "createdAt": iso(SystemTime::now()) });
+        if adding {
+            words["adding"] = json!(true);
+        }
+        let at = if adding { queue.iter().take_while(|item| item["adding"] == true).count() } else { queue.len() };
+        queue.insert(at, words);
         turns.insert(item, turn);
         moved = true;
     }
     if moved {
+        state.queue_revision += 1;
+    }
+}
+
+/// 补充的那几句它看到了（text：正好是这一句；没给是全部——这一轮直接答完了，剩下的并成了下一轮）：从排着的里拿掉
+fn took_in(state: &mut State, session: &str, text: Option<&str>) {
+    let Some(queue) = state.queued.get_mut(session) else { return };
+    let mut gone = Vec::new();
+    queue.retain(|item| {
+        let taken = item["adding"] == true && text.is_none_or(|text| gone.is_empty() && item["text"] == text);
+        if taken {
+            gone.push(item["id"].as_str().unwrap_or("").to_string());
+        }
+        !taken
+    });
+    if !gone.is_empty() {
+        gone.iter().for_each(|id| drop(state.queued_turns.remove(id)));
         state.queue_revision += 1;
     }
 }
@@ -5069,6 +5116,10 @@ fn features() -> Vec<&'static str> {
         "teamModePerConversation",
         // 这台的请求成功、额度用完 / 恢复时推 serviceUsage 事件（订着 config 的；大脑的 usage 事件转过来，不经常驻那份）
         "usageEvents",
+        // 订着的会话只发变了的、长的分批给、字只发接在后面的（客户端在 hello 里说 messagePatch / deltas 才用）
+        "messagePatch",
+        "conversationPaging",
+        "deltas",
     ];
     if serve_mode() != "off" {
         list.extend([
@@ -5215,12 +5266,14 @@ fn hello(params: &Value) -> Reply {
     }
     let mut state = STATE.lock().unwrap();
     state.greeted = true;
+    let summaries = if BRIEF.load(Ordering::Relaxed) { json!([]) } else { summaries(&state) };
+    pages::greet(has("messagePatch"), has("deltas"), &summaries);
     Ok(json!({
         "protocol": PROTOCOL,
         "server": server,
         "trusted": true,
         "state": {
-            "summaries": if BRIEF.load(Ordering::Relaxed) { json!([]) } else { summaries(&state) },
+            "summaries": summaries,
             "runner": runner_state(&state),
             "team": team_state(&state),
             "engines": engines,
@@ -5372,6 +5425,11 @@ fn pause(session: &str, unsaid: &Value) {
     state.queue_revision += 1;
 }
 
+/// 标题不带附件清单（大脑拿第一句起的：换行换成了空格，截到 40 字）
+fn bare_title(title: &str) -> String {
+    title.split(ATTACHED.trim_start()).next().unwrap_or("").trim_end().to_string()
+}
+
 /// 话末尾写着的附件（submit 加的）拆回来
 fn split_attached(text: &str) -> (&str, Vec<&str>) {
     let parts = text.rsplit_once(ATTACHED).and_then(|(said, files)| Some((said, files.strip_suffix('）')?)));
@@ -5487,6 +5545,13 @@ fn submit(params: &Value) -> Reply {
         state.queued.entry(session.id.clone()).or_default().push(item);
         state.queued_turns.insert(item_id, reply["turn"].as_str().unwrap_or("").to_string());
         state.queue_revision += 1;
+    }
+    // 补充进这一轮的：它看到之前也列在排着的里，能撤
+    if reply["disposition"] == "interjected" {
+        let ours = session.id.clone();
+        let _ = brain.ask_then("sessions.list", json!({}), Duration::from_secs(10), move |rows| {
+            rows.as_array().into_iter().flatten().filter(|row| row["id"] == ours.as_str()).for_each(take_queue);
+        });
     }
     changed(&session.id, true);
     Ok(json!({}))
@@ -5697,10 +5762,19 @@ fn handle(method: &str, params: &Value) -> Reply {
             load_agents(&session);
             let mut state = STATE.lock().unwrap();
             state.subscribed.insert(session.id.clone());
-            Ok(json!({ "conversation": conversation(&session, &state), "runtime": runtime(&session, &state) }))
+            let limit = params["limit"].as_u64().unwrap_or(0) as usize;
+            Ok(pages::opened(&session.id, conversation(&session, &state), runtime(&session, &state), limit))
+        }
+        "conversation.history" => {
+            let session = session_param(params, "id")?;
+            let limit = params["limit"].as_u64().unwrap_or(50).clamp(1, 500) as usize;
+            let state = STATE.lock().unwrap();
+            pages::history(&session.id, &conversation(&session, &state), limit)
         }
         "conversation.unsubscribe" => {
-            STATE.lock().unwrap().subscribed.remove(&lower(&text_param(params, "id")?));
+            let id = lower(&text_param(params, "id")?);
+            STATE.lock().unwrap().subscribed.remove(&id);
+            pages::closed(&id);
             Ok(json!({}))
         }
         "message.get" => {
@@ -5713,7 +5787,7 @@ fn handle(method: &str, params: &Value) -> Reply {
                 .into_iter()
                 .find(|node| node["id"].as_str() == Some(message_id.as_str()))
                 .ok_or((NOT_FOUND, "没有这条消息".into()))?;
-            Ok(json!({ "message": message, "version": 0 }))
+            Ok(pages::whole_message(&session.id, message))
         }
         "conversation.create" => {
             // 只记下（空白会话）：第一次发话时才在 EDITH 里建、才起大脑
@@ -5765,6 +5839,7 @@ fn handle(method: &str, params: &Value) -> Reply {
             {
                 let mut state = STATE.lock().unwrap();
                 state.subscribed.remove(&session.id);
+                pages::closed(&session.id);
                 state.queued.remove(&session.id);
                 state.paused.remove(&session.id);
                 state.agents.retain(|_, agent| agent.session() != session.id);
@@ -5813,7 +5888,13 @@ fn handle(method: &str, params: &Value) -> Reply {
         "runner.stop" => {
             let session = session_param(params, "conversationID")?;
             if let Some(brain) = connected_brain(&session) {
-                STATE.lock().unwrap().stopping.insert(session.id.clone());
+                {
+                    // 没在干就没有「正在停」：没有做完那一下来去掉它
+                    let mut state = STATE.lock().unwrap();
+                    if state.generating.contains(&session.id) {
+                        state.stopping.insert(session.id.clone());
+                    }
+                }
                 changed(&session.id, false);
                 let reply = brain
                     .request("sessions.stop", json!({ "id": session.id }), Duration::from_secs(10))
@@ -46337,7 +46418,7 @@ mod calls {
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
-    use std::sync::{Arc, LazyLock, Mutex};
+    use std::sync::{Arc, Condvar, LazyLock, Mutex};
     use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
@@ -47845,8 +47926,8 @@ mod calls {
     const MESSAGE_LIMIT: usize = 64 * 1024 * 1024;
     /// 分片头：'F' 'W' '1' + 8 字节大端 sid + 4 字节 seq + 4 字节 total
     const FRAGMENT_HEADER: usize = 19;
-    /// 通道上积着这么多还没发出去时先攒着（同 socket 欠着不发）
-    const BACKLOG_LIMIT: u64 = 4 * 1024 * 1024;
+    /// 通道上积着这么多还没发出去时先攒着，攒着这么多就不再读网关的输出（它那头知道发不动了，会话的新样子先欠着）
+    const BACKLOG_LIMIT: u64 = 256 * 1024;
 
     /// 拆：小消息一条文本帧（false），大消息若干二进制片（true）
     pub fn work_encode(message: &[u8], sid: u64) -> Vec<(bool, Vec<u8>)> {
@@ -47939,7 +48020,33 @@ mod calls {
         stdin: Option<std::process::ChildStdin>,
         backlog: VecDeque<(bool, Vec<u8>)>,
         flushing: bool,
+        brake: Arc<Brake>,
         framer: Framer,
+    }
+
+    /// 网关的输出读进来、还没交给通道的有多少；太多就等。None：这条通道收了
+    struct Brake(Mutex<Option<usize>>, Condvar);
+
+    impl Brake {
+        fn add(&self, bytes: usize) {
+            let mut held = self.0.lock().unwrap();
+            if let Some(held) = held.as_mut() {
+                *held += bytes;
+            }
+            drop(self.1.wait_while(held, |held| held.is_some_and(|held| held as u64 > BACKLOG_LIMIT)).unwrap());
+        }
+
+        fn went(&self, bytes: usize) {
+            if let Some(held) = self.0.lock().unwrap().as_mut() {
+                *held = held.saturating_sub(bytes);
+            }
+            self.1.notify_all();
+        }
+
+        fn release(&self) {
+            *self.0.lock().unwrap() = None;
+            self.1.notify_all();
+        }
     }
 
     impl Loop {
@@ -47972,6 +48079,7 @@ mod calls {
                     stdin: None,
                     backlog: VecDeque::new(),
                     flushing: false,
+                    brake: Arc::new(Brake(Mutex::new(Some(0)), Condvar::new())),
                     framer: Framer::default(),
                 },
             );
@@ -48137,11 +48245,14 @@ mod calls {
             crate::serve_log("calls", &format!("工作通道连上了（{} 的用户 {}，{request}）", work.channel, work.peer));
             if let Some(stdout) = stdout {
                 let request = request.to_string();
+                let brake = work.brake.clone();
                 std::thread::spawn(move || {
                     use std::io::BufRead;
                     for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
                         if !line.trim().is_empty() {
+                            let bytes = line.len();
                             send(Command::WorkLine { request: request.clone(), serial, line });
+                            brake.add(bytes);
                         }
                     }
                     send(Command::WorkExited { request, serial });
@@ -48178,11 +48289,12 @@ mod calls {
                 if !sent {
                     crate::serve_log("calls", "工作通道发不出去");
                 }
+                work.brake.went(bytes.len() - if *binary { FRAGMENT_HEADER } else { 0 });
                 work.backlog.pop_front();
             }
             if !work.backlog.is_empty() && !work.flushing {
                 work.flushing = true;
-                after(Duration::from_millis(50), Command::WorkFlush { request: request.into(), serial: work.serial });
+                after(Duration::from_millis(20), Command::WorkFlush { request: request.into(), serial: work.serial });
             }
         }
 
@@ -48193,6 +48305,7 @@ mod calls {
                 self.work_signal_out(request, "hangup", "", json!({ "durationSec": seconds }));
             }
             let Some(mut work) = self.work.remove(request) else { return };
+            work.brake.release();
             crate::serve_log("calls", &format!("工作通道结束（{request}）：{why}"));
             crate::devices::work_ended(request);
             work.connection.take();
@@ -54496,6 +54609,7 @@ fn answer_request(message: &Value) {
         Ok(result) => send(&json!({ "jsonrpc": "2.0", "id": id, "result": result })),
         Err((code, message)) => send(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })),
     }
+    pages::answered(method, &message["params"]);
 }
 
 fn main() {

@@ -6,6 +6,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use edith_tools_support::{FakeBrain, Link, scratch, wait_until};
@@ -102,12 +103,26 @@ impl Client {
         for (key, value) in env {
             command.env(key, value);
         }
+        Client::run(command, home, Arc::default())
+    }
+
+    /// 拿着这把锁时不收它发的（线堵着）
+    fn start_gated(home: &Path, work: &Path) -> (Arc<Mutex<()>>, Client) {
+        let gate = Arc::<Mutex<()>>::default();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_edith-friday"));
+        command.arg("--attach").env("EDITH_HOME", home).env("EDITH_FRIDAY_DIRECTORY", work).env("EDITH_FRIDAY_HUB", "off");
+        command.env("EDITH_BIN", home.join("no-such-edith")).env("FRIDAY_DATA_DIR", home.join("no-friday"));
+        (gate.clone(), Client::run(command, home, gate))
+    }
+
+    fn run(mut command: Command, home: &Path, gate: Arc<Mutex<()>>) -> Client {
         let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (sender, messages) = mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                drop(gate.lock().unwrap());
                 if let Ok(message) = serde_json::from_str::<Value>(&line) {
                     let _ = sender.send(message);
                 }
@@ -520,6 +535,25 @@ fn friday_client_through_gateway() {
         queue.len() == 1 && queue[0]["text"] == "排着的"
     });
 
+    // 干活时补一句：它看到之前列在排着的最前面（带的附件也认得），看到了就拿掉
+    let more = client.send("runner.submit", json!({ "conversationID": upper, "text": "快点", "attachments": ["/c.png"] }));
+    let sense = link.wait_for(60, |message| message["method"] == "sense").unwrap();
+    assert_eq!(sense["params"]["urgency"], "interject");
+    reply(&mut link, &sense, json!({ "session": SESSION, "disposition": "interjected", "turn": "t1" }));
+    let list = link.wait_for(60, |message| message["method"] == "sessions.list").expect("没问还有哪几句没看到");
+    let words = sense["params"]["text"].clone();
+    let row = json!({ "id": SESSION, "cwd": work.to_string_lossy(), "working": true, "adding": [{ "turn": "i1", "text": words }], "queue": [{ "turn": "q1", "text": "排着的" }] });
+    reply(&mut link, &list, json!([row]));
+    assert!(client.reply(more).get("error").is_none());
+    let waiting = client.event("runtime", |params| params["runtime"]["queue"].as_array().unwrap().len() == 2);
+    let queue = &waiting["params"]["runtime"]["queue"];
+    assert_eq!((&queue[0]["text"], &queue[0]["attachments"], &queue[1]["text"]), (&words, &json!(["/c.png"]), &json!("排着的")));
+    push(&mut link, SESSION, "t1", "input", json!({ "text": words, "origin": { "capability": "friday", "kind": "user" } }));
+    client.event("runtime", |params| {
+        let queue = params["runtime"]["queue"].as_array().unwrap();
+        queue.len() == 1 && queue[0]["text"] == "排着的"
+    });
+
     // 做完：大脑存档（这里替它追加），网关按存档重发整段；消息、卡片 id 前后一致
     push(&mut link, SESSION, "t1", "result", json!({ "id": "call_0", "name": "write_file", "ok": true, "text": "已写入" }));
     append(
@@ -907,7 +941,7 @@ fn read_history(home: &Path, session: &str) -> Vec<Value> {
 fn write_history(home: &Path, work: &Path, session: &str, owner: &str, history: &[Value]) {
     let mut lines = vec![
         json!({ "type": "meta", "id": session, "cwd": work.to_string_lossy(), "created": "2026-10-24T10:00:00+08:00", "owner": owner }),
-        json!({ "type": "title", "title": "写个文件" }),
+        json!({ "type": "title", "title": "写个文件 （附件，在这台机器上：/很长的" }),
     ];
     lines.extend(history.iter().map(|message| json!({ "type": "message", "message": message })));
     let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
@@ -1066,6 +1100,294 @@ fn errors_retry_branches_and_fork() {
     let listed = client.event("summaries", |params| params["summaries"].as_array().unwrap().len() == 2);
     let forked = listed["params"]["summaries"].as_array().unwrap().iter().find(|item| item["id"] == new.to_uppercase()).unwrap().clone();
     assert_eq!(forked["title"], "写个文件（fork）");
+}
+
+/// 手机那头照补丁拼出来的一段会话（同 friday.android 的 FridayClient）
+#[derive(Default)]
+struct Phone {
+    conversation: Value,
+    nodes: std::collections::HashMap<String, Value>,
+    versions: std::collections::HashMap<String, u64>,
+    order: Vec<String>,
+}
+
+impl Phone {
+    fn opened(reply: &Value) -> Phone {
+        let mut phone = Phone { conversation: reply["conversation"].clone(), ..Default::default() };
+        phone.add(&reply["conversation"]["nodes"], &reply["versions"]);
+        phone.order = reply["conversation"]["nodes"].as_array().unwrap().iter().map(|node| node["id"].as_str().unwrap().into()).collect();
+        phone
+    }
+
+    fn add(&mut self, nodes: &Value, versions: &Value) {
+        for node in nodes.as_array().unwrap() {
+            let id = node["id"].as_str().unwrap().to_string();
+            self.versions.insert(id.clone(), versions[&id].as_u64().expect("没带版本"));
+            self.nodes.insert(id, node.clone());
+        }
+    }
+
+    fn ids(list: &Value) -> Vec<String> {
+        list.as_array().unwrap().iter().map(|id| id.as_str().unwrap().into()).collect()
+    }
+
+    fn hear(&mut self, message: &Value) {
+        let params = &message["params"];
+        match message["method"].as_str().unwrap_or("") {
+            "conversation" => {
+                assert_eq!(params["partial"], true, "又整段发了一遍");
+                self.conversation = params["conversation"].clone();
+                self.add(&params["conversation"]["nodes"], &params["versions"]);
+                self.order = Self::ids(&params["nodeIDs"]);
+            }
+            "message" => {
+                let id = params["message"]["id"].as_str().unwrap().to_string();
+                assert!(!self.nodes.contains_key(&id), "手里有的又整条发了一遍");
+                self.add(&json!([params["message"]]), &json!({ &id: params["version"] }));
+                self.order.push(id);
+            }
+            "message.patch" => {
+                let id = params["messageID"].as_str().unwrap();
+                assert_eq!(self.versions[id], params["base"].as_u64().unwrap(), "版本接不上");
+                self.versions.insert(id.into(), params["version"].as_u64().unwrap());
+                let node = self.nodes.get_mut(id).unwrap();
+                let blocks = node["blocks"].clone();
+                if params["fields"].is_object() {
+                    *node = params["fields"].clone();
+                }
+                node["blocks"] = Self::patched(&blocks, &params["blocks"]);
+            }
+            _ => {}
+        }
+    }
+
+    fn patched(blocks: &Value, patch: &Value) -> Value {
+        let list = |key: &str| patch[key].as_array().cloned().unwrap_or_default();
+        let mut by_id: std::collections::HashMap<String, Value> =
+            blocks.as_array().unwrap().iter().map(|block| (block["id"].as_str().unwrap().to_string(), block.clone())).collect();
+        for block in list("set") {
+            by_id.insert(block["id"].as_str().unwrap().into(), block);
+        }
+        for more in list("append") {
+            let kind = &mut by_id.get_mut(more["id"].as_str().unwrap()).unwrap()["kind"];
+            let key = if kind["text"].is_object() { "text" } else { "thinking" };
+            kind[key]["_0"] = json!(format!("{}{}", kind[key]["_0"].as_str().unwrap(), more["text"].as_str().unwrap()));
+        }
+        for change in list("tools") {
+            let tool = &mut by_id.get_mut(change["id"].as_str().unwrap()).unwrap()["kind"]["tool"]["_0"];
+            let transcript = tool["transcript"].clone();
+            if change["tool"].is_object() {
+                *tool = change["tool"].clone();
+            }
+            tool["transcript"] = Self::patched(&transcript, &change["transcript"]);
+        }
+        let order = if patch["ids"].is_array() {
+            Self::ids(&patch["ids"])
+        } else {
+            blocks.as_array().unwrap().iter().map(|block| block["id"].as_str().unwrap().into()).collect()
+        };
+        order.iter().map(|id| by_id[id].clone()).collect()
+    }
+
+    /// 和整段的一样（只看手里有的；时间不算）
+    fn matches(&self, whole: &Value) {
+        let bare = |node: &Value| {
+            let mut node = node.clone();
+            node.as_object_mut().unwrap().remove("createdAt");
+            node
+        };
+        let mine: Vec<Value> = self.order.iter().map(|id| bare(&self.nodes[id])).collect();
+        let all: Vec<Value> = whole["nodes"].as_array().unwrap().iter().map(bare).collect();
+        assert_eq!(mine, all[all.len() - mine.len()..]);
+        assert_eq!(self.conversation["selectedChildren"], whole["selectedChildren"]);
+    }
+}
+
+/// 说了 rounds 轮的一段
+fn long_history(rounds: usize) -> Vec<Value> {
+    (0..rounds)
+        .flat_map(|n| {
+            [
+                json!({ "role": "user", "content": format!("第 {n} 句") }),
+                json!({ "role": "assistant", "content": format!("答 {n}：{}", "字".repeat(300)) }),
+            ]
+        })
+        .collect()
+}
+
+/// 手机连上来（hello 带 messagePatch、deltas）：长会话只给最后几条，往上翻再要；写着的字只发接在后面的；会话列表只发变了的
+#[test]
+fn a_phone_gets_only_what_changed() {
+    let home = scratch("friday-phone");
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    std::fs::create_dir_all(sessions_dir(&home)).unwrap();
+    write_history(&home, &work, SESSION, "", &long_history(30));
+    let other = "3c4d5e6f-7a8b-4c9d-8e0f-2a3b4c5d6e7f";
+    write_history(&home, &work, other, "", &long_history(1));
+    let brain = FakeBrain::new();
+    register(&home, &brain, &work);
+    let mut client = Client::start(&home, &work);
+    let hello = client.send("hello", json!({ "protocol": 1, "features": ["messagePatch", "deltas"] }));
+    let mut link = accept(&brain);
+    let list = link.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
+    reply(&mut link, &list, json!([]));
+    let agents = link.wait_for(60, |message| message["method"] == "agents.list").unwrap();
+    reply(&mut link, &agents, json!([]));
+    let features = client.reply(hello)["result"]["server"]["features"].clone();
+    assert!(has(&features, "conversationPaging") || features.as_array().unwrap().contains(&json!("conversationPaging")));
+
+    let opened = client.request("conversation.subscribe", json!({ "id": SESSION, "limit": 10 }));
+    assert_eq!((opened["conversation"]["nodes"].as_array().unwrap().len(), &opened["hasOlder"]), (10, &json!(true)));
+    let mut phone = Phone::opened(&opened);
+
+    // 一轮：派了个子智能体、边写边出字
+    client.drain();
+    push(&mut link, SESSION, "t1", "turn.started", json!({ "text": "再来" }));
+    let call = json!({ "id": "call_1", "name": "delegate_task", "arguments": { "task": "数一数" } });
+    push(&mut link, SESSION, "t1", "tool", call);
+    let agent = json!({ "id": "a1", "name": "小甲", "session": SESSION, "parent": null, "call": "call_1", "slot": 0, "kind": "agent", "depth": 1, "state": "running", "started": "2027-01-01T10:00:00Z", "steps": 0 });
+    push(&mut link, SESSION, "t1", "agent", agent);
+    let started = Instant::now();
+    for n in 0..40 {
+        let more = json!({ "agent": "a1", "type": "text", "data": { "text": format!("数到 {n}，{}", "啊".repeat(40)) } });
+        push(&mut link, SESSION, "t1", "agent.event", more);
+        push(&mut link, SESSION, "t1", "text", json!({ "text": format!("第 {n} 段，{}", "写".repeat(100)) }));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let wrote = (0..40).map(|n| format!("第 {n} 段，{}", "写".repeat(100))).collect::<String>();
+    let mut bytes = 0;
+    loop {
+        let message = client.wait_for(20, "写完的样子", |m| {
+            ["conversation", "message", "message.patch"].contains(&m["method"].as_str().unwrap_or(""))
+        });
+        phone.hear(&message);
+        bytes += message.to_string().len();
+        let last = &phone.nodes[phone.order.last().unwrap()];
+        let blocks = last["blocks"].as_array().unwrap();
+        if blocks.last().is_some_and(|block| block["kind"]["text"]["_0"] == wrote.as_str())
+            && blocks[0]["kind"]["tool"]["_0"]["transcript"][0]["kind"]["text"]["_0"].as_str().is_some_and(|said| said.contains("数到 39"))
+        {
+            break;
+        }
+    }
+    // 一共写了两万多字节；整条整条发是它的二十来倍
+    assert!(bytes < 120_000, "发了 {bytes} 字节，{:?}", started.elapsed());
+
+    // 做完：存档后只发变了的那几条，和整段拿的一样
+    push(
+        &mut link,
+        SESSION,
+        "t1",
+        "agent",
+        json!({ "id": "a1", "name": "小甲", "session": SESSION, "parent": null, "call": "call_1", "slot": 0, "kind": "agent", "depth": 1, "state": "done", "started": "2027-01-01T10:00:00Z", "steps": 1, "reply": "四十" }),
+    );
+    let used =
+        json!([{ "id": "call_1", "type": "function", "function": { "name": "delegate_task", "arguments": r#"{"task":"数一数"}"# } }]);
+    let stored = [
+        json!({ "role": "user", "content": "再来" }),
+        json!({ "role": "assistant", "content": "", "tool_calls": used }),
+        json!({ "role": "tool", "tool_call_id": "call_1", "content": "派出去了" }),
+        json!({ "role": "assistant", "content": wrote }),
+    ];
+    append(&home, SESSION, &stored);
+    push(&mut link, SESSION, "t1", "done", json!({ "answer": wrote, "stopped": false, "error": null }));
+    client.event("runtime", |params| params["runtime"]["generating"] == false);
+    std::thread::sleep(Duration::from_millis(600));
+    let whole = {
+        let mut plain = Client::start_with(&home, &work, &[("EDITH_FRIDAY_HUB", "off")]);
+        let hello = plain.send("hello", json!({ "protocol": 1 }));
+        let mut link = accept(&brain);
+        let list = link.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
+        reply(&mut link, &list, json!([]));
+        let agents = link.wait_for(60, |message| message["method"] == "agents.list").unwrap();
+        let done = json!({ "id": "a1", "name": "小甲", "session": SESSION, "parent": null, "call": "call_1", "slot": 0, "kind": "agent", "depth": 1, "state": "done", "started": "2027-01-01T10:00:00Z", "steps": 1, "reply": "四十",
+            "transcript": [{ "type": "text", "text": (0..40).map(|n| format!("数到 {n}，{}", "啊".repeat(40))).collect::<String>() }] });
+        reply(&mut link, &agents, json!([done]));
+        plain.reply(hello);
+        plain.request("conversation.subscribe", json!({ "id": SESSION }))
+    };
+    assert!(whole.get("versions").is_none() && whole.get("hasOlder").is_none(), "没说会的照旧");
+    while let Some(message) =
+        client.look_for(1, |m| ["conversation", "message", "message.patch"].contains(&m["method"].as_str().unwrap_or("")))
+    {
+        phone.hear(&message);
+    }
+    assert_eq!(phone.order.len(), 12);
+    phone.matches(&whole["conversation"]);
+    // 补丁对不上时来要整条：接着的版本从它算
+    let last = phone.order.last().unwrap().clone();
+    let got = client.request("message.get", json!({ "conversationID": SESSION, "messageID": last }));
+    assert_eq!((got["version"].as_u64().unwrap(), &got["message"]["blocks"]), (phone.versions[&last], &phone.nodes[&last]["blocks"]));
+
+    // 往上翻：先 20 条，再到头
+    for (limit, count, more) in [(20, 20, true), (50, 30, false)] {
+        let older = client.request("conversation.history", json!({ "id": SESSION, "limit": limit }));
+        assert_eq!((older["nodes"].as_array().unwrap().len(), &older["hasOlder"]), (count, &json!(more)));
+        phone.add(&older["nodes"], &older["versions"]);
+        phone.order = Phone::ids(&older["nodeIDs"]);
+        phone.matches(&whole["conversation"]);
+    }
+    assert_eq!(phone.order.len(), 62);
+    let none = client.request("conversation.history", json!({ "id": SESSION, "limit": 20 }));
+    assert_eq!(none, json!({ "nodes": [], "hasOlder": false }));
+
+    // 会话列表：改了名字的只发那一段，次序照给
+    client.drain();
+    client.request("conversation.rename", json!({ "id": other, "title": "改了" }));
+    let listed = client.event("summaries", |_| true)["params"].clone();
+    assert_eq!((&listed["partial"], listed["ids"].as_array().unwrap().len()), (&json!(true), 2));
+    let changed = listed["summaries"].as_array().unwrap();
+    assert_eq!((changed.len(), &changed[0]["title"]), (1, &json!("改了")), "{listed}");
+}
+
+/// 线慢（那头一时不收）：写着的样子不排队，通了只补最新的
+#[test]
+fn a_stuck_line_gets_the_latest_only() {
+    let home = scratch("friday-stuck");
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    std::fs::create_dir_all(sessions_dir(&home)).unwrap();
+    write_history(&home, &work, SESSION, "", &long_history(1));
+    let brain = FakeBrain::new();
+    register(&home, &brain, &work);
+    let (gate, mut client) = Client::start_gated(&home, &work);
+    let hello = client.send("hello", json!({ "protocol": 1, "features": ["messagePatch"] }));
+    let mut link = accept(&brain);
+    let list = link.wait_for(60, |message| message["method"] == "sessions.list").unwrap();
+    reply(&mut link, &list, json!([]));
+    let agents = link.wait_for(60, |message| message["method"] == "agents.list").unwrap();
+    reply(&mut link, &agents, json!([]));
+    client.reply(hello);
+    let mut phone = Phone::opened(&client.request("conversation.subscribe", json!({ "id": SESSION })));
+    client.drain();
+    let held = gate.lock().unwrap();
+    push(&mut link, SESSION, "t1", "turn.started", json!({ "text": "再来" }));
+    for _ in 0..40 {
+        push(&mut link, SESSION, "t1", "text", json!({ "text": "长".repeat(10_000) }));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    append(
+        &home,
+        SESSION,
+        &[json!({ "role": "user", "content": "再来" }), json!({ "role": "assistant", "content": "长".repeat(400_000) })],
+    );
+    push(&mut link, SESSION, "t1", "done", json!({ "answer": "", "stopped": false, "error": null }));
+    std::thread::sleep(Duration::from_millis(500));
+    drop(held);
+    let mut bytes = 0;
+    let finished = |phone: &Phone| {
+        let last = &phone.nodes[phone.order.last().unwrap()];
+        last["stats"]["live"] != true && last["blocks"][0]["kind"]["text"]["_0"].as_str().is_some_and(|text| text.len() == 1_200_000)
+    };
+    while !finished(&phone) {
+        let message = client
+            .wait_for(20, "最新的", |m| ["conversation", "message", "message.patch"].contains(&m["method"].as_str().unwrap_or("")));
+        bytes += message.to_string().len();
+        phone.hear(&message);
+    }
+    // 最后的样子 1.2 MB；一份份排着是二十几 MB
+    assert!(bytes < 3_000_000, "发了 {bytes} 字节");
 }
 
 #[test]
@@ -3049,7 +3371,7 @@ fn browser_tabs_live_in_the_resident_part() {
 }
 
 /// 假服务收到的请求（路径、正文）
-type RequestLog = std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+type RequestLog = std::sync::Arc<Mutex<Vec<(String, Value)>>>;
 
 /// 假的 OpenAI 兼容服务：/models 带发布时间、看图回一句、生图回一张图；记下每个请求
 /// 看图核对的小图（edith-friday 画的 5×7 点阵四位数，一格 12 像素、四周留 3 格）照图读出数字
@@ -4747,11 +5069,11 @@ fn approval_receipts_follow_the_buttons() {
     assert_eq!(saved(&mut client, &fifth)["state"], "closed");
 }
 
-type ChatLog = std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+type ChatLog = std::sync::Arc<Mutex<Vec<(String, Value)>>>;
 
 /// 假的 Telegram 和 SChat 服务器（/bot<token>/<方法>、/bot/v1/<方法>）：收到的请求都记下，消息 id 从 101 起；
 /// SChat 的按钮照它服务端的 validateReplyMarkup 查，不对整条不收。updates：等着机器人来取的
-fn fake_chat() -> (String, ChatLog, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+fn fake_chat() -> (String, ChatLog, std::sync::Arc<Mutex<Vec<Value>>>) {
     use std::io::Read;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -6189,7 +6511,7 @@ struct Rig {
     session: String,
     base: String,
     log: ChatLog,
-    updates: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    updates: std::sync::Arc<Mutex<Vec<Value>>>,
     brain: FakeBrain,
 }
 
@@ -9968,11 +10290,11 @@ fn ws_send(mut stream: &TcpStream, kind: u8, payload: &[u8]) {
 /// 一个字 0.12 秒，标点停 0.2 秒；照真的那样一句一句、一块一块（一秒）地来，合成一秒的声音要 slow 秒
 #[cfg(unix)]
 #[derive(Clone, Default)]
-struct FakeVoice(std::sync::Arc<std::sync::Mutex<Option<TcpStream>>>, FakeHeard);
+struct FakeVoice(std::sync::Arc<Mutex<Option<TcpStream>>>, FakeHeard);
 
 /// 送来听的：一条一条的（1 是说明，2 是录音）
 #[cfg(unix)]
-type FakeHeard = std::sync::Arc<std::sync::Mutex<Vec<(u8, Vec<u8>)>>>;
+type FakeHeard = std::sync::Arc<Mutex<Vec<(u8, Vec<u8>)>>>;
 
 #[cfg(unix)]
 impl FakeVoice {
