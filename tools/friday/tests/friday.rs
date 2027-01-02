@@ -116,6 +116,10 @@ impl Client {
     }
 
     fn run(mut command: Command, home: &Path, gate: Arc<Mutex<()>>) -> Client {
+        // 测试里不去外面看有没有新版
+        if !command.get_envs().any(|(name, _)| name == "EDITH_FRIDAY_RENEW") {
+            command.env("EDITH_FRIDAY_RENEW", "0");
+        }
         let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
@@ -2817,6 +2821,101 @@ fn a_command_put_behind_keeps_its_terminal() {
 fn client_open(client: &mut Client, id: &str, work: &Path) -> Value {
     let open = client.send("term.open", json!({ "id": id, "cols": 80, "rows": 24, "workingDirectory": work.to_string_lossy() }));
     client.reply(open)
+}
+
+/// 没有人来叫也自己更新：定时让大脑看一次；程序文件换成了新版，手上没有活了自己换成新的，旧的网关退出让客户端重连，不旧的接上新的
+#[test]
+fn updates_and_hands_over_by_itself() {
+    let home = scratch("friday-renew");
+    let (work, bin) = (home.join("work"), home.join("装在这"));
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    write_session(&home, &work);
+    let program = bin.join(if cfg!(windows) { "edith-friday.exe" } else { "edith-friday" });
+    // 换上一份新的：和 edith tools update 一样，正在跑的挪开、改名换上。what 是空的就是它自己，只是晚几秒编的
+    let mut nth = 0;
+    let mut install = |what: &str| {
+        nth += 1;
+        let fresh = bin.join(format!("新的{nth}"));
+        if what.is_empty() {
+            let _ = std::fs::copy(env!("CARGO_BIN_EXE_edith-friday"), &fresh).unwrap();
+        } else {
+            std::fs::write(&fresh, what).unwrap()
+        }
+        let file = std::fs::File::options().write(true).open(&fresh).unwrap();
+        file.set_modified(std::time::SystemTime::now() + Duration::from_secs(10 * nth)).unwrap();
+        drop(file);
+        if program.exists() {
+            std::fs::rename(&program, bin.join(format!("旧的{nth}"))).unwrap();
+        }
+        std::fs::rename(&fresh, &program).unwrap();
+    };
+    install("");
+    let edith = home.join("edith");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&edith, format!("#!/bin/sh\necho \"$*\" >> '{}'\necho 上不了网 >&2\nexit 1\n", home.join("asked").display()))
+            .unwrap();
+        std::fs::set_permissions(&edith, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let connect = || {
+        let mut command = Command::new(&program);
+        command.arg("--attach").env("EDITH_HOME", &home).env("EDITH_FRIDAY_DIRECTORY", &work).env("EDITH_BIN", &edith);
+        command.env("FRIDAY_DATA_DIR", home.join("no-friday")).env("EDITH_FRIDAY_HUB", "nobrains").env("EDITH_FRIDAY_RENEW", "1");
+        let mut client = Client::run(command, &home, Arc::default());
+        client.request("hello", json!({ "protocol": 1 }));
+        client
+    };
+    let log = || std::fs::read_to_string(home.join("friday").join("serve.log")).unwrap_or_default();
+    let pid = || {
+        serde_json::from_slice::<Value>(&std::fs::read(home.join("friday").join("serve.json")).unwrap_or_default()).unwrap_or_default()["pid"].as_u64()
+    };
+    let other = |old: Option<u64>| wait_until(30, || pid().is_some_and(|now| Some(now) != old));
+
+    let mut old = connect();
+    old.request("assistant.settings.update", json!({ "enabled": true }));
+    let first = pid();
+    let wait = if cfg!(windows) { "Start-Sleep 300" } else { "sleep 300" };
+    old.request("term.open", json!({ "id": "甲", "cols": 80, "rows": 24, "conversationID": SESSION, "command": wait }));
+    if cfg!(unix) {
+        let asked = || std::fs::read_to_string(home.join("asked")).unwrap_or_default();
+        assert!(wait_until(20, || asked().matches("tools update edith-friday").count() >= 3), "{}", asked());
+        assert!(asked().starts_with("tools update edith\ntools update edith-friday\n"), "{}", asked());
+        // 同一句只记一遍
+        assert_eq!(log().matches("edith-friday 没更新成：上不了网").count(), 1, "{}", log());
+    }
+    // 终端里还在跑：等。这会儿新连上的网关先接着用旧的那份
+    install("");
+    std::thread::sleep(Duration::from_secs(6));
+    assert_eq!(pid(), first, "{}", log());
+    let mut new = connect();
+    new.request("assistant.subscribe", json!({ "count": 1 }));
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(pid(), first, "{}", log());
+    old.request("term.close", json!({ "id": "甲" }));
+    assert!(other(first), "{}", log());
+    let second = pid();
+    // 旧的网关：客户端没动静了就退
+    assert!(wait_until(25, || old.child.try_wait().unwrap().is_some()), "旧的网关没退");
+    // 不旧的网关留着，自己接上新的，助手那页也跟着
+    new.event_within(20, "assistant.board", |params| params["board"].is_object());
+    assert!(new.child.try_wait().unwrap().is_none());
+    assert_eq!(pid(), second, "新的网关又换了一份");
+    // 跑不起来的不换
+    let left = || log().matches("收好退出").count();
+    let before = left();
+    install("坏的");
+    assert!(wait_until(20, || log().contains("换上的新版跑不起来")), "{}", log());
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!((pid(), left()), (second, before), "{}", log());
+    // 没有客户端连着也换
+    new.close_gateway();
+    install("");
+    assert!(other(second), "{}", log());
+    let mut last = connect();
+    assert_eq!(last.request("assistant.subscribe", json!({ "count": 1 }))["state"]["enabled"], true);
+    assert!(!log().contains("意外退了"), "{}", log());
 }
 
 /// 常驻的那份换新的（升级、闲够了退）那几秒里照样有人在用：一句都不白问，换上的是新的一份

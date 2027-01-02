@@ -7455,6 +7455,107 @@ fn serve_client(stream: TcpStream, token: &str) {
     devices::forget(&name);
 }
 
+/// 多久看一次有没有新版（秒）：默认一小时，`EDITH_FRIDAY_RENEW` 可以改，0 是不看
+fn renew_every() -> u64 {
+    std::env::var("EDITH_FRIDAY_RENEW").ok().and_then(|text| text.parse().ok()).unwrap_or(3600)
+}
+
+/// 大脑、自己有新版就先下好、把程序文件换上：没有客户端连着也更新。怎么装的由大脑认，自己编的不碰；换上的大脑闲下来自己让位，自己见 Renewal
+fn keep_updated() {
+    let every = renew_every();
+    if every == 0 {
+        return;
+    }
+    std::thread::spawn(move || {
+        let mut said = HashMap::new();
+        std::thread::sleep(Duration::from_secs(every.min(60)));
+        loop {
+            // 大脑在前：旧的可能不会换自己旁边的这个程序
+            for name in ["edith", "edith-friday"] {
+                let mut process = std::process::Command::new(edith_program());
+                process.args(["tools", "update", name]).stdin(std::process::Stdio::null());
+                #[cfg(windows)]
+                std::os::windows::process::CommandExt::creation_flags(&mut process, 0x0800_0000);
+                let (done, told) = match friday_core::launch::output(&mut process) {
+                    Ok(output) if output.status.success() => (true, output.stdout),
+                    Ok(output) => (false, output.stderr),
+                    Err(error) => (false, error.to_string().into_bytes()),
+                };
+                let told = String::from_utf8_lossy(&told).trim().to_string();
+                // 上不了网的，同一句不每小时记一遍
+                let fresh = said.insert(name, told.clone()).as_ref() != Some(&told);
+                if !told.is_empty() && (done || fresh) {
+                    serve_log("update", &if done { told } else { format!("{name} 没更新成：{told}") });
+                }
+            }
+            std::thread::sleep(Duration::from_secs(every));
+        }
+    });
+}
+
+/// 换了新版、什么时候让位给它
+struct Renewal {
+    /// 起来时的程序文件
+    build: String,
+    looked: Instant,
+    calm_since: Option<Instant>,
+    /// 跑不起来的那个：不换成它
+    bad: String,
+}
+
+impl Renewal {
+    fn new() -> Renewal {
+        Renewal { build: own_build().1, looked: Instant::now(), calm_since: None, bad: String::new() }
+    }
+
+    /// 程序文件换过（正换着、没了的不算）
+    fn changed(&self) -> bool {
+        let build = own_build().1;
+        !build.is_empty() && build != self.build && build != self.bad
+    }
+
+    /// 换过了、手上半分钟没有活、新的跑得起来：该让位了
+    fn due(&mut self) -> bool {
+        if self.looked.elapsed() < Duration::from_secs(2) {
+            return false;
+        }
+        self.looked = Instant::now();
+        if !self.changed() || in_use() {
+            self.calm_since = None;
+            return false;
+        }
+        let calm = Duration::from_secs(match renew_every() {
+            0 => 30,
+            every => every.min(30),
+        });
+        if self.calm_since.get_or_insert_with(Instant::now).elapsed() < calm {
+            return false;
+        }
+        let build = own_build().1;
+        let works = friday_core::launch::output(std::process::Command::new(&*EXE).arg("--version"))
+            .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).starts_with("edith-friday"));
+        if !works {
+            serve_log("serve", "换上的新版跑不起来：接着用现在这份");
+            self.bad = build;
+        }
+        works
+    }
+}
+
+/// 常驻那份手上有活，这会儿退了会耽误谁。停在那儿等人、等额度的会话不算：都记着，换了新的照样接得上
+fn in_use() -> bool {
+    let sessions: HashSet<String> =
+        TURNS.lock().unwrap().iter().map(|(_, id)| id.clone()).chain(UNFINISHED.lock().unwrap().keys().map(|(_, id)| id.clone())).collect();
+    pty::any_running()
+        || powers::starting()
+        || models::busy()
+        || voice::active()
+        || learn::busy()
+        || assistant::replying()
+        || browser::running() && !CLIENTS.lock().unwrap().is_empty()
+        || sessions.iter().any(|session| assistant::at_work(session))
+}
+
 /// 起来就一直开着（同一台只一份：已经有一份开着的直接退；那份正在退出的等它放开锁再顶上）
 fn serve() -> Result<(), String> {
     let dir = serve_dir();
@@ -7529,17 +7630,24 @@ fn serve() -> Result<(), String> {
     let mut idle_since = Instant::now();
     let mut commands_seen = (Instant::now(), commands::signature());
     let mut retire_free_since: Option<Instant> = None;
-    loop {
+    let mut renewal = Renewal::new();
+    keep_updated();
+    // 自己起一份新的接着：连着的网关、助手都不等别人来叫
+    let successor = loop {
         std::thread::sleep(Duration::from_secs(1));
         pty::look();
         pty::sweep();
         if SERVE_EXIT.load(Ordering::Relaxed) {
             serve_log("serve", "网关要搬文件存放位置，退出");
-            break;
+            break false;
         }
         if SERVE_RETIRE.load(Ordering::Relaxed) {
             serve_log("serve", "新版本的网关来了，退出换新的");
-            break;
+            break false;
+        }
+        if renewal.due() {
+            serve_log("serve", "程序换成了新版，手上没有活：换新的");
+            break true;
         }
         // 跑完了再等 2 秒：「跑完了」那条消息先送回大脑
         if SERVE_RETIRE_WHEN_FREE.load(Ordering::Relaxed) {
@@ -7547,7 +7655,7 @@ fn serve() -> Result<(), String> {
                 retire_free_since = None;
             } else if retire_free_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(2) {
                 serve_log("serve", "新版本的网关来过，后台命令都跑完了，退出换新的");
-                break;
+                break renewal.changed();
             }
         }
         // 命令文件加了、改了、删了：大脑那边 use_command 的清单跟着换
@@ -7573,9 +7681,9 @@ fn serve() -> Result<(), String> {
             idle_since = Instant::now();
         } else if idle_since.elapsed() >= idle {
             serve_log("serve", "闲着没人用");
-            break;
+            break false;
         }
-    }
+    };
     SERVE_LEAVING.store(true, Ordering::SeqCst);
     serve_log("serve", "收好退出");
     learn::flush();
@@ -7587,10 +7695,17 @@ fn serve() -> Result<(), String> {
     pty::close_all();
     browser::stop();
     powers::stop_all();
-    if read_json_file(&registered)["pid"] == json!(std::process::id()) {
+    if successor {
+        // 旧的网关也换；登记留着：还不换的看到它断了、登记还在，就接上新的
+        CLIENTS.lock().unwrap().values().for_each(|client| client.write(&json!({ "jsonrpc": "2.0", "method": "renewed", "params": {} })));
+        std::thread::sleep(Duration::from_millis(200));
+    } else if read_json_file(&registered)["pid"] == json!(std::process::id()) {
         let _ = std::fs::remove_file(&registered);
     }
     drop(lock);
+    if successor {
+        spawn_apart("serve").inspect_err(|error| serve_log("serve", error))?;
+    }
     Ok(())
 }
 
@@ -7796,6 +7911,7 @@ fn on_hub_message(hub: &Arc<Brain>, message: Value) {
             STATE.lock().unwrap().browser = Some(message["params"].clone());
             event("browser", browser_state());
         }
+        Some("renewed") => step_aside(),
         // 本地能力、本地模型：订了的客户端收；下载 / 换上失败只给发起的那个
         Some("powers") if STATE.lock().unwrap().powers => event("powers", message["params"].clone()),
         Some("models") if STATE.lock().unwrap().models => event("models", message["params"].clone()),
@@ -7850,6 +7966,33 @@ fn on_hub_message(hub: &Arc<Brain>, message: Value) {
             }
         }
     }
+}
+
+/// 客户端上一次来消息、正在答的有几个
+static HEARD: LazyLock<Mutex<(Instant, usize)>> = LazyLock::new(|| Mutex::new((Instant::now(), 0)));
+/// 这个网关起来时的程序文件
+static BUILD: LazyLock<String> = LazyLock::new(|| own_build().1);
+
+/// 常驻那份换成了新版：这个网关也是旧的话，客户端十秒没有动静就退，它马上重连，连上的就是新的
+fn step_aside() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if own_build().1 == *BUILD {
+        return;
+    }
+    ONCE.call_once(|| {
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                let (at, answering) = *HEARD.lock().unwrap();
+                if answering == 0 && at.elapsed() >= Duration::from_secs(10) {
+                    break;
+                }
+            }
+            log("换成了新版，客户端也没在用：退出，重连上的是新的");
+            outbox::finish();
+            std::process::exit(0);
+        });
+    });
 }
 
 /// 连着的常驻那份（没起就拉起、连上，取一次终端和标签）
@@ -10038,6 +10181,11 @@ mod powers {
             }
             let _ = process.child.wait();
         }
+    }
+
+    /// 有在下的、正起着的：常驻的那份先不换新版（起好了的没人用，换了再起）
+    pub fn starting() -> bool {
+        MANAGER.lock().unwrap().running.values().any(|running| matches!(running.status, Status::Downloading | Status::Starting))
     }
 
     /// 有在下的、在跑的（常驻的那份闲着不退）
@@ -34895,6 +35043,14 @@ mod assistant {
         BOARD.lock().unwrap().tracks.get(session).is_some_and(|track| track.alive(quiet))
     }
 
+    /// 它或者它派出去的真在做，不是都停在那儿等人、等额度（状态板上没有的当在做）
+    pub fn at_work(session: &str) -> bool {
+        BOARD.lock().unwrap().tracks.get(session).is_none_or(|track| {
+            let waits = matches!(track.status.as_str(), "approval" | "quota") || track.asking();
+            track.status == "running" || track.resting() < track.hands().count() || !waits && track.hands().count() == 0
+        })
+    }
+
     struct Board {
         tracks: HashMap<String, Track>,
         /// 客户端前台正在看的会话：它们的事件只上状态板
@@ -51717,7 +51873,7 @@ mod browser {
         crate::edith_home().join("downloads")
     }
 
-    fn running() -> bool {
+    pub fn running() -> bool {
         BROWSER.writer.lock().unwrap().is_some()
     }
 
@@ -54651,16 +54807,29 @@ mod browser_tools {
     }
 }
 
+/// 一条请求答完了（答的时候崩了也算）：记下什么时候
+struct Answered;
+
+impl Drop for Answered {
+    fn drop(&mut self) {
+        let mut heard = HEARD.lock().unwrap();
+        *heard = (Instant::now(), heard.1.saturating_sub(1));
+    }
+}
+
 /// 做一条请求、回它
 fn answer_request(message: &Value) {
     let id = message.get("id").cloned().unwrap_or(Value::Null);
     let method = message["method"].as_str().unwrap_or("");
+    HEARD.lock().unwrap().1 += 1;
     let reply = handle(method, message.get("params").unwrap_or(&json!({})));
     match &reply {
         Err((code, message)) => log(&format!("{method} ✗ {code} {message}")),
         Ok(_) if *TRACE => log(&format!("{method} ✓")),
         Ok(_) => {}
     }
+    // 回话排进去了才算答完：退的那边会等它写完
+    let _answered = Answered;
     if id.is_null() {
         return;
     }
@@ -54696,6 +54865,7 @@ fn main() {
     if arguments.first().map(String::as_str) == Some("__move") {
         return storage::carry();
     }
+    LazyLock::force(&BUILD);
     // 认 `--attach`、`server --attach`（装成 friday-server、friday 时客户端这样运行），别的参数不认
     if let Some(other) = arguments.iter().find(|argument| !matches!(argument.as_str(), "--attach" | "server")) {
         log(&format!("不认识 {other}（edith-friday [--attach]：在标准输入 / 输出上讲 Friday 的远程协议）"));
@@ -54736,6 +54906,7 @@ fn main() {
         if line.trim().is_empty() {
             continue;
         }
+        HEARD.lock().unwrap().0 = Instant::now();
         match serde_json::from_str::<Value>(&line) {
             // 客户端设备：反向请求的回复、device.* 通知直接转给常驻那份
             Ok(message) if outbox::heard(&message) || devices_message(&message) => {}

@@ -257,6 +257,11 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
 - **升级后换新的常驻那份**：常驻的那份在 `serve.json` 里记着自己的版本、程序文件和它当时的修改时间、大小（`exe`、`build`）。网关连它之前先看：
   同一个程序文件后来换过（升级了 edith-friday——同一版的补丁号程序里的工程版本不变，所以看文件），或者它的版本比网关旧，就请它退出（`serve.retire`；
   0.9 及以前的不认，按 pid 结束它）、起新的。别的拷贝起的、版本不比网关旧的不动（免得两份来回踢）。开着助手时它不会闲退，不这样就一直是旧的。
+- **自己更新**：没有客户端连着（只在聊天工具里用助手的那种机器）也更新。常驻的那份起来一分钟后、之后每小时跑一次 `edith tools update edith` 和
+  `edith tools update edith-friday`：有新版就下好、核对、把程序文件换上（`EDITH_FRIDAY_RENEW` 改隔多少秒，0 是不看；只管记了版本的，自己编的不碰）。
+  没更新成的写在 `serve.log` 里，同一句不重复记。程序文件换过、手上半分钟没有活了（没有开着的终端、在做的会话、电话和语音、在下的东西，助手没在回；
+  停在那儿等批准、等额度的会话不算）就自己换：先跑一下新的 `--version`，跑不起来的不换；跑得起来就收好、起一份新的。登记（`serve.json`）留着，
+  连着的网关看到它断了就接上新的；和它一样旧的网关（收到 `renewed`）等客户端十秒没有动静就退出，客户端马上重连，连上的就是新的。
 - **助手**（`assistant.*`，同 Friday 的 AssistantRuntime / WorldBoard / Triage / TurnBrief，Friday 仓库 qt/docs/ASSISTANT.md）：在常驻那份里，
   默认关，设置里打开（`assistant.settings.update {enabled}`）。客户端的助手页看这台时看的就是它。
   - `assistant.say {text, attachments?, source?, once?}`：`once` 是这句的编号（最长 64 字节，每句各用各的），断线后不知道到没到的拿同一个编号再交一遍：
