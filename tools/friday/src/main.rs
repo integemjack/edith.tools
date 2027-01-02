@@ -41675,7 +41675,7 @@ mod pinhttp {
         Ok((Response { status, body }, seen()))
     }
 
-    /// 一条 WebSocket（ws:// 或 wss://，wss 同样按指纹认证书）：读写共用一条连接——读的时候短超时、放开锁，留空给别的线程写。
+    /// 一条 WebSocket（ws:// 或 wss://，wss 同样按指纹认证书）：读写共用一条连接——等消息时不占着，别的线程随时能写。
     /// 只收发文本帧（二进制的也当文本给）；对方的 ping 自动回 pong
     pub struct WebSocket {
         stream: Mutex<Box<dyn Stream>>,
@@ -41723,7 +41723,7 @@ mod pinhttp {
                 return Err(format!("{authority} 不肯升级成 WebSocket：{}", status.trim()));
             }
             let seen = verifier.as_ref().map(|verifier| verifier.seen.lock().unwrap().clone()).unwrap_or_default();
-            // 之后读的时候短超时：读不到就放开锁
+            // 之后等消息时短超时
             tcp.set_read_timeout(Some(Duration::from_millis(40))).ok();
             let leftover = raw[split + 4..].to_vec();
             Ok((
@@ -41829,8 +41829,25 @@ mod pinhttp {
                 if self.closed.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err("关了".into());
                 }
+                // 拿着锁时只收现成的，等的时候放开：以前拿着锁等，锁又不讲先后，读的放开马上又拿，
+                // 写的一直轮不上（Windows 上对方不说话就一条也发不出去，2027-01-02 电话都接不了就是这个）
                 let mut chunk = [0u8; 16384];
-                let read = self.stream.lock().unwrap().read(&mut chunk);
+                let read = {
+                    let mut stream = self.stream.lock().unwrap();
+                    self.tcp.set_nonblocking(true).ok();
+                    let read = stream.read(&mut chunk);
+                    self.tcp.set_nonblocking(false).ok();
+                    match read {
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            drop(stream);
+                            match self.tcp.peek(&mut [0]) {
+                                Ok(_) => continue,
+                                Err(error) => Err(error),
+                            }
+                        }
+                        read => read,
+                    }
+                };
                 match read {
                     Ok(0) => return Err("对方断了".into()),
                     Ok(count) => self.buffer.lock().unwrap().0.extend_from_slice(&chunk[..count]),
@@ -41851,6 +41868,41 @@ mod pinhttp {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// 一条消息也没来时也马上发得出去（等消息的别占着连接）
+        #[test]
+        fn sends_while_nobody_talks() {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+            let (sender, arrived) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    head.push(byte[0]);
+                }
+                stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n").unwrap();
+                // 每帧：头 2、掩码 4、内容 1
+                let mut frame = [0u8; 7];
+                while stream.read_exact(&mut frame).is_ok() && sender.send(frame[6] ^ frame[2]).is_ok() {}
+            });
+            let socket = std::sync::Arc::new(WebSocket::connect(&url, "", &[], "").unwrap().0);
+            let reading = socket.clone();
+            std::thread::spawn(move || while reading.next().is_ok() {});
+            let mut waits = Vec::new();
+            for number in 0..30u8 {
+                std::thread::sleep(Duration::from_millis(7));
+                let begun = std::time::Instant::now();
+                assert!(socket.send_text(&char::from(b'A' + number).to_string()));
+                assert_eq!(arrived.recv_timeout(Duration::from_secs(2)), Ok(b'A' + number), "发不出去");
+                waits.push(begun.elapsed());
+            }
+            waits.sort();
+            assert!(waits[15] < Duration::from_millis(15), "发得慢：{waits:?}");
+            socket.close();
+        }
 
         #[test]
         fn pins_and_chunks() {
@@ -46861,6 +46913,8 @@ mod calls {
         incoming: bool,
         connected: bool,
         reason: String,
+        /// 接了（对方也接了），在连
+        answered_at: Option<Instant>,
         connected_at: Option<Instant>,
         /// 响铃的定时（每次换状态加一：晚到的对不上就不理）
         ring: u64,
@@ -47367,6 +47421,10 @@ mod calls {
                     if self.in_call() && self.current.channel != channel {
                         return self.decline(channel, from, &request, "busy");
                     }
+                    // 上一通刚挂、收尾还排着：先走完，不然它把这一通的也清掉
+                    for event in engine.drain() {
+                        self.on_engine(engine, event);
+                    }
                     if !self.in_call() {
                         self.current = Current {
                             channel: channel.into(),
@@ -47522,6 +47580,7 @@ mod calls {
                     }
                     if state == call_engine::CONNECTING {
                         self.current.video = engine.is_video();
+                        self.current.answered_at = Some(Instant::now());
                     }
                     if state == call_engine::CONNECTED && !self.current.connected {
                         self.current.connected = true;
@@ -47594,11 +47653,11 @@ mod calls {
                 return;
             }
             self.stop_media();
-            if self.current.connected
-                && let Some(at) = self.current.connected_at
-            {
+            if let Some(at) = self.current.connected_at {
                 let seconds = at.elapsed().as_secs();
                 self.note(&format!("通话结束 · {} 分 {:02} 秒", seconds / 60, seconds % 60));
+            } else if let Some(at) = self.current.answered_at {
+                self.note(&format!("电话没接通：接了 {} 秒，声音没连上就断了", at.elapsed().as_secs()));
             }
             self.current = Current { ring: self.current.ring, ice: self.current.ice + 1, ..Current::default() };
         }

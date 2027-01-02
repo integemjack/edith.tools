@@ -10636,6 +10636,72 @@ fn fake_exchange() -> String {
     base
 }
 
+/// 挂了马上再打（假手机、真的 WebRTC）：接得通，记在同一个渠道上；没接通的也说一声。
+/// 要编通话内核：`cargo test --features calls -- --ignored phone_call`
+#[cfg(all(unix, feature = "calls"))]
+#[test]
+#[ignore]
+fn phone_call_again_at_once() {
+    let home = scratch("friday-phone-again");
+    let _voice = FakeVoice::install(&home, 0.0);
+    let mut rig = Rig::on(home.clone(), json!({}));
+    let base = fake_exchange();
+    rig.client.request(
+        "assistant.channels.add",
+        json!({ "kind": "schat", "name": "测试", "token": "test-token", "options": { "server": base, "calls": true },
+            "owners": [{ "senderID": "7", "chatKey": "user:7", "name": "小王" }] }),
+    );
+    let mut phone = Command::new(env!("CARGO_BIN_EXE_edith-friday"))
+        .args(["__call-phone", &format!("{}/ws", base.replace("http", "ws")), "user7"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut keys = phone.stdin.take().unwrap();
+    let mut told = BufReader::new(phone.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str::<Value>(&line).ok());
+    assert!(told.any(|event| event["event"] == "ready"));
+    std::thread::sleep(Duration::from_secs(1));
+    let mut say = |line: Value| writeln!(keys, "{line}").unwrap();
+    for round in 0..6 {
+        say(json!({ "cmd": "call", "to": 9, "video": round % 2 == 1 }));
+        // 接通（4）；5 = 结束了：第一次之后，先来的那个是上一通的
+        let mut states = Vec::new();
+        while states.last() != Some(&4) {
+            states.extend(told.next().unwrap()["state"].as_i64());
+        }
+        assert_eq!(states.iter().filter(|state| **state == 5).count(), usize::from(round > 0), "{round}：{states:?}");
+        say(json!({ "cmd": "hangup" }));
+    }
+    // 对方接了、没连上就挂了的
+    let request = "11111111-2222-4333-8444-555555555555";
+    std::thread::sleep(Duration::from_secs(1));
+    say(json!({ "cmd": "raw", "e": "p2p_request", "d": { "toUserId": 9, "requestId": request, "callType": "audio" } }));
+    assert!(told.any(|event| event["e"] == "p2p_response" && event["d"]["requestId"] == request && event["d"]["accepted"] == true));
+    say(
+        json!({ "cmd": "raw", "e": "p2p_signaling", "d": { "toUserId": 9, "targetUserId": 9, "requestId": request, "type": "hangup", "payload": "" } }),
+    );
+    let notes = || -> Vec<(String, String)> {
+        let journal = home.join("friday").join("assistant").join("journal");
+        std::fs::read_dir(journal)
+            .unwrap()
+            .flat_map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap().lines().map(str::to_string).collect::<Vec<_>>())
+            .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+            .filter(|entry| entry["source"].as_str().is_some_and(|source| source.starts_with("call:")))
+            .map(|entry| (entry["source"].as_str().unwrap().into(), entry["text"].as_str().unwrap().into()))
+            .collect()
+    };
+    assert!(wait_until(10, || notes().iter().any(|(_, text)| text.starts_with("电话没接通"))));
+    let notes = notes();
+    assert!(notes.iter().all(|(source, _)| source == "call:schat"), "{notes:?}");
+    assert_eq!(notes.iter().filter(|(_, text)| text.starts_with("小王 打来")).count(), 7, "{notes:?}");
+    assert_eq!(notes.iter().filter(|(_, text)| text.starts_with("通话结束")).count(), 6, "{notes:?}");
+    drop(keys);
+    let _ = phone.wait();
+}
+
 /// 打电话跟助手说话（假手机、真的 WebRTC）：你说话它照念，不压低；说完了、新的回答来了才换过去，中间不空着；「停」当场停。
 /// 要编通话内核、实时放十几秒：`cargo test --features calls -- --ignored phone_call`
 #[cfg(all(unix, feature = "calls"))]

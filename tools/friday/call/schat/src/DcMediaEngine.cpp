@@ -182,10 +182,11 @@ bool DcMediaEngine::start(bool video, bool asCaller) {
         if (uselessLocalCandidate(cand)) return;
         if (onLocalCandidate) onLocalCandidate(cand);
     });
-    m_pc->onStateChange([this](rtc::PeerConnection::State s) {
+    // By value: this connection's late events must keep reporting to the call it was started for.
+    m_pc->onStateChange([connected = onConnected, closed = onClosed](rtc::PeerConnection::State s) {
         using St = rtc::PeerConnection::State;
-        if (s == St::Connected) { if (onConnected) onConnected(); }
-        else if (s == St::Failed || s == St::Closed) { if (onClosed) onClosed(); }
+        if (s == St::Connected) { if (connected) connected(); }
+        else if (s == St::Failed || s == St::Closed) { if (closed) closed(); }
     });
     // Callee path: the reciprocal tracks show up here after setRemoteDescription(offer).
     // Member track assignments go under the feeder's mutex (see stop() for why).

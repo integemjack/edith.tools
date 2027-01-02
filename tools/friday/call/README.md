@@ -7,6 +7,7 @@
   `include/schat/{DcMediaEngine,P2PCall,IceServer}.h`、`src/{DcMediaEngine,P2PCall}.cpp`。经 Friday 仓库 `qt/vendor/schat-call` 改过的版本（都标了「Friday 版」）：
   视频的 90 kHz 时间戳按真实时间算；`setVideoEncoding(码率, 帧率, 线程数)`；编码器用 `SEncParamExt` 初始化、多线程按条带并行编；
   视频轨道加了 `RtcpNackResponder`（丢包重传）和 `PacingHandler`（匀着发）。不用 Qt。
+  这里又改了一处（Friday 那份还没有）：媒体引擎的接通 / 断开按是哪一通的算（`startMedia`、`m_round`），上一通晚到的「断了」不会把刚打来的挂掉。
 - `include/FridayCall.h`、`src/FridayCall.cpp`：C 接口（同 Friday 仓库 `Friday/Vendor/FridayCall`），edith-friday 的 `call_engine` 模块经 FFI 调。
   这里多了几个：`friday_text_create_labeled`（认别的 label 的通道：远程工作通道 `friday-work`）、`friday_text_send_binary`（二进制消息：工作通道的分片）、
   `friday_text_buffered`（通道上积着多少没发出去）；同一个连接上的别的通道（客户端设备的 `friday-serial:` / `friday-tcp:`）：`friday_text_accept_extra`、

@@ -118,6 +118,7 @@ private:
     void setState(CallState s);
     void reset();
     void wireMedia();
+    void startMedia();          // start the engine, its lifecycle events marked with this round
     void handleMediaClosed();   // engine reported the connection closed/failed
 
     P2PSignalSink* m_sink;
@@ -127,6 +128,7 @@ private:
     int m_peerId = 0;
     bool m_video = false;
     bool m_caller = false;
+    unsigned m_round = 0;       // bumped per media start and per teardown: late events don't match
     std::string m_requestId;
 };
 

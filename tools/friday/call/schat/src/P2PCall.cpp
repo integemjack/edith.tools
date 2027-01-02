@@ -12,13 +12,24 @@ void P2PCallManager::wireMedia() {
     m_media->onLocalCandidate = [this](const std::string& cand) {
         if (m_peerId) m_sink->sendSignaling(m_peerId, m_requestId, "ice", "", cand);
     };
+}
+
+void P2PCallManager::startMedia() {
+    // The engine reports Closed from a worker after stop() has returned; by then the next call
+    // may already be up, and an unmarked event would hang that one up (redial right after hangup).
+    const unsigned round = ++m_round;
     // Lifecycle callbacks hop through `post` (when set) — they arrive on engine worker
     // threads and mutate the state machine / tear the engine down (see P2PCall.h).
     auto dispatch = [this](std::function<void()> fn) {
         if (post) post(std::move(fn)); else fn();
     };
-    m_media->onConnected = [this, dispatch]() { dispatch([this]() { setState(CallState::Connected); }); };
-    m_media->onClosed    = [this, dispatch]() { dispatch([this]() { handleMediaClosed(); }); };
+    m_media->onConnected = [this, dispatch, round]() {
+        dispatch([this, round]() { if (round == m_round) setState(CallState::Connected); });
+    };
+    m_media->onClosed = [this, dispatch, round]() {
+        dispatch([this, round]() { if (round == m_round) handleMediaClosed(); });
+    };
+    m_media->start(m_video, m_caller);
 }
 
 void P2PCallManager::handleMediaClosed() {
@@ -38,6 +49,7 @@ void P2PCallManager::setState(CallState s) {
 }
 
 void P2PCallManager::reset() {
+    ++m_round;
     if (m_media) m_media->stop();
     m_peerId = 0;
     m_video = false;
@@ -61,7 +73,7 @@ void P2PCallManager::acceptCall() {
     if (m_state != CallState::Incoming) return;
     setState(CallState::Connecting);
     m_sink->sendResponse(m_peerId, m_requestId, true, "");
-    if (m_media) m_media->start(m_video, /*asCaller=*/false);
+    if (m_media) startMedia();
     else setState(CallState::Connected);   // signaling-only: treat accept as established
 }
 
@@ -119,7 +131,7 @@ void P2PCallManager::onResponse(int fromUserId, const std::string& requestId, bo
         // Callee has accepted — now the caller creates the offer (callee already started its
         // PeerConnection in acceptCall, so it's ready to receive it). Connected arrives via
         // the engine's onConnected after the answer.
-        if (m_media) m_media->start(m_video, /*asCaller=*/true);
+        if (m_media) startMedia();
         else setState(CallState::Connected);   // signaling-only
     } else {
         // 先把原因交出去,再收窗 —— 收完窗状态已是 Idle,那时再说就没有承载它的界面了。

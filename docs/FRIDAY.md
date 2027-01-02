@@ -430,8 +430,8 @@ Friday 客户端 ──SSH──▶ edith-friday --attach（一条连接一个�
     再对账——收下的和助手页上的不一样就 editMessage 改成一样，改不了把缺的另发。开不成流的、别的聊天工具整条发。用工具前后说的两段中间空一行。
   - **通话**（同 Friday 的 AssistantCalls / AssistantTextSession，Friday 仓库 qt/docs/ASSISTANT.md §8；`calls` 特性，见下面「通话内核」）：SChat 渠道
     （`options.calls`，默认开）连上后 `setCallSettings` 声明能打电话，另开一条通话连接（`ws(s)://服务器/ws`，子协议 `schat-ws.v1`，hello 带机器人 token，
-    回 self ack 才算连上，渠道列表的 `callsReady`；每 25 秒 ping，断了 3 秒起翻倍重连），`p2p_*` 信令原样进出。只接主人打来的（设置「接电话」`answerCalls`，
-    默认开；还要装着本地语音），先拿服务器给的 TURN（`getIceServers`）再自动接；别人打来的回 `user_rejected`，在别的渠道通话时 `busy`，两边同时打按 `p2p_glare` 让。
+    回 self ack 才算连上，渠道列表的 `callsReady`；每 25 秒 ping，断了 3 秒起翻倍重连），`p2p_*` 信令原样进出。等消息时不占着连接，别的线程随时能写（拿着锁等会让 Windows 上没有来消息时一条也发不出去）。只接主人打来的（设置「接电话」`answerCalls`，
+    默认开；还要装着本地语音），先拿服务器给的 TURN（`getIceServers`）再自动接；接了却没连上的记一条「电话没接通」；挂了马上再打也接得住（上一通晚到的「断了」只算上一通的）；别人打来的回 `user_rejected`，在别的渠道通话时 `busy`，两边同时打按 `p2p_glare` 让。
     接通后先应一声，之后就是实时语音那一路接过来：对方的声音换成 16 kHz 交给听写，说完的话交给助手（来源 `call:<渠道>`，口语、短），回复边写边念、
     48 kHz 每 20 毫秒一帧送进通话（用户说话时照念，说完了、新的回答来了才在停顿处换过去，中间不空着；还没出声的等他说完），`post_detail` 的长内容发到那个聊天里；视频通话时助手的画面是一个跟着音量起伏的光环
     （360×640）。挂断记通话时长。助手的 `call_user` 打给最近跟它说话的主人（按设置「主动打电话」`callPolicy`：never / asked / important——没人让打的一刻钟最多一次；
