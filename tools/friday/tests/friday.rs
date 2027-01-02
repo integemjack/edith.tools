@@ -2838,11 +2838,16 @@ fn updates_and_hands_over_by_itself() {
         nth += 1;
         let fresh = bin.join(format!("新的{nth}"));
         if what.is_empty() {
-            let _ = std::fs::copy(env!("CARGO_BIN_EXE_edith-friday"), &fresh).unwrap();
+            // 不自己写：写着的那一刻别的测试起的进程也拿着它，Linux 上就跑不了
+            if cfg!(unix) {
+                assert!(Command::new("cp").arg(env!("CARGO_BIN_EXE_edith-friday")).arg(&fresh).status().unwrap().success());
+            } else {
+                let _ = std::fs::copy(env!("CARGO_BIN_EXE_edith-friday"), &fresh).unwrap();
+            }
         } else {
             std::fs::write(&fresh, what).unwrap()
         }
-        let file = std::fs::File::options().write(true).open(&fresh).unwrap();
+        let file = std::fs::File::options().read(true).write(cfg!(windows)).open(&fresh).unwrap();
         file.set_modified(std::time::SystemTime::now() + Duration::from_secs(10 * nth)).unwrap();
         drop(file);
         if program.exists() {
