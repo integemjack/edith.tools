@@ -6638,7 +6638,9 @@ impl Rig {
         let brain = FakeBrain::new();
         register(&home, &brain, &work);
         let (base, log, updates) = fake_chat();
+        let shapes = home.join("shapes");
         let env = [
+            ("EDITH_FRIDAY_SHAPES", shapes.to_str().unwrap()),
             ("EDITH_FRIDAY_HUB_IDLE", "60"),
             ("EDITH_FRIDAY_TELEGRAM_API", base.as_str()),
             ("EDITH_FRIDAY_CHANNEL_POLL", "1"),
@@ -10806,16 +10808,9 @@ fn phone_call_again_at_once() {
     let _ = phone.wait();
 }
 
-/// 打电话跟助手说话（假手机、真的 WebRTC）：你说话它照念，不压低；说完了、新的回答来了才换过去，中间不空着；「停」当场停。
-/// 要编通话内核、实时放十几秒：`cargo test --features calls -- --ignored phone_call`
+/// 假手机打给助手，接通了。raw：听到的存在哪
 #[cfg(all(unix, feature = "calls"))]
-#[test]
-#[ignore]
-fn phone_call_goes_on_until_the_new_answer() {
-    let home = scratch("friday-phone-call");
-    let voice = FakeVoice::install(&home, 0.0);
-    let raw = home.join("heard.raw");
-    let mut rig = Rig::on(home, json!({}));
+fn phone_call(rig: &mut Rig, video: bool, raw: &Path) -> (std::process::ChildStdin, std::process::Child) {
     let base = fake_exchange();
     rig.client.request(
         "assistant.channels.add",
@@ -10824,7 +10819,7 @@ fn phone_call_goes_on_until_the_new_answer() {
     );
     let mut phone = Command::new(env!("CARGO_BIN_EXE_edith-friday"))
         .args(["__call-phone", &format!("{}/ws", base.replace("http", "ws")), "user7"])
-        .env("EDITH_FRIDAY_PHONE_RAW", &raw)
+        .env("EDITH_FRIDAY_PHONE_RAW", raw)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -10850,8 +10845,24 @@ fn phone_call_goes_on_until_the_new_answer() {
     };
     until("假手机连上", &|event| event["event"] == "ready");
     std::thread::sleep(Duration::from_secs(1));
-    writeln!(keys, "{}", json!({ "cmd": "call", "to": 9 })).unwrap();
+    writeln!(keys, "{}", json!({ "cmd": "call", "to": 9, "video": video })).unwrap();
     until("接通", &|event| event["event"] == "state" && event["state"] == 4);
+    // 剩下的没人看，也得有人收着
+    std::thread::spawn(move || told.iter().for_each(drop));
+    (keys, phone)
+}
+
+/// 打电话跟助手说话（假手机、真的 WebRTC）：你说话它照念，不压低；说完了、新的回答来了才换过去，中间不空着；「停」当场停。
+/// 要编通话内核、实时放十几秒：`cargo test --features calls -- --ignored phone_call`
+#[cfg(all(unix, feature = "calls"))]
+#[test]
+#[ignore]
+fn phone_call_goes_on_until_the_new_answer() {
+    let home = scratch("friday-phone-call");
+    let voice = FakeVoice::install(&home, 0.0);
+    let raw = home.join("heard.raw");
+    let mut rig = Rig::on(home, json!({}));
+    let (keys, mut phone) = phone_call(&mut rig, false, &raw);
     let heard = || -> Vec<i16> {
         std::fs::read(&raw).unwrap_or_default().as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair)).collect()
     };
@@ -10900,6 +10911,98 @@ fn phone_call_goes_on_until_the_new_answer() {
     let stopped = heard().len();
     pause(1.0);
     assert!(pitches(&heard()[stopped..], 48000).iter().all(|pitch| *pitch == 0), "叫停了还在响");
+    drop(keys);
+    let _ = phone.wait();
+}
+
+/// 视频电话里助手的样子（假手机、真的 WebRTC，解出来的画面）：在说、在听、在想、用工具、等额度、没成各是各的。
+/// 画面存在 `EDITH_FRIDAY_PICTURES` 里可以看。要编通话内核、实时放十几秒：`cargo test --features calls -- --ignored phone_call`
+#[cfg(all(unix, feature = "calls"))]
+#[test]
+#[ignore]
+fn phone_call_shows_what_it_is_doing() {
+    const WIDTH: usize = 480;
+    const HEIGHT: usize = 848;
+    let home = scratch("friday-phone-face");
+    let voice = FakeVoice::install(&home, 0.0);
+    let kept = std::env::var_os("EDITH_FRIDAY_PICTURES").map_or(home.join("pictures"), PathBuf::from);
+    std::fs::create_dir_all(&kept).unwrap();
+    let (raw, shapes) = (home.join("heard.raw"), home.join("shapes"));
+    let mut rig = Rig::on(home, json!({}));
+    let (mut keys, mut phone) = phone_call(&mut rig, true, &raw);
+    let pause = |seconds: f64| std::thread::sleep(Duration::from_secs_f64(seconds));
+    // 环占了框住它的那块多少、平均偏蓝偏红多少
+    let mut look = |name: &str| -> [f32; 3] {
+        let path = kept.join(format!("{name}.yuv"));
+        let _ = std::fs::remove_file(&path);
+        writeln!(keys, "{}", json!({ "cmd": "picture", "path": path })).unwrap();
+        assert!(wait_until(5, || path.is_file()));
+        let picture = std::fs::read(&path).unwrap();
+        assert_eq!(picture.len(), WIDTH * HEIGHT * 3 / 2, "{name}");
+        let on: Vec<(usize, usize)> = (0..HEIGHT / 2)
+            .flat_map(|y| (0..WIDTH / 2).map(move |x| (x, y)))
+            .filter(|(x, y)| picture[y * 2 * WIDTH + x * 2] > 50)
+            .collect();
+        assert!(on.len() > 1000, "{name} 里没有环");
+        let span = |of: fn(&(usize, usize)) -> usize| on.iter().map(of).max().unwrap() - on.iter().map(of).min().unwrap() + 1;
+        let mean = |plane: usize| {
+            let start = WIDTH * HEIGHT + plane * WIDTH * HEIGHT / 4;
+            on.iter().map(|(x, y)| picture[start + y * WIDTH / 2 + x] as f32).sum::<f32>() / on.len() as f32
+        };
+        let look = [on.len() as f32 / (span(|at| at.0) * span(|at| at.1)) as f32, mean(0), mean(1)];
+        println!("{name}：{look:?}");
+        look
+    };
+    pause(3.5);
+    let idle = look("闲着");
+    voice.hears("speech_start", "");
+    pause(1.5);
+    look("在听");
+    voice.hears("final", "查查今天的新闻");
+    rig.take_turn("t1");
+    pause(1.5);
+    look("在想");
+    rig.push("t1", "tool", json!({ "id": "c1", "name": "web_search", "arguments": { "query": "新闻" } }));
+    pause(2.0);
+    let search = look("在搜");
+    rig.push("t1", "result", json!({ "id": "c1", "name": "web_search", "ok": true, "text": "三条" }));
+    rig.push("t1", "notice", json!({ "text": "额度用完了，等到 10:00", "quota": { "kind": "usage", "resumeAt": "2099-12-28T02:00:05Z" } }));
+    pause(2.0);
+    let wait = look("等额度");
+    rig.push(
+        "t1",
+        "text",
+        json!({ "text": "今天有三条新闻，第一条说的是天气，第二条说的是交通，第三条说的是明天放假的事，要细看哪一条告诉我。" }),
+    );
+    pause(2.0);
+    let say = look("在说");
+    rig.push("t1", "done", json!({}));
+    pause(7.0);
+    look("说完了");
+    voice.hears("speech_start", "");
+    pause(0.8);
+    voice.hears("final", "再说一遍");
+    rig.take_turn("t2");
+    rig.push("t2", "done", json!({ "error": "模型服务断了" }));
+    pause(1.5);
+    let fail = look("没成");
+    pause(3.5);
+    let again = look("又闲着");
+    let told = std::fs::read_to_string(shapes).unwrap();
+    println!("{told}");
+    // 按这个次序来过；中间先应一声、换气时露一下别的都算
+    let mut told = told.lines().filter_map(|line| line.split(' ').next());
+    for shape in ["Say", "Home", "Hear", "Think", "Search", "Wait", "Say", "Home", "Hear", "Think", "Fail", "Home"] {
+        assert!(told.any(|one| one == shape), "没有按次序变成 {shape}");
+    }
+    // 黄的：等着；红的：没成；别的还是那一圈颜色
+    for calm in [idle, search, say, again] {
+        assert!(calm[1] > 130.0, "{calm:?}");
+    }
+    assert!(wait[1] < 95.0 && wait[2] > 145.0, "{wait:?}");
+    assert!(fail[2] > 165.0 && fail[1] > wait[1], "{fail:?}");
+    // 在搜的那个细得多
+    assert!(search[0] < say[0] * 0.75, "{search:?} {say:?}");
     drop(keys);
     let _ = phone.wait();
 }

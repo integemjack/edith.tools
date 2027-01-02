@@ -30,6 +30,7 @@ mod claims;
 mod codes;
 #[cfg(windows)]
 mod desktop;
+mod face;
 #[cfg(windows)]
 mod kids;
 mod pages;
@@ -27808,6 +27809,7 @@ mod voice {
     use base64::Engine;
     use serde_json::{Value, json};
 
+    use crate::face::Shape;
     use crate::wsclient::{self, Message};
 
     /// 这一路的声音从哪来、念到哪去
@@ -28242,6 +28244,8 @@ mod voice {
         /// 按住说话时攒着、还没交出去的
         pending: String,
         error: String,
+        /// 上一轮没成，什么时候
+        failed: Option<Instant>,
         held: bool,
         playing: bool,
         /// 正在念这一轮（大脑开始回话到念完）
@@ -28640,6 +28644,7 @@ mod voice {
             caption: String::new(),
             pending: String::new(),
             error: String::new(),
+            failed: None,
             held: false,
             playing: false,
             speaking: false,
@@ -29727,6 +29732,7 @@ mod voice {
             if let Err(error) = outcome {
                 with(generation, |voice| {
                     voice.error = error;
+                    voice.failed = Some(Instant::now());
                     voice.state = "listening".into();
                     voice.speaking = false;
                     (voice.turn, voice.idle, voice.asking) = (None, None, false);
@@ -29906,6 +29912,7 @@ mod voice {
                     step_over(voice);
                     if let Some(error) = data["error"].as_str().filter(|error| !error.is_empty()) {
                         voice.error = error.to_string();
+                        voice.failed = Some(Instant::now());
                     }
                     if mute {
                         voice.speaking = false;
@@ -30077,6 +30084,20 @@ mod voice {
             let bytes: Vec<u8> = pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
             writer.binary(&bytes);
         }
+    }
+
+    /// 视频电话里的样子，语音这头知道的：在说、在听、等你点头、刚没成；再加交出去了、助手那头还没动
+    pub fn call_shape() -> (Option<Shape>, bool) {
+        let voice = VOICE.lock().unwrap();
+        let Some(voice) = voice.as_ref().filter(|voice| matches!(voice.sink, Sink::Call(_))) else { return (None, false) };
+        let shown = match () {
+            _ if voice.playing => Some(Shape::Say),
+            _ if voice.hearing => Some(Shape::Hear),
+            _ if voice.wished().is_some() => Some(Shape::Wait),
+            _ if voice.failed.is_some_and(|at| at.elapsed() < Duration::from_secs(3)) => Some(Shape::Fail),
+            _ => None,
+        };
+        (shown, voice.turn.is_some())
     }
 
     /// 通话里念的放没放完
@@ -34281,6 +34302,7 @@ mod assistant {
     //! - 会话做到一半停下来问用户（大脑的 question 事件）：同样一张卡片（data.question 带 call），在哪答都行，经 questions.answer 交回去。
 
     use crate::claims::{Facts, Given, Sieve};
+    use crate::face::Shape;
     use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
     use std::path::{Path, PathBuf};
     use std::sync::{LazyLock, Mutex};
@@ -40569,6 +40591,23 @@ mod assistant {
         state
     }
 
+    /// 视频电话里的样子：在回话时看用着什么工具、是不是停下来等着；自己说完了看派出去的还有没有在干的。都没有是 None
+    pub fn shape() -> Option<Shape> {
+        let turning = |session: String| crate::TURNS.lock().unwrap().iter().any(|(_, id)| *id == session);
+        if MENDING.lock().unwrap().is_some() || session_id().is_some_and(turning) {
+            if RESTS.lock().unwrap().is_some() {
+                return Some(Shape::Wait);
+            }
+            let reply = REPLY.lock().unwrap();
+            return Some(reply.doing.as_ref().map_or(Shape::Think, |doing| crate::face::of_tool(text(doing, "name"))));
+        }
+        let helpers = HELPERS.lock().unwrap();
+        let leads = |id: &String| helpers.values().any(|one| one["parent"] == *id);
+        let mut left = helpers.iter().filter(|(id, _)| !leads(id)).map(|(_, one)| one).peekable();
+        left.peek()?;
+        Some(if left.all(|one| one["rests"].is_object()) { Shape::Wait } else { Shape::Team })
+    }
+
     fn update_config(changes: &Map<String, Value>) -> Value {
         let path = dir().join("settings.json");
         let mut saved = crate::read_json_file(&path).as_object().cloned().unwrap_or_default();
@@ -46611,7 +46650,7 @@ mod calls {
     //!   打：助手的 call_user 打给最近跟它说话的主人（设置「主动打电话」、免打扰在助手那边判断）；30 秒没人接发 request_cancel。
     //! - 内核：call_engine（Opus 48 kHz + H.264），一条「通话」线程管状态机（内核的回调都在这条线程上调出来，信令、TURN 的结果也排到这里）；
     //!   接通后一条 20 毫秒的节拍线程：对方的声音换成 16 kHz 交给实时语音（voice：对着助手会话，来源 call:<渠道>），要念的 48 kHz 一帧一帧
-    //!   送进内核（没有就送静音，用户开口时压低）；视频通话时助手的画面是一个随念的音量起伏的光环（360×640，约 16 帧）。
+    //!   送进内核（没有就送静音，用户开口时压低）；视频通话时助手的画面是界面上那个立体的环，按它在干什么换姿势（face.rs，480×848，25 帧）。
     //!   post_detail 的长内容发到那个聊天里。
     //! - P2P 文字（callType text）：同一道闸；接了先拿 TURN、建一条只有 DataChannel 的连接，再回 accepted，手机出 offer 这边 answer；
     //!   通道上一帧一条 JSON（iOS / 安卓的 P2PDataMessage），文字交给助手（来源 p2ptext:<渠道>），回复转纯文本发回通道（没开时攒着，
@@ -46624,7 +46663,7 @@ mod calls {
     //! 没打开 calls 特性编的：渠道不声明能打电话，这些都不做。
 
     use std::collections::{HashMap, HashSet, VecDeque};
-    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Condvar, LazyLock, Mutex};
     use std::time::{Duration, Instant};
@@ -46632,6 +46671,7 @@ mod calls {
     use serde_json::{Value, json};
 
     use crate::call_engine::{self, Event, TextEvent};
+    use crate::face::Shape;
 
     const RING_SECONDS: u64 = 30;
     /// 20 毫秒 @ 48 kHz
@@ -47232,57 +47272,59 @@ mod calls {
         (frame.iter().map(|&sample| (sample as f32) * (sample as f32)).sum::<f32>() / frame.len() as f32).sqrt() / 32768.0
     }
 
-    /// 视频通话时助手的画面：深色底上一圈光环，念的时候跟着音量变大变亮（I420，360×640）
-    pub fn halo(level: f32, phase: f32, out: &mut Vec<u8>) {
-        const W: usize = 360;
-        const H: usize = 640;
-        out.clear();
-        out.resize(W * H, 24);
-        out.resize(W * H * 3 / 2, 128);
-        let (cx, cy) = (W as f32 / 2.0, H as f32 / 2.0);
-        let radius = 90.0 + 4.0 * (phase * 1.3).sin() + level.min(1.0) * 70.0;
-        let width = 10.0 + level.min(1.0) * 10.0;
-        let reach = (radius + width + 2.0) as usize;
-        let (x0, x1) = ((cx as usize).saturating_sub(reach), (cx as usize + reach).min(W));
-        let (y0, y1) = ((cy as usize).saturating_sub(reach), (cy as usize + reach).min(H));
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let distance = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
-                let strength = (1.0 - ((distance - radius).abs() / width)).clamp(0.0, 1.0);
-                if strength > 0.0 {
-                    out[y * W + x] = (24.0 + strength * (180.0 + level.min(1.0) * 50.0)) as u8;
-                    if x % 2 == 0 && y % 2 == 0 {
-                        let index = (y / 2) * (W / 2) + x / 2;
-                        out[W * H + index] = (128.0 + strength * 50.0) as u8;
-                        out[W * H + W * H / 4 + index] = (128.0 - strength * 30.0) as u8;
-                    }
-                }
+    /// 对方这会儿多大声（0–1 的小数按位存着）：画面里的环跟着跳
+    static THEIRS: AtomicU32 = AtomicU32::new(0);
+
+    /// 视频通话时助手的样子：在说、在听、等你点头、没成先看语音那头，别的看助手在干什么，都没有就是闲着
+    fn shape() -> Shape {
+        let (shown, asked) = crate::voice::call_shape();
+        shown.or_else(crate::assistant::shape).unwrap_or(if asked { Shape::Think } else { Shape::Home })
+    }
+
+    /// 视频通话时助手的画面（face.rs），自己一条线程：画得慢也不耽误声音。一秒 25 帧；慢的机器少画几帧、画粗一点，最多占一个核的三分之一
+    fn paint(engine: &'static call_engine::Call, stop: Arc<AtomicBool>) {
+        let start = Instant::now();
+        let mut face = crate::face::Face::new();
+        let mut picture = Vec::new();
+        let mut cost = Duration::ZERO;
+        // 测试用：换过哪些样子、那时画一帧要多久，一行一个写进这个文件
+        let mut told = std::env::var_os("EDITH_FRIDAY_SHAPES").and_then(|path| std::fs::File::create(path).ok());
+        let mut before = None;
+        while !stop.load(Ordering::Relaxed) {
+            let begun = Instant::now();
+            let shape = shape();
+            if let Some(told) = told.as_mut().filter(|_| before != Some(shape)) {
+                let _ = std::io::Write::write_all(told, format!("{shape:?} {cost:?}\n").as_bytes());
+                before = Some(shape);
             }
+            let loud = match shape {
+                Shape::Hear => f32::from_bits(THEIRS.load(Ordering::Relaxed)),
+                _ => PLAYBACK.lock().unwrap().level,
+            };
+            face.draw(shape, start.elapsed().as_secs_f32(), loud, &mut picture);
+            engine.feed_frame(&picture, crate::face::WIDTH as i32, crate::face::HEIGHT as i32);
+            cost = (cost * 7 + begun.elapsed()) / 8;
+            if cost > Duration::from_millis(25) {
+                face.rough();
+            }
+            std::thread::sleep(Duration::from_millis(40).max(cost * 3).saturating_sub(begun.elapsed()));
         }
     }
 
-    /// 接通后的节拍：每 20 毫秒送一帧念的（没有就静音）、取走对方的声音交给听写；视频通话时约 16 帧画一张光环
-    fn pace(engine: &'static call_engine::Call, stop: Arc<AtomicBool>, video: bool) {
+    /// 接通后的节拍：每 20 毫秒送一帧念的（没有就静音）、取走对方的声音交给听写
+    fn pace(engine: &'static call_engine::Call, stop: Arc<AtomicBool>) {
         let start = Instant::now();
         let mut sent = 0u64;
         let mut playing = false;
         let mut last = None::<Instant>;
-        let mut picture = Vec::new();
         while !stop.load(Ordering::Relaxed) {
             let due = (start.elapsed().as_millis() / 20) as u64;
             let mut count = 0;
             while sent < due && count < 10 {
-                let (frame, level) = {
-                    let mut playback = PLAYBACK.lock().unwrap();
-                    (playback.frame(), playback.level)
-                };
+                let frame = PLAYBACK.lock().unwrap().frame();
                 engine.feed(&frame);
                 sent += 1;
                 count += 1;
-                if video && sent.is_multiple_of(3) {
-                    halo(level, start.elapsed().as_secs_f32(), &mut picture);
-                    engine.feed_frame(&picture, 360, 640);
-                }
             }
             if sent < due {
                 sent = due;
@@ -47300,6 +47342,7 @@ mod calls {
                 crate::voice::call_playing(playing);
             }
             let heard = std::mem::take(&mut *HEARD.lock().unwrap());
+            THEIRS.store((rms(&heard) * 4.0).to_bits(), Ordering::Relaxed);
             if !heard.is_empty() {
                 crate::voice::feed_call(&downsample(&heard));
             }
@@ -47784,11 +47827,15 @@ mod calls {
             CAMERA.lock().unwrap().take();
             *VIDEO_CHANNEL.lock().unwrap() = if video { self.current.channel.clone() } else { String::new() };
             if video {
-                engine.set_video_encoding(600_000, 16.0, 1);
+                engine.set_video_encoding(800_000, 25.0, 1);
             }
             let stop = Arc::new(AtomicBool::new(false));
             self.media = Some(stop.clone());
-            std::thread::spawn(move || pace(engine, stop, video));
+            if video {
+                let stop = stop.clone();
+                std::thread::spawn(move || paint(engine, stop));
+            }
+            std::thread::spawn(move || pace(engine, stop));
         }
 
         fn stop_media(&mut self) {
@@ -48597,11 +48644,10 @@ mod calls {
             assert_eq!(socket_url("https://chat.example.com:8443/"), "wss://chat.example.com:8443/ws");
             assert_eq!(socket_url("http://127.0.0.1:9000"), "ws://127.0.0.1:9000/ws");
             assert_eq!(downsample(&[3, 3, 3, 30, 0, 0, 7]), vec![3, 10]);
+            let (wide, tall) = (crate::face::WIDTH, crate::face::HEIGHT);
             let mut picture = Vec::new();
-            halo(0.5, 0.0, &mut picture);
-            assert_eq!(picture.len(), 360 * 640 * 3 / 2);
-            assert!(picture[320 * 360 + 180] == 24 && picture.iter().take(360 * 640).any(|&luma| luma > 150));
-            let png = png_from_i420(&picture, 360, 640).unwrap();
+            crate::face::Face::new().draw(Shape::Home, 0.0, 0.0, &mut picture);
+            let png = png_from_i420(&picture, wide, tall).unwrap();
             assert!(png.starts_with(b"\x89PNG") && png.len() > 100);
             // 分帧：小的一条文本帧；大的切片，拼回来一样；重复片是协议错
             assert_eq!(work_encode(b"{}", 1), vec![(false, b"{}".to_vec())]);
@@ -48629,6 +48675,7 @@ mod call_phone {
     //! 测试用的假手机（`edith-friday __call-phone <ws 地址> <用户 token>`，不在 --help 里）：另一部通话内核，经 SChat 的 /ws 以用户身份连上，
     //! 打给机器人 / 接机器人打来的、开 P2P 文字，媒体真的走本机的 WebRTC。标准输入一行一个命令，标准输出一行一个事件（都是 JSON）：
     //! - 命令：{"cmd":"call","to":机器人 id,"video":false}、{"cmd":"talk","seconds":1.2,"freq":220}（送这个音高的声音，默认 220 Hz）、{"cmd":"hangup"}、
+    //!   {"cmd":"picture","path":"…"}（把这会儿看到的画面原样存下来，I420）、
     //!   {"cmd":"text","to":机器人 id}（开 P2P 文字）、{"cmd":"say","text":"…"}（通道上发一条）、{"cmd":"raw","e":"p2p_request","d":{…}}、{"cmd":"quit"}、
     //!   {"cmd":"work","to":机器人 id}（开远程工作通道）、{"cmd":"work-send","message":{…}}（通道上发一条 JSON-RPC，大的分片）、{"cmd":"work-hangup"}、
     //!   {"cmd":"extra-open","label":"friday-serial:1"}（同一个连接上建一条客户端设备的专用通道）、{"cmd":"extra-send","label":…,"text":"…"}
@@ -48714,9 +48761,10 @@ mod call_phone {
         let loud = Arc::new(AtomicUsize::new(0));
         let pictures = Arc::new(AtomicUsize::new(0));
         let size = Arc::new(Mutex::new((0, 0)));
+        let shown = Arc::new(Mutex::new(Vec::new()));
         let engine = {
             let sender = Mutex::new(sender.clone());
-            let (loud, pictures, size) = (loud.clone(), pictures.clone(), size.clone());
+            let (loud, pictures, size, shown) = (loud.clone(), pictures.clone(), size.clone(), shown.clone());
             // EDITH_FRIDAY_PHONE_RAW：听到的原样接着写进这个文件（48 kHz 16 位小端）
             let raw = std::env::var_os("EDITH_FRIDAY_PHONE_RAW").and_then(|path| std::fs::File::create(path).ok()).map(Mutex::new);
             call_engine::Call::with_video(
@@ -48730,9 +48778,10 @@ mod call_phone {
                         let _ = raw.lock().unwrap().write_all(&bytes);
                     }
                 },
-                move |_, width, height| {
+                move |picture, width, height| {
                     pictures.fetch_add(1, Ordering::Relaxed);
                     *size.lock().unwrap() = (width, height);
+                    *shown.lock().unwrap() = picture.to_vec();
                 },
             )
         };
@@ -48818,6 +48867,11 @@ mod call_phone {
                         talking.store((command["seconds"].as_f64().unwrap_or(1.0) * 50.0) as i64, Ordering::Relaxed);
                     }
                     "hangup" => engine.hangup(),
+                    "picture" => {
+                        let path = command["path"].as_str().unwrap_or("");
+                        let _ = std::fs::write(format!("{path}.part"), &*shown.lock().unwrap())
+                            .and_then(|()| std::fs::rename(format!("{path}.part"), path));
+                    }
                     "raw" => send_frame(command["e"].as_str().unwrap_or(""), command["d"].clone()),
                     "text" => {
                         text_to = command["to"].as_i64().unwrap_or(0);
