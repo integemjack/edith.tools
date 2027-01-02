@@ -46650,7 +46650,7 @@ mod calls {
     //!   打：助手的 call_user 打给最近跟它说话的主人（设置「主动打电话」、免打扰在助手那边判断）；30 秒没人接发 request_cancel。
     //! - 内核：call_engine（Opus 48 kHz + H.264），一条「通话」线程管状态机（内核的回调都在这条线程上调出来，信令、TURN 的结果也排到这里）；
     //!   接通后一条 20 毫秒的节拍线程：对方的声音换成 16 kHz 交给实时语音（voice：对着助手会话，来源 call:<渠道>），要念的 48 kHz 一帧一帧
-    //!   送进内核（没有就送静音，用户开口时压低）；视频通话时助手的画面是界面上那个立体的环，按它在干什么换姿势（face.rs，480×848，25 帧）。
+    //!   送进内核（没有就送静音，用户开口时压低）；视频通话时助手的画面是界面上那个立体的环，按它在干什么换姿势（face.rs，720×1280，30 帧；画不过来就小一档）。
     //!   post_detail 的长内容发到那个聊天里。
     //! - P2P 文字（callType text）：同一道闸；接了先拿 TURN、建一条只有 DataChannel 的连接，再回 accepted，手机出 offer 这边 answer；
     //!   通道上一帧一条 JSON（iOS / 安卓的 P2PDataMessage），文字交给助手（来源 p2ptext:<渠道>），回复转纯文本发回通道（没开时攒着，
@@ -47281,33 +47281,88 @@ mod calls {
         shown.or_else(crate::assistant::shape).unwrap_or(if asked { Shape::Think } else { Shape::Home })
     }
 
-    /// 视频通话时助手的画面（face.rs），自己一条线程：画得慢也不耽误声音。一秒 25 帧；慢的机器少画几帧、画粗一点，最多占一个核的三分之一
+    /// 画面的几档（同 Friday 的 CallVideo）：宽、高、一秒几帧、码率。720p 30 帧正好是通话协商的 H.264 级别（Baseline 3.1）允许的最大
+    const SIZES: [(usize, usize, u32, i32); 3] = [(720, 1280, 30, 1_500_000), (540, 960, 30, 1_000_000), (360, 640, 15, 500_000)];
+
+    /// 画得过来就用大的：一直超过让占的就小一档；缓过来了过一阵再试大的，试了不行下回等更久
+    struct Sizing {
+        size: usize,
+        /// 一帧的时间里最多拿几成来画（核少的机器还要听、要念）
+        share: f32,
+        cost: Duration,
+        since: Instant,
+        patience: Duration,
+    }
+
+    impl Sizing {
+        fn new(cores: usize, now: Instant) -> Sizing {
+            let share = if cores < 4 { 0.35 } else { 0.65 };
+            Sizing { size: 0, share, cost: Duration::ZERO, since: now, patience: Duration::from_secs(15) }
+        }
+
+        fn gap(size: usize) -> Duration {
+            Duration::from_secs(1) / SIZES[size].2
+        }
+
+        /// 刚画完一帧，用了这么久：换不换一档
+        fn drew(&mut self, spent: Duration, now: Instant) -> bool {
+            self.cost = if self.cost.is_zero() { spent } else { (self.cost * 7 + spent) / 8 };
+            let steady = now - self.since;
+            let pixels = |size: usize| (SIZES[size].0 * SIZES[size].1) as f32;
+            let fits = |size: usize, part: f32| {
+                self.cost.as_secs_f32() * pixels(size) / pixels(self.size) < Self::gap(size).as_secs_f32() * self.share * part
+            };
+            if self.size + 1 < SIZES.len() && steady > Duration::from_millis(700) && !fits(self.size, 1.0) {
+                self.size += 1;
+            } else if self.size > 0 && steady > self.patience && fits(self.size - 1, 0.85) {
+                self.size -= 1;
+                self.patience *= 2;
+            } else {
+                return false;
+            }
+            (self.cost, self.since) = (Duration::ZERO, now);
+            true
+        }
+
+        /// 从这一帧开始画起，隔多久画下一帧：最小一档还画不过来就少画几帧
+        fn rest(&self) -> Duration {
+            Self::gap(self.size).max(self.cost.div_f32(self.share))
+        }
+    }
+
+    /// 视频通话时助手的画面（face.rs），自己一条线程：画得慢也不耽误声音
     fn paint(engine: &'static call_engine::Call, stop: Arc<AtomicBool>) {
         let start = Instant::now();
-        let mut face = crate::face::Face::new();
+        let cores = std::thread::available_parallelism().map_or(1, |count| count.get());
+        let threads = (cores / 2).clamp(1, 4);
+        let mut sizing = Sizing::new(cores, start);
+        let mut face = crate::face::Face::new(SIZES[0].0, SIZES[0].1, threads);
+        let encode = |size: usize| engine.set_video_encoding(SIZES[size].3, SIZES[size].2 as f32, threads as i32);
+        encode(0);
         let mut picture = Vec::new();
-        let mut cost = Duration::ZERO;
-        // 测试用：换过哪些样子、那时画一帧要多久，一行一个写进这个文件
+        // 测试用：换过哪些样子、那时画多大、一帧要多久，一行一个写进这个文件
         let mut told = std::env::var_os("EDITH_FRIDAY_SHAPES").and_then(|path| std::fs::File::create(path).ok());
         let mut before = None;
         while !stop.load(Ordering::Relaxed) {
             let begun = Instant::now();
             let shape = shape();
-            if let Some(told) = told.as_mut().filter(|_| before != Some(shape)) {
-                let _ = std::io::Write::write_all(told, format!("{shape:?} {cost:?}\n").as_bytes());
-                before = Some(shape);
+            let (width, height, ..) = SIZES[sizing.size];
+            if let Some(told) = told.as_mut().filter(|_| before != Some((shape, width))) {
+                let _ = std::io::Write::write_all(told, format!("{shape:?} {width} {:?}\n", sizing.cost).as_bytes());
+                before = Some((shape, width));
             }
             let loud = match shape {
                 Shape::Hear => f32::from_bits(THEIRS.load(Ordering::Relaxed)),
                 _ => PLAYBACK.lock().unwrap().level,
             };
             face.draw(shape, start.elapsed().as_secs_f32(), loud, &mut picture);
-            engine.feed_frame(&picture, crate::face::WIDTH as i32, crate::face::HEIGHT as i32);
-            cost = (cost * 7 + begun.elapsed()) / 8;
-            if cost > Duration::from_millis(25) {
-                face.rough();
+            engine.feed_frame(&picture, width as i32, height as i32);
+            if sizing.drew(begun.elapsed(), Instant::now()) {
+                let (width, height, ..) = SIZES[sizing.size];
+                face.resize(width, height);
+                encode(sizing.size);
             }
-            std::thread::sleep(Duration::from_millis(40).max(cost * 3).saturating_sub(begun.elapsed()));
+            std::thread::sleep(sizing.rest().saturating_sub(begun.elapsed()));
         }
     }
 
@@ -47826,9 +47881,6 @@ mod calls {
             let video = self.current.video;
             CAMERA.lock().unwrap().take();
             *VIDEO_CHANNEL.lock().unwrap() = if video { self.current.channel.clone() } else { String::new() };
-            if video {
-                engine.set_video_encoding(800_000, 25.0, 1);
-            }
             let stop = Arc::new(AtomicBool::new(false));
             self.media = Some(stop.clone());
             if video {
@@ -48622,6 +48674,37 @@ mod calls {
             assert!(playback.sounds() && playback.frame() == [3000; FRAME]);
         }
 
+        /// 画面多大：画得过来用最大的；一直太慢就小一档，偶尔慢一帧不算；缓过来再试大的，不行就等更久
+        #[test]
+        fn picture_size_follows_the_machine() {
+            let start = Instant::now();
+            let millis = Duration::from_millis;
+            let mut at = start;
+            let mut run = |sizing: &mut Sizing, spent: [u64; 3], seconds: u64| {
+                let end = at + Duration::from_secs(seconds);
+                let mut changes = Vec::new();
+                while at < end {
+                    at += sizing.rest();
+                    if sizing.drew(millis(spent[sizing.size]), at) {
+                        changes.push(sizing.size);
+                    }
+                }
+                changes
+            };
+            let mut sizing = Sizing::new(8, start);
+            assert!(run(&mut sizing, [15, 9, 4], 60).is_empty());
+            assert!(!sizing.drew(millis(60), start + Duration::from_secs(61)), "慢一帧就换了");
+            // 忙起来：一档一档小下去，小到头了少画几帧
+            assert_eq!(run(&mut sizing, [120, 90, 60], 10), [1, 2]);
+            assert!(sizing.rest() > millis(80));
+            // 缓过来：一档一档大回去，每回等得更久
+            assert_eq!(run(&mut sizing, [15, 9, 4], 20), [1]);
+            assert!(run(&mut sizing, [15, 9, 4], 10).is_empty());
+            assert_eq!(run(&mut sizing, [15, 9, 4], 20), [0]);
+            // 两个核的机器留得多
+            assert_eq!(run(&mut Sizing::new(2, start), [15, 9, 4], 10), [1]);
+        }
+
         #[test]
         fn wire_and_ice_servers() {
             assert_eq!(to_wire("offer", "v=0", ""), ("offer".into(), "v=0".into()));
@@ -48644,9 +48727,9 @@ mod calls {
             assert_eq!(socket_url("https://chat.example.com:8443/"), "wss://chat.example.com:8443/ws");
             assert_eq!(socket_url("http://127.0.0.1:9000"), "ws://127.0.0.1:9000/ws");
             assert_eq!(downsample(&[3, 3, 3, 30, 0, 0, 7]), vec![3, 10]);
-            let (wide, tall) = (crate::face::WIDTH, crate::face::HEIGHT);
+            let (wide, tall) = (360, 640);
             let mut picture = Vec::new();
-            crate::face::Face::new().draw(Shape::Home, 0.0, 0.0, &mut picture);
+            crate::face::Face::new(wide, tall, 2).draw(Shape::Home, 0.0, 0.0, &mut picture);
             let png = png_from_i420(&picture, wide, tall).unwrap();
             assert!(png.starts_with(b"\x89PNG") && png.len() > 100);
             // 分帧：小的一条文本帧；大的切片，拼回来一样；重复片是协议错

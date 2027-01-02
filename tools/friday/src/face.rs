@@ -4,14 +4,10 @@
 
 use std::f32::consts::{PI, TAU};
 
-/// 画面多大（竖着的）
-pub const WIDTH: usize = 480;
-pub const HEIGHT: usize = 848;
-/// 环那一块多大：界面里一个图标的边长
-const SIDE: f32 = WIDTH as f32 * 0.9;
-/// 中间画环的那几行，上下都是空的底色
-const TALL: usize = WIDTH * 6 / 5;
-const ABOVE: usize = (HEIGHT - TALL) / 2;
+/// 环那一块多大（占画面宽的几成）：长屏手机铺满时左右各裁掉一成，声音最大时也得在里面
+const SIDE: f32 = 0.73;
+/// 一个像素里取的四个点：横的、竖的各错开，近乎平的、近乎直的边也一级一级过去
+const SPOTS: [(f32, f32); 4] = [(0.375, 0.125), (0.875, 0.375), (0.125, 0.625), (0.625, 0.875)];
 
 /// 次序和界面里的一样
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -342,22 +338,24 @@ pub struct Face {
     warm: [Three; 2],
     red: [Three; 2],
     mesh: Vec<Point>,
-    /// 一个像素取几乘几个点
-    fine: usize,
+    width: usize,
+    height: usize,
+    threads: usize,
+    /// 每个像素四个点：多远、什么颜色（屏幕上的亮度）
     depth: Vec<f32>,
-    light: Vec<Three>,
-    ground: Three,
+    light: Vec<[u8; 3]>,
     /// 光的强弱 → 屏幕上的亮度
-    gamma: Vec<f32>,
+    gamma: Vec<u8>,
 }
 
 /// 变过去要多久（秒）
 const TURN: f32 = 0.6;
-/// 底色（屏幕上的亮度）
-const GROUND: Three = [0.075, 0.075, 0.085];
+/// 底是纯黑的：有的客户端不裁边、四周留黑，接得上就看不出画面有边
+const GROUND: (u8, u8, u8) = (16, 128, 128);
 
 impl Face {
-    pub fn new() -> Face {
+    /// 宽高要是偶数，竖着的；threads：几条线程一起画
+    pub fn new(width: usize, height: usize, threads: usize) -> Face {
         let window = unit([-0.42, 0.72, 0.55]);
         let across = unit(cross([0.0, 1.0, 0.0], window));
         Face {
@@ -372,17 +370,23 @@ impl Face {
             warm: [0xFF7A12, 0xFFC02B].map(rgb),
             red: [0xC81E2C, 0xFF5A52].map(rgb),
             mesh: Vec::new(),
-            fine: 2,
+            width,
+            height,
+            threads,
             depth: Vec::new(),
             light: Vec::new(),
-            ground: GROUND.map(|level| level.powf(2.2)),
-            gamma: (0..=1024).map(|step| (step as f32 / 1024.0).powf(1.0 / 2.2)).collect(),
+            gamma: (0..=1024).map(|step| ((step as f32 / 1024.0).powf(1.0 / 2.2) * 255.0 + 0.5) as u8).collect(),
         }
     }
 
-    /// 算得慢的机器：一个像素只取一个点
-    pub fn rough(&mut self) {
-        self.fine = 1;
+    /// 换个大小接着画，姿势不断
+    pub fn resize(&mut self, width: usize, height: usize) {
+        (self.width, self.height) = (width, height);
+    }
+
+    /// 中间画环的那几行，上下都是空的
+    fn tall(&self) -> usize {
+        self.width * 6 / 5
     }
 
     /// 这一刻转到哪、翻到哪：从开始变那一刻接着转，快慢慢慢换过去
@@ -407,8 +411,7 @@ impl Face {
         // 起得快、落得慢
         self.loud += (loud.clamp(0.0, 1.0) - self.loud) * if loud > self.loud { 0.55 } else { 0.2 };
         self.build(now);
-        self.fill();
-        self.write(out);
+        self.fill(out);
     }
 
     /// 摆好网格：每个顶点在画面上哪、朝哪、什么颜色
@@ -435,8 +438,8 @@ impl Face {
             let [y, z] = turn([p[1], z], pitch);
             [x, y, z]
         };
-        let scale = SIDE / 2.16 * self.fine as f32;
-        let middle = [WIDTH as f32 * 0.5 * self.fine as f32, TALL as f32 * 0.5 * self.fine as f32];
+        let scale = SIDE * self.width as f32 / 2.16;
+        let middle = [self.width as f32 * 0.5, self.tall() as f32 * 0.5];
         let tube: Vec<(f32, f32)> = (0..TUBE).map(|j| (j as f32 / TUBE as f32 * TAU).sin_cos()).collect();
         let mut shell: Vec<(Three, Three, f32)> = Vec::with_capacity(AROUND * TUBE);
         for i in 0..AROUND {
@@ -482,15 +485,58 @@ impl Face {
         }
     }
 
-    fn fill(&mut self) {
-        let size = WIDTH * TALL * self.fine * self.fine;
-        self.depth.clear();
-        self.depth.resize(size, f32::MIN);
-        // 没画到的看深浅就知道，不用一个一个抹成底色
-        self.light.resize(size, GROUND);
+    /// 横着切成几条，各画各的，写成 I420
+    fn fill(&mut self, out: &mut Vec<u8>) {
+        let (width, tall, size) = (self.width, self.tall(), self.width * self.height);
+        out.clear();
+        out.resize(size, GROUND.0);
+        out.resize(size * 3 / 2, GROUND.1);
+        self.depth.resize(width * tall * 4, f32::MIN);
+        self.light.resize(width * tall * 4, [0; 3]);
+        let above = (self.height - tall) / 4 * 2;
+        let rows = tall.div_ceil(self.threads * 2) * 2;
+        let (luma, chroma) = out.split_at_mut(size);
+        let (blue, red) = chroma.split_at_mut(size / 4);
+        let (mesh, lamps, gamma) = (&self.mesh[..], &self.lamps, &self.gamma[..]);
+        let bands = (self.depth.chunks_mut(rows * width * 4).zip(self.light.chunks_mut(rows * width * 4)))
+            .zip(luma[above * width..][..tall * width].chunks_mut(rows * width))
+            .zip(blue[above / 2 * (width / 2)..].chunks_mut(rows / 2 * (width / 2)))
+            .zip(red[above / 2 * (width / 2)..].chunks_mut(rows / 2 * (width / 2)))
+            .enumerate();
+        std::thread::scope(|scope| {
+            for (index, ((((depth, light), luma), blue), red)) in bands {
+                let mut band = Band { top: index * rows, width, lamps, gamma, depth, light };
+                let mut paint = move || {
+                    band.fill(mesh);
+                    band.write(luma, blue, red);
+                };
+                if self.threads == 1 {
+                    paint();
+                } else {
+                    scope.spawn(paint);
+                }
+            }
+        });
+    }
+}
+
+/// 画面里横着的一条
+struct Band<'a> {
+    top: usize,
+    width: usize,
+    lamps: &'a Lamps,
+    gamma: &'a [u8],
+    depth: &'a mut [f32],
+    light: &'a mut [[u8; 3]],
+}
+
+impl Band<'_> {
+    fn fill(&mut self, mesh: &[Point]) {
+        // 没画到的看深浅就知道，颜色不用抹
+        self.depth.fill(f32::MIN);
         for i in 0..AROUND {
             for j in 0..TUBE {
-                let at = |i: usize, j: usize| i % AROUND * TUBE + j % TUBE;
+                let at = |i: usize, j: usize| &mesh[i % AROUND * TUBE + j % TUBE];
                 let [a, b, c, d] = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
                 self.triangle(a, b, c);
                 self.triangle(a, c, d);
@@ -498,18 +544,15 @@ impl Face {
         }
     }
 
-    fn triangle(&mut self, a: usize, b: usize, c: usize) {
-        let [a, b, c] = [self.mesh[a], self.mesh[b], self.mesh[c]];
-        let (wide, tall) = (WIDTH * self.fine, TALL * self.fine);
+    fn triangle(&mut self, a: &Point, b: &Point, c: &Point) {
         let area = (b.at[0] - a.at[0]) * (c.at[1] - a.at[1]) - (b.at[1] - a.at[1]) * (c.at[0] - a.at[0]);
         // 背过去的不画（画面上竖着的朝下，正面的是负的）
         if area > -1e-6 {
             return;
         }
-        let least = |n: usize| a.at[n].min(b.at[n]).min(c.at[n]);
-        let most = |n: usize| a.at[n].max(b.at[n]).max(c.at[n]);
-        let (x0, x1) = ((least(0) - 0.5).ceil().max(0.0) as usize, ((most(0) - 0.5).floor() + 1.0).clamp(0.0, wide as f32) as usize);
-        let (y0, y1) = ((least(1) - 0.5).ceil().max(0.0) as usize, ((most(1) - 0.5).floor() + 1.0).clamp(0.0, tall as f32) as usize);
+        let least = |n: usize| a.at[n].min(b.at[n]).min(c.at[n]).max(0.0) as usize;
+        let most = |n: usize| a.at[n].max(b.at[n]).max(c.at[n]).max(0.0) as usize + 1;
+        let bottom = self.top + self.depth.len() / (self.width * 4);
         let three = |a: Three, b: Three, c: Three, [u, v, w]: Three| [0, 1, 2].map(|n| u * a[n] + v * b[n] + w * c[n]);
         // 三条边各在哪一侧：横着、竖着走一格各变多少
         let edge = |p: Three, q: Three| {
@@ -517,59 +560,55 @@ impl Face {
             [across, down, -p[0] * across - p[1] * down]
         };
         let edges = [edge(b.at, c.at), edge(c.at, a.at), edge(a.at, b.at)];
-        let fine = self.fine;
-        for row in y0 / fine..y1.div_ceil(fine) {
-            for column in x0 / fine..x1.div_ceil(fine) {
+        for row in least(1).max(self.top)..most(1).min(bottom) {
+            for column in least(0)..most(0).min(self.width) {
                 // 一个像素里的几个点各比各的远近，光只照一次
                 let mut light = None;
-                for (x, y) in (0..fine * fine).map(|n| (column * fine + n % fine, row * fine + n / fine)) {
-                    let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                for (n, (x, y)) in SPOTS.iter().enumerate() {
+                    let (px, py) = (column as f32 + x, row as f32 + y);
                     let at = edges.map(|[across, down, start]| across * px + down * py + start);
                     if at.iter().any(|part| *part < 0.0) {
                         continue;
                     }
                     let depth = at[0] * a.at[2] + at[1] * b.at[2] + at[2] * c.at[2];
-                    let index = y * wide + x;
+                    let index = ((row - self.top) * self.width + column) * 4 + n;
                     if depth <= self.depth[index] {
                         continue;
                     }
                     self.depth[index] = depth;
                     self.light[index] = *light.get_or_insert_with(|| {
                         let hollow = at[0] * a.hollow + at[1] * b.hollow + at[2] * c.hollow;
-                        self.lamps.shade(unit(three(a.normal, b.normal, c.normal, at)), three(a.color, b.color, c.color, at), hollow)
+                        let normal = unit(three(a.normal, b.normal, c.normal, at));
+                        let light = self.lamps.shade(normal, three(a.color, b.color, c.color, at), hollow);
+                        light.map(|light| self.gamma[(light.clamp(0.0, 1.0) * 1024.0) as usize])
                     });
                 }
             }
         }
     }
 
-    /// 几个点并成一个像素，写成 I420
-    fn write(&self, out: &mut Vec<u8>) {
-        let (light, blue, red) = coded(GROUND);
-        out.clear();
-        out.resize(WIDTH * HEIGHT, light);
-        out.resize(WIDTH * HEIGHT * 5 / 4, blue);
-        out.resize(WIDTH * HEIGHT * 3 / 2, red);
-        let (luma, chroma) = out.split_at_mut(WIDTH * HEIGHT);
-        let (blue, red) = chroma.split_at_mut(WIDTH * HEIGHT / 4);
-        let (fine, share) = (self.fine, 1.0 / (self.fine * self.fine) as f32);
-        for y in (0..TALL).step_by(2) {
-            for x in (0..WIDTH).step_by(2) {
+    /// 四个点并成一个像素：按屏幕上的亮度平均，边上才是匀着暗下去的
+    fn write(&self, luma: &mut [u8], blue: &mut [u8], red: &mut [u8]) {
+        let width = self.width;
+        for y in (0..luma.len() / width).step_by(2) {
+            for x in (0..width).step_by(2) {
+                let places = [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)].map(|(x, y)| y * width + x);
+                if places.iter().all(|place| self.depth[place * 4..place * 4 + 4].iter().all(|depth| *depth == f32::MIN)) {
+                    continue;
+                }
                 let mut four = [0.0; 3];
-                for (px, py) in [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)] {
-                    let mut sum = [0.0; 3];
-                    for row in 0..fine {
-                        let start = (py * fine + row) * WIDTH * fine + px * fine;
-                        for index in start..start + fine {
-                            let light = if self.depth[index] == f32::MIN { self.ground } else { self.light[index] };
-                            sum = add(sum, light, 1.0);
+                for place in places {
+                    let mut sum = [0u32; 3];
+                    for index in (place * 4..place * 4 + 4).filter(|index| self.depth[*index] != f32::MIN) {
+                        for (sum, light) in sum.iter_mut().zip(self.light[index]) {
+                            *sum += light as u32;
                         }
                     }
-                    let [r, g, b] = sum.map(|light| self.gamma[((light * share).min(1.0) * 1024.0) as usize]);
-                    luma[(ABOVE + py) * WIDTH + px] = coded([r, g, b]).0;
-                    four = add(four, [r, g, b], 0.25);
+                    let color = sum.map(|sum| sum as f32 / (4.0 * 255.0));
+                    luma[place] = coded(color).0;
+                    four = add(four, color, 0.25);
                 }
-                let index = (ABOVE + y) / 2 * (WIDTH / 2) + x / 2;
+                let index = y / 2 * (width / 2) + x / 2;
                 (_, blue[index], red[index]) = coded(four);
             }
         }
@@ -645,11 +684,12 @@ mod tests {
         (ring, [0, 1].map(|plane| on.iter().map(|(x, y)| at(plane, *x, *y)).sum::<f32>() / on.len().max(1) as f32))
     }
 
-    /// 测试没优化过，画得慢：粗一点
-    fn rough() -> Face {
-        let mut face = Face::new();
-        face.rough();
-        face
+    const WIDTH: usize = 240;
+    const HEIGHT: usize = 428;
+
+    /// 测试没优化过，画得慢：小一点
+    fn small() -> Face {
+        Face::new(WIDTH, HEIGHT, 2)
     }
 
     fn area(ring: &[bool]) -> usize {
@@ -659,16 +699,20 @@ mod tests {
     /// 每个姿势停下来、变到下一个的中间都有东西，不顶到边上；底是干净的
     #[test]
     fn every_shape_shows_and_never_vanishes_midway() {
-        let (mut face, mut picture, mut now) = (rough(), Vec::new(), 0.0);
+        let (mut face, mut picture, mut now) = (small(), Vec::new(), 0.0);
         for shape in ALL {
             for frame in 0..6 {
                 now += 0.13;
                 face.draw(shape, now, if frame % 3 != 1 { 1.0 } else { 0.2 }, &mut picture);
                 let (ring, _) = look(&picture);
-                assert!(area(&ring) > 4000, "{shape:?} 第 {frame} 帧只有 {} 个点", area(&ring));
-                let edge = (0..HEIGHT).any(|y| ring[y * WIDTH] || ring[y * WIDTH + WIDTH - 1]);
-                let out = ring[..(ABOVE + 2) * WIDTH].iter().chain(&ring[(ABOVE + TALL - 2) * WIDTH..]).any(|on| *on);
-                assert!(!edge && !out && picture[0] == picture[WIDTH * 20 + 20], "{shape:?} 第 {frame} 帧顶到边上了");
+                assert!(area(&ring) > 1800, "{shape:?} 第 {frame} 帧只有 {} 个点", area(&ring));
+                // 长屏手机铺满时左右各裁掉一成
+                let edge = (0..HEIGHT).any(|y| (0..WIDTH / 10).any(|x| ring[y * WIDTH + x] || ring[(y + 1) * WIDTH - 1 - x]));
+                let above = (HEIGHT - WIDTH * 6 / 5) / 2 + 2;
+                let out = ring[..above * WIDTH].iter().chain(&ring[(HEIGHT - above) * WIDTH..]).any(|on| *on);
+                assert!(!edge && !out, "{shape:?} 第 {frame} 帧顶到边上了");
+                // 底是纯黑的
+                assert_eq!([picture[0], picture[WIDTH * HEIGHT], picture[WIDTH * HEIGHT * 5 / 4]], [16, 128, 128]);
             }
             assert_eq!(face.to, shape);
         }
@@ -677,7 +721,7 @@ mod tests {
     /// 等你偏黄、没成偏红，别的是那一圈颜色；换的时候是慢慢变过去的
     #[test]
     fn tells_waiting_and_failing_by_color() {
-        let (mut face, mut picture) = (Face::new(), Vec::new());
+        let (mut face, mut picture) = (small(), Vec::new());
         let mut color = |shape, now| {
             face.draw(shape, now, 0.0, &mut picture);
             look(&picture).1
@@ -695,7 +739,7 @@ mod tests {
     #[test]
     fn grows_with_the_voice_and_keeps_moving() {
         let wide = |loud: f32| {
-            let (mut face, mut picture) = (rough(), Vec::new());
+            let (mut face, mut picture) = (small(), Vec::new());
             for frame in 0..12 {
                 face.draw(Shape::Say, 1.0 + frame as f32 * 0.1, loud, &mut picture);
             }
@@ -704,29 +748,52 @@ mod tests {
         let (soft, loud) = (wide(0.0), wide(1.0));
         assert!(loud as f32 > soft as f32 * 1.15, "{soft} {loud}");
         for shape in ALL {
-            let (mut face, mut before, mut after) = (rough(), Vec::new(), Vec::new());
+            let (mut face, mut before, mut after) = (small(), Vec::new(), Vec::new());
             face.draw(shape, 1.0, 0.0, &mut before);
             face.draw(shape, 2.0, 0.0, &mut before);
             face.draw(shape, 2.4, 0.0, &mut after);
             let moved = look(&before).0.iter().zip(&look(&after).0).filter(|(a, b)| a != b).count();
-            assert!(moved > 800, "{shape:?} 只动了 {moved} 个点");
+            assert!(moved > 200, "{shape:?} 只动了 {moved} 个点");
         }
     }
 
-    /// 变到一半又换了主意：先变完，再从那个样子接着变；粗一点画的样子一样
+    /// 变到一半又换了主意：先变完，再从那个样子接着变；换个大小画的样子一样
     #[test]
     fn finishes_one_change_before_the_next() {
-        let (mut face, mut picture) = (Face::new(), Vec::new());
+        let (mut face, mut picture) = (small(), Vec::new());
         face.draw(Shape::Run, 1.0, 0.0, &mut picture);
         face.draw(Shape::Web, 1.3, 0.0, &mut picture);
         assert_eq!((face.from, face.to), (Shape::Home, Shape::Run));
         face.draw(Shape::Web, 1.7, 0.0, &mut picture);
         assert_eq!((face.from, face.to, face.turned), (Shape::Run, Shape::Web, 1.7));
-        let fine = look(&picture);
-        face.rough();
+        let one = look(&picture);
+        face.resize(WIDTH * 2, HEIGHT * 2);
         face.draw(Shape::Web, 1.7, 0.0, &mut picture);
-        let rough = look(&picture);
-        assert!((area(&fine.0) as f32 / area(&rough.0) as f32 - 1.0).abs() < 0.03 && (fine.1[0] - rough.1[0]).abs() < 2.0);
+        assert_eq!(picture.len(), WIDTH * HEIGHT * 6);
+        let big = picture[..WIDTH * HEIGHT * 4].iter().filter(|light| **light > 50).count();
+        assert!((big as f32 / 4.0 / area(&one.0) as f32 - 1.0).abs() < 0.05);
+    }
+
+    /// 边上一级一级暗下去，不是一格亮一格黑；几条线程画的和一条画的一样，接缝看不出来
+    #[test]
+    fn edges_are_smooth_and_bands_join() {
+        let (mut alone, mut picture, mut other) = (Face::new(WIDTH, HEIGHT, 1), Vec::new(), Vec::new());
+        alone.draw(Shape::Wait, 1.0, 0.0, &mut picture);
+        alone.draw(Shape::Wait, 2.0, 0.0, &mut picture);
+        let (mut edges, mut smooth) = (0, 0);
+        for row in picture[..WIDTH * HEIGHT].chunks(WIDTH) {
+            for three in row.windows(3).filter(|three| three[0] == 16 && three[1] != 16) {
+                edges += 1;
+                smooth += ((three[1] as f32) < three[2] as f32 * 0.85) as usize;
+            }
+        }
+        assert!(edges > 150 && smooth * 2 > edges, "{edges} {smooth}");
+        for threads in [2, 3, 4] {
+            let mut face = Face::new(WIDTH, HEIGHT, threads);
+            face.draw(Shape::Wait, 1.0, 0.0, &mut other);
+            face.draw(Shape::Wait, 2.0, 0.0, &mut other);
+            assert!(picture == other, "{threads} 条线程画的不一样");
+        }
     }
 
     #[test]

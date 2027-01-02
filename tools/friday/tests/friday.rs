@@ -10921,8 +10921,6 @@ fn phone_call_goes_on_until_the_new_answer() {
 #[test]
 #[ignore]
 fn phone_call_shows_what_it_is_doing() {
-    const WIDTH: usize = 480;
-    const HEIGHT: usize = 848;
     let home = scratch("friday-phone-face");
     let voice = FakeVoice::install(&home, 0.0);
     let kept = std::env::var_os("EDITH_FRIDAY_PICTURES").map_or(home.join("pictures"), PathBuf::from);
@@ -10938,19 +10936,21 @@ fn phone_call_shows_what_it_is_doing() {
         writeln!(keys, "{}", json!({ "cmd": "picture", "path": path })).unwrap();
         assert!(wait_until(5, || path.is_file()));
         let picture = std::fs::read(&path).unwrap();
-        assert_eq!(picture.len(), WIDTH * HEIGHT * 3 / 2, "{name}");
-        let on: Vec<(usize, usize)> = (0..HEIGHT / 2)
-            .flat_map(|y| (0..WIDTH / 2).map(move |x| (x, y)))
-            .filter(|(x, y)| picture[y * 2 * WIDTH + x * 2] > 50)
+        // 没优化过的画不过来，会小一两档
+        let sizes = [(720, 1280), (540, 960), (360, 640)];
+        let (width, height) = sizes.into_iter().find(|(width, height)| picture.len() == width * height * 3 / 2).unwrap();
+        let on: Vec<(usize, usize)> = (0..height / 2)
+            .flat_map(|y| (0..width / 2).map(move |x| (x, y)))
+            .filter(|(x, y)| picture[y * 2 * width + x * 2] > 50)
             .collect();
         assert!(on.len() > 1000, "{name} 里没有环");
         let span = |of: fn(&(usize, usize)) -> usize| on.iter().map(of).max().unwrap() - on.iter().map(of).min().unwrap() + 1;
         let mean = |plane: usize| {
-            let start = WIDTH * HEIGHT + plane * WIDTH * HEIGHT / 4;
-            on.iter().map(|(x, y)| picture[start + y * WIDTH / 2 + x] as f32).sum::<f32>() / on.len() as f32
+            let start = width * height + plane * width * height / 4;
+            on.iter().map(|(x, y)| picture[start + y * width / 2 + x] as f32).sum::<f32>() / on.len() as f32
         };
         let look = [on.len() as f32 / (span(|at| at.0) * span(|at| at.1)) as f32, mean(0), mean(1)];
-        println!("{name}：{look:?}");
+        println!("{name} {width}×{height}：{look:?}");
         look
     };
     pause(3.5);
